@@ -454,9 +454,19 @@ proc nextLineRunePos*(s: string, p: int): int =
     return p + 1
   p + max(wellFormedLen(s, p, s.len), 1)
 
+proc forgetLine*(ctx: MatchContext) {.inline.} =
+  ## Line mode: drop the line memo.  Every call on ``ctx`` made without the
+  ## ``sameSubject`` promise does so first, line mode or not: the caller may
+  ## have changed the buffer in place, and a call that writes no memo (a
+  ## failed or backward search, a pattern without ``rfLineMode``) would
+  ## otherwise hand the old one to the next promised call.
+  ctx.lineMemoData = nil
+
 proc lineMemoFor(ctx: MatchContext, s: string, sameSubject: bool): bool {.inline.} =
-  ## Line mode: whether the line memo describes ``s``, the buffer a scan's
-  ## last search matched in.  Only a scan (``sameSubject``) may say so.
+  ## Line mode: whether the line memo describes ``s``: the buffer of the last
+  ## line search's match or ``matchAt`` attempt on ``ctx``.  Only a promised
+  ## call (``sameSubject``: a scan's, or ``matchAtIntoCtx``'s) may say so;
+  ## each call without the promise forgot it ([forgetLine]).
   sameSubject and s.len > 0 and ctx.lineMemoLen == s.len and
     ctx.lineMemoData == cast[pointer](unsafeAddr s[0])
 
@@ -552,9 +562,9 @@ proc shiftMatch(m: var Match, base: int) =
 proc noteLine(
     ctx: MatchContext, s: string, ls, le: int, clean: bool, stretch, stretchEnd: int
 ) {.inline.} =
-  ## Line mode: remember the line a match was found in, for [lineStartAt],
-  ## whether it holds no malformed byte (``clean``), and else the stretch
-  ## the match is in.
+  ## Line mode: remember the line a match was found in or a ``matchAt``
+  ## attempt made in, for [lineStartAt], whether it holds no malformed byte
+  ## (``clean``), and else the stretch the match or the attempt is in.
   ctx.lineMemoData = cast[pointer](unsafeAddr s[0])
   ctx.lineMemoLen = s.len
   ctx.lineMemoStart = ls
@@ -1270,11 +1280,18 @@ proc matchAtLinesInto*(
     stepLimit: int = DefaultStepLimit,
     maxRecursionDepth: int = DefaultMaxRecursionDepth,
     options: MatchOptions = {},
+    sameSubject: bool = false,
 ) =
   ## ``matchAtImplInto`` under ``rfLineMode``: one attempt at ``pos`` in the
   ## line holding it.  A ``pos`` on a ``\n`` is the end of the line it ends;
   ## one past a final ``\n`` holds no line and never matches, nor, under
   ## ``rfCrlf``, one on the ``\n`` of a ``\r\n`` or after a final ``\r``.
+  ##
+  ## Every attempt that reaches a line leaves it in the line memo, failed
+  ## ones too, since a tokenizer's attempts mostly fail.  Under
+  ## ``sameSubject`` a ``pos`` in the memo's line reads its ends, its check
+  ## and its stretch from there, so a walk of one long line costs no pass
+  ## over it per call.
   defer:
     releaseBorrowed(ctx)
     clearCuts(ctx)
@@ -1283,30 +1300,65 @@ proc matchAtLinesInto*(
   if callLimitRefuses(regex, maxRecursionDepth):
     noteScratchUsage(ctx)
     return
+  let memoLine =
+    lineMemoFor(ctx, subject, sameSubject) and ctx.lineMemoStart <= pos and
+    pos <= ctx.lineMemoEnd
+  var ls, le: int
   # The scans to the line's ends also read whether it holds a byte past
   # ASCII, as [searchLinesIn]'s do; only such a line is checked further.
   var headHigh, tailHigh = false
-  let ls = lineStartAt(subject, pos, headHigh)
-  if ls >= subject.len:
-    noteScratchUsage(ctx)
-    return
-  let le = lineEndAt(subject, pos, tailHigh)
+  if memoLine:
+    ls = ctx.lineMemoStart
+    le = ctx.lineMemoEnd
+  else:
+    ls = lineStartAt(subject, pos, headHigh)
+    if ls >= subject.len:
+      noteScratchUsage(ctx)
+      return
+    le = lineEndAt(subject, pos, tailHigh)
   let ce =
     if rfCrlf in regex.flags:
       contentEnd(subject, le, true)
     else:
       le
   if pos > ce:
+    # No stretch holds ``pos``.  The memo is left as it is: still true of
+    # its line, and no check is paid for a line that is not tried.
     noteScratchUsage(ctx)
     return
-  resetForRegex(ctx, subject, unsafeAddr regex, stepLimit, maxRecursionDepth)
+  let clean =
+    if memoLine:
+      ctx.lineMemoClean
+    else:
+      not (headHigh or tailHigh) or wellFormed(subject, ls, ce)
   # The stretch holding ``pos`` when the line holds a malformed byte
   # ([scanStretches]): a ``pos`` on a malformed byte ends the stretch before
   # it, one just past it begins the next.
   var a = ls
-  if (headHigh or tailHigh) and not wellFormed(subject, ls, ce):
-    a = prevMalformed(subject, ls, pos, ce) + 1
-    let b = nextMalformed(subject, a, ce)
+  var b = ce
+  if not clean:
+    var known = false
+    if memoLine and ctx.lineMemoStretch <= pos:
+      # The memo's stretch end stands where [searchLinesIn] lets it stand:
+      # ``ce``, or a byte past ASCII, as a malformed one is.
+      let e = ctx.lineMemoStretchEnd
+      if e == ce or e < ce and subject[e].uint8 >= 0x80'u8:
+        if pos <= e:
+          a = ctx.lineMemoStretch
+          b = e
+          known = true
+        elif e < ce:
+          # Past a malformed ``e`` no sequence that began before it reaches,
+          # so the look back may stop there.
+          a = prevMalformed(subject, e + 1, pos, ce) + 1
+          b = nextMalformed(subject, a, ce)
+          known = true
+    if not known:
+      a = prevMalformed(subject, ls, pos, ce) + 1
+      b = nextMalformed(subject, a, ce)
+  noteLine(ctx, subject, ls, le, clean, a, b)
+  resetForRegex(ctx, subject, unsafeAddr regex, stepLimit, maxRecursionDepth)
+  if not clean:
     discard bindStretch(ctx, subject, ls, ce, a, b, -1, lineOptions(options, ls, true))
   else:
     discard bindLine(ctx, subject, ls, ce, -1)

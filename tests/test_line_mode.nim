@@ -3,7 +3,7 @@
 ## offsets.  Every case below states what the line searched alone answers;
 ## the rule is notes/LINE_MODE.md §1.
 
-import std/[importutils, random, sequtils, strutils, unittest]
+import std/[algorithm, importutils, random, sequtils, strutils, unittest]
 
 import reni
 import reni/engine {.all.}
@@ -803,3 +803,115 @@ suite "rfLineMode: a line that ends as no match does is not searched":
         check spanOf(searchBackward(s, r, at)) == spanOf(searchBackward(s, plain, at))
     check tested > 500
     check hits > 1000
+
+suite "rfLineMode: matchAtIntoCtx under sameSubject":
+  proc fullSpans(m: Match): seq[Span] =
+    if m.found:
+      m.boundaries
+    else:
+      @[]
+
+  test "a walk on one context answers as a fresh context does":
+    var rng = initRand(20261126)
+    let pieces = [
+      "a", "b", "_", " ", "\n", "\r\n", "\r", "日", "é", "\xE9", "\xC3", "\x80",
+      "\xF0\x9F", "foo", "ß",
+    ]
+    let patterns = [
+      "\\w+", "\\w", "^\\w", "\\b\\w+\\b", "(?<=a)b", "$", "\\s*", "b|$", "(a)|(\\W)",
+      "\\Bé", "(?=\\w\\w)", "",
+    ]
+    var regexes: seq[Regex]
+    for p in patterns:
+      regexes.add re(p, {rfLineMode})
+      regexes.add re(p, {rfLineMode, rfCrlf})
+    var tested, hits = 0
+    for round in 0 ..< 300:
+      var s = ""
+      for _ in 0 ..< rng.rand(1 .. 30):
+        s.add pieces[rng.rand(pieces.high)]
+      var order = toSeq(0 .. s.len)
+      case round mod 3
+      of 0:
+        discard
+      of 1:
+        order.reverse()
+      else:
+        rng.shuffle(order)
+      let ctx = newMatchContext(2)
+      var m: Match
+      var started = false
+      for pos in order:
+        # One pattern or several over the same walk.
+        let r = regexes[
+          if round mod 2 == 0:
+            round mod regexes.len
+          else:
+            rng.rand(regexes.high)
+        ]
+        checkpoint s.escape & " at " & $pos
+        let want = matchAt(s, r, pos = pos)
+        discard matchAtIntoCtx(ctx, s, r, m, pos = pos, sameSubject = started)
+        started = true
+        check m.found == want.found
+        check fullSpans(m) == fullSpans(want)
+        inc tested
+        if want.found:
+          inc hits
+    check tested > 3000
+    check hits > 1000
+
+  test "a call without the promise forgets the line":
+    # Built on the heap, so an edit keeps the buffer's address and length,
+    # which is all the memo is keyed on.
+    var s = newStringOfCap(8)
+    s.add "axb\nc"
+    let r = lm(".+")
+    let ctx = newMatchContext(0)
+    var m: Match
+    check matchAtIntoCtx(ctx, s, r, m, pos = 0)
+    check m.matchSpan == 0 .. 3
+    let data = cast[pointer](addr s[0])
+    s[3] = 'y'
+    check cast[pointer](addr s[0]) == data
+    # Calls that write no memo, each reading the edited string, then a
+    # promised call: the memo of the old line must not answer it.
+    for between in 0 .. 6:
+      checkpoint $between
+      s[3] = '\n'
+      check matchAtIntoCtx(ctx, s, r, m, pos = 0)
+      s[3] = 'y'
+      case between
+      of 0:
+        check not searchIntoCtx(ctx, s, lm("q"), m)
+      of 1:
+        check matchAtIntoCtx(ctx, s, re(".+"), m, pos = 0)
+      of 2:
+        check not searchBackwardIntoCtx(ctx, s, lm("q"), m)
+      # A call that raises forgets the line too.
+      of 4:
+        expect ValueError:
+          discard matchAtIntoCtx(ctx, s, r, m, pos = s.len + 1)
+      of 5:
+        expect ValueError:
+          discard searchIntoCtx(ctx, s, r, m, start = s.len + 1)
+      of 6:
+        expect ValueError:
+          discard searchBackwardIntoCtx(ctx, s, r, m, start = s.len + 1)
+      else:
+        var sc = initMatchScanner(s)
+        check not scanNext(sc, ctx, s, lm("q"), m)
+      check matchAtIntoCtx(ctx, s, r, m, pos = 0, sameSubject = true)
+      check m.matchSpan == 0 .. 5
+
+  test "a search's memo serves matchAt":
+    let s = "foo \xE9 bar\nbaz qux"
+    let r = lm("\\w+")
+    let ctx = newMatchContext(0)
+    var m: Match
+    check searchIntoCtx(ctx, s, r, m, start = 5)
+    for pos in 0 .. s.len:
+      let want = matchAt(s, r, pos = pos)
+      check matchAtIntoCtx(ctx, s, r, m, pos = pos, sameSubject = true) == want.found
+      if want.found:
+        check m.matchSpan == want.matchSpan

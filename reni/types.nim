@@ -63,9 +63,12 @@ type
       ## ``moNotBeginString`` takes ``\A`` from the line at offset 0 only,
       ## the one whose start is the buffer's; ``moNotBeginPosition`` takes
       ## ``\G`` from the line holding ``start``.  A scan (``findAll``,
-      ## ``MatchScanner``) keeps the line it is in; a loop of
-      ## ``searchIntoCtx``, ``searchBackwardIntoCtx`` or ``matchAtIntoCtx``
-      ## reads to both ends of the line holding its position on every call.
+      ## ``MatchScanner``) keeps the line it is in, and so does a loop of
+      ## ``matchAtIntoCtx`` under ``sameSubject``, until a call on the same
+      ## context without the promise (every ``scanNext`` of a scanner without
+      ## ``rfLineMode`` among them) drops it; one of ``searchIntoCtx``,
+      ## ``searchBackwardIntoCtx`` or ``matchAtIntoCtx`` without it reads to
+      ## both ends of the line holding its position on every call.
       ## Only a forward search skips the lines that lack a byte every match
       ## needs; a backward one searches each line it passes.
     rfCrlf
