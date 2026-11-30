@@ -197,6 +197,20 @@ jobs:
         # UTF-8 by another branch (``lineEndAt`` in reni/line_mode.nim).
         run: nim c -r -d:reniNoBlockScan tests/test_line_mode.nim
 
+      - name: Run the scan tests on the SSSE3 bucket loop
+        # A runner with AVX2 reads a bucket prefix 32 starts at a time; a CPU
+        # with SSSE3 alone takes the 16-start loop.
+        run: |
+          nim c -r -d:reniShuffleWidth=16 tests/test_byte_scan.nim
+          nim c -r -d:reniShuffleWidth=16 tests/test_line_mode.nim
+
+      - name: Run the scan tests without the bucket scan
+        # A CPU without SSSE3, and compilers other than gcc and clang, lay a
+        # prefix out by its sets alone.
+        run: |
+          nim c -r -d:reniNoShuffleScan tests/test_byte_scan.nim
+          nim c -r -d:reniNoShuffleScan tests/test_line_mode.nim
+
   differential-fuzz:
     # Pinned, not ``ubuntu-latest``: this is the only job whose result depends
     # on a system library's behaviour rather than just its presence, and an

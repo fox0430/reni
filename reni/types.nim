@@ -1259,6 +1259,11 @@ type
       ## ``prefixScan`` its first set instead, which may lack bytes of
       ## ``firstCharInfo.bytes`` that begin no match; but ``runs`` 0 under a
       ## rare pair, which keeps its ``memchr`` cursors (``leadSetScan``).
+      ## Under a bucket scan (``prefixScan.shuffle``) it only sends the scan to
+      ## the prefix: never ``runs`` 0, even under a rare pair, and where its
+      ## first set has too many runs, one from its least byte to its greatest,
+      ## which may hold bytes outside ``firstCharInfo.bytes``.  So only
+      ## without ``prefixScan`` is it ``firstCharInfo.bytes`` laid out.
       ## Last, for the reason ``requiredLit`` gives.
     requiredScan: ByteSetScan
       ## ``requiredLit.set`` laid out for the block scan, under ``rlSet``.
@@ -1270,7 +1275,8 @@ type
       ## The sets of the first bytes every match consumes, where testing them
       ## together finds far fewer starts than ``firstCharInfo``; nil
       ## otherwise.  The scan looks for starts by it unless ``leadScan.runs``
-      ## is 0, as under a rare pair; line mode may still pick lines by it.
+      ## is 0, as under a rare pair without ``shuffle``; line mode may still
+      ## pick lines by it.
     prefixLines: bool
       ## Under ``rfLineMode``: ``prefixScan`` is expected to turn away more
       ## lines than ``lineLit`` does, and is looked for first.

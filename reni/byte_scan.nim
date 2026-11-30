@@ -62,6 +62,42 @@ type PrefixScan* = ref object
   early*: bool
   sets*: array[MaxPrefixLen, set[uint8]]
   scans*: array[MaxPrefixLen, ByteSetScan]
+  shuffle*: uint8
+    ## [ShuffleWidth] of the bucket tables below, 0 where the scan reads
+    ## ``scans`` instead.  Only without ``early``.
+  nibLo*, nibHi*: array[MaxPrefixLen, array[16, uint8]]
+    ## Up to eight buckets, a bit each, of the starts a match may have: an
+    ## alternation's branches.  Position ``k`` of a start is in bucket ``b``
+    ## where its byte's low nibble has bit ``b`` in ``nibLo[k]`` and its high
+    ## nibble in ``nibHi[k]``; a start is a candidate where some bucket
+    ## holds at every position.  Laid out by [addBucket].
+  rate*: float ## Under ``shuffle``, the share of starts it is expected to leave.
+
+func nibbleMasks*(bs: set[uint8]): tuple[lo, hi: uint16] =
+  ## The low nibbles of the bytes of ``bs``, a bit each, and their high ones.
+  when cpuEndian == littleEndian:
+    # Row ``h`` holds the bytes of high nibble ``h``, bit ``l`` the low one.
+    let rows = cast[array[16, uint16]](bs)
+    for h in 0 ..< 16:
+      result.lo = result.lo or rows[h]
+      if rows[h] != 0:
+        result.hi = result.hi or (1'u16 shl h)
+  else:
+    for x in bs:
+      result.lo = result.lo or (1'u16 shl (x and 15))
+      result.hi = result.hi or (1'u16 shl (x shr 4))
+
+func addBucket*(ps: PrefixScan, b: int, sets: openArray[set[uint8]]) =
+  ## Bucket ``b`` of ``ps`` takes the starts whose bytes are in ``sets``, one
+  ## per position.  It takes more: a byte whose nibbles each come from some
+  ## byte of the set.
+  for k in 0 ..< min(sets.len, MaxPrefixLen):
+    let (lo, hi) = nibbleMasks(sets[k])
+    for n in 0 ..< 16:
+      if (lo and (1'u16 shl n)) != 0:
+        ps.nibLo[k][n] = ps.nibLo[k][n] or uint8(1 shl b)
+      if (hi and (1'u16 shl n)) != 0:
+        ps.nibHi[k][n] = ps.nibHi[k][n] or uint8(1 shl b)
 
 func initByteSetScan*(bs: set[uint8]): ByteSetScan =
   ## ``bs`` laid out for [findAnyByte] and [rfindAnyByte].  An empty set, a
@@ -342,6 +378,106 @@ when BlockScan:
 
   {.pop.}
 
+const ShuffleScan* =
+  BlockScan and (defined(gcc) or defined(clang)) and not defined(reniNoShuffleScan)
+  ## The bucket scan of [PrefixScan] (``shuffle``), which needs ``pshufb``:
+  ## SSSE3, or AVX2 for 32 starts at a time.  Neither is in every x86-64, so
+  ## [shuffleWidth] asks the CPU, and the loops are built for their target
+  ## alone.  ``-d:reniNoShuffleScan`` leaves it out, as on other compilers.
+
+when ShuffleScan:
+  {.
+    emit: """/*INCLUDESECTION*/
+#include <immintrin.h>
+"""
+  .}
+  {.
+    emit: """
+/* The bucket scan over the starts [i, starts), of which those within a
+   block are read: the first start of the first block with a candidate, or
+   -1 with *next at the first start not read.  lo and hi are [3][16]. */
+#define RENI_SHUF_BODY(W, VEC, LOADU, SET1, AND, SHUF, SRLI, CMPEQ, ZERO, MOVEMASK, BCAST) \
+  VEC m0f = SET1(0x0f), z = ZERO(); \
+  VEC l0 = BCAST(lo), h0 = BCAST(hi), l1 = BCAST(lo + 16), h1 = BCAST(hi + 16); \
+  VEC l2 = BCAST(lo + 32), h2 = BCAST(hi + 32); \
+  for (; i + W <= starts; i += W) { \
+    VEC v = LOADU((const VEC*)(d + i)); \
+    VEC acc = AND(SHUF(l0, AND(v, m0f)), SHUF(h0, AND(SRLI(v, 4), m0f))); \
+    v = LOADU((const VEC*)(d + i + 1)); \
+    acc = AND(acc, AND(SHUF(l1, AND(v, m0f)), SHUF(h1, AND(SRLI(v, 4), m0f)))); \
+    if (plen > 2) { \
+      v = LOADU((const VEC*)(d + i + 2)); \
+      acc = AND(acc, AND(SHUF(l2, AND(v, m0f)), SHUF(h2, AND(SRLI(v, 4), m0f)))); \
+    } \
+    unsigned m = ~(unsigned)MOVEMASK(CMPEQ(acc, z)); \
+    if (W == 16) m &= 0xffffu; \
+    if (m != 0) return i + __builtin_ctz(m); \
+  } \
+  *next = i; \
+  return -1;
+
+#define RENI_LOAD128(p) _mm_loadu_si128((const __m128i*)(p))
+__attribute__((target("ssse3"))) static NI reni_shuf16(
+    const unsigned char* d, NI i, NI starts, const unsigned char* lo,
+    const unsigned char* hi, int plen, NI* next) {
+  RENI_SHUF_BODY(16, __m128i, _mm_loadu_si128, _mm_set1_epi8, _mm_and_si128,
+    _mm_shuffle_epi8, _mm_srli_epi16, _mm_cmpeq_epi8, _mm_setzero_si128,
+    _mm_movemask_epi8, RENI_LOAD128)
+}
+
+#define RENI_BCAST256(p) _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(p)))
+__attribute__((target("avx2"))) static NI reni_shuf32(
+    const unsigned char* d, NI i, NI starts, const unsigned char* lo,
+    const unsigned char* hi, int plen, NI* next) {
+  RENI_SHUF_BODY(32, __m256i, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_and_si256,
+    _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_cmpeq_epi8, _mm256_setzero_si256,
+    _mm256_movemask_epi8, RENI_BCAST256)
+}
+
+static int reni_shuffle_width(void) {
+  __builtin_cpu_init();
+  if (__builtin_cpu_supports("avx2")) return 32;
+  if (__builtin_cpu_supports("ssse3")) return 16;
+  return 0;
+}
+"""
+  .}
+
+  proc shuf16(
+    d: ptr UncheckedArray[char],
+    i, starts: int,
+    lo, hi: pointer,
+    plen: cint,
+    next: var int,
+  ): int {.importc: "reni_shuf16", nodecl.}
+
+  proc shuf32(
+    d: ptr UncheckedArray[char],
+    i, starts: int,
+    lo, hi: pointer,
+    plen: cint,
+    next: var int,
+  ): int {.importc: "reni_shuf32", nodecl.}
+
+  proc cShuffleWidth(): cint {.importc: "reni_shuffle_width", nodecl.}
+
+const ShuffleWidthCap {.intdefine: "reniShuffleWidth".} = 32
+  ## The widest bucket scan to use: ``-d:reniShuffleWidth=16`` tests the
+  ## SSSE3 loop on an AVX2 CPU, and ``0`` leaves the scan unused.
+static:
+  doAssert ShuffleWidthCap in [0, 16, 32], "-d:reniShuffleWidth takes 0, 16 or 32"
+
+when ShuffleScan:
+  let cpuShuffleWidth = uint8(min(int(cShuffleWidth()), ShuffleWidthCap))
+    ## Asked once, at module init, before any thread compiles a pattern:
+    ## ``__builtin_cpu_init`` writes libgcc's CPU model, which threads
+    ## asking at once would race on.
+
+proc shuffleWidth*(): uint8 {.inline.} =
+  ## Starts the bucket scan reads at a time on this CPU: 32 under AVX2, 16
+  ## under SSSE3, else 0 (no bucket scan).
+  when ShuffleScan: cpuShuffleWidth else: 0
+
 proc findAnyByte*(
     data: ptr UncheckedArray[char], start, size: int, bs: set[uint8], sc: ByteSetScan
 ): int {.inline.} =
@@ -383,11 +519,57 @@ proc rfindAnyByte*(
       return e
   -1
 
+func bucketsHold(
+    data: ptr UncheckedArray[char], i: int, ps: PrefixScan
+): bool {.inline.} =
+  ## Whether some bucket of ``ps`` (``shuffle``) holds at the start ``i``,
+  ## whose ``len`` bytes are all there.
+  var acc = 0xFF'u8
+  for k in 0 ..< ps.len:
+    let b = uint8(data[i + k])
+    acc = acc and ps.nibLo[k][b and 15] and ps.nibHi[k][b shr 4]
+  acc != 0
+
+when ShuffleScan:
+  proc findBuckets(
+      data: ptr UncheckedArray[char], start, starts: int, ps: PrefixScan
+  ): int {.noinline.} =
+    ## [findPrefix] under ``shuffle``, over the starts ``[start, starts)``.
+    ## Out of line: in it, the set scan's callers lost up to 9%
+    ## (``[0-9][0-9a-f]{3}`` under line mode).
+    var i = start
+    let probe = min(starts, start + PrefixProbe)
+    while i < probe:
+      if bucketsHold(data, i, ps):
+        return i
+      inc i
+    if ps.shuffle == 32 and starts - i >= 32:
+      let hit = shuf32(data, i, starts, addr ps.nibLo, addr ps.nibHi, cint(ps.len), i)
+      if hit >= 0:
+        return hit
+    if starts - i >= 16:
+      let hit = shuf16(data, i, starts, addr ps.nibLo, addr ps.nibHi, cint(ps.len), i)
+      if hit >= 0:
+        return hit
+    if i < starts and starts - start >= 16:
+      # The last starts as one block ending at ``starts``, as [findBlocks]
+      # ends.  Those it reads again held no bucket, so its first hit is new.
+      var past: int
+      return shuf16(
+        data, starts - 16, starts, addr ps.nibLo, addr ps.nibHi, cint(ps.len), past
+      )
+    while i < starts:
+      if bucketsHold(data, i, ps):
+        return i
+      inc i
+    -1
+
 proc findPrefix*(
     data: ptr UncheckedArray[char], start, size: int, ps: PrefixScan
 ): int =
   ## First index in ``[start, size)`` where ``ps`` holds, reading no byte at
-  ## or past ``size``, or -1.
+  ## or past ``size``, or -1.  Under ``shuffle``, where its buckets hold
+  ## ([bucketsHold]) rather than its ``sets``.
   var i = start
   let starts = size - ps.len + 1
   # Past ``starts`` a whole prefix does not fit: only ``early`` holds there.
@@ -401,6 +583,9 @@ proc findPrefix*(
         if k == ps.len or ps.early and uint8(data[i + k - 1]) >= 0x80'u8:
           return i
 
+  when ShuffleScan:
+    if ps.shuffle != 0:
+      return findBuckets(data, start, starts, ps)
   let probe = min(last, start + PrefixProbe)
   while i < probe:
     testAt(i)
