@@ -3091,6 +3091,10 @@ proc lineLiteral(ast: Node, flags: RegexFlags): RequiredLiteral =
       result.kind = rlSet
       result.set = w.set.bs
 
+const
+  HighBytes = {0x80'u8 .. 0xFF'u8} ## The bytes past ASCII.
+  AllBytes = {0'u8 .. 0xFF'u8} ## What a bucket holds where nothing is known.
+
 type MatchPrefix = object
   ## The bytes a node's matches begin with, a set for each of the first
   ## ``len``.  ``whole`` when every match consumes exactly those, so what
@@ -3345,12 +3349,20 @@ proc nibbleShare(bs: set[uint8]): float =
       l = l and (l - 1)
   w.float / TotalWeight.float
 
+func isOneLetter(bs: set[uint8]): bool =
+  ## Whether ``bs`` is one byte, or an ASCII letter in both cases: what
+  ## ``(?i)`` leaves of one, the bytes past ASCII cut off.
+  if isSingleByte(bs):
+    return true
+  let lo = leastByte(bs)
+  lo in ord('A') .. ord('Z') and bs == {uint8(lo), uint8(lo + 0x20)}
+
 proc bucketRate(sets: openArray[set[uint8]]): float =
   ## [prefixRate] of one bucket, as the bucket scan reads it.  A repeated
-  ## byte counts again (``foo``), a repeated class does not.
+  ## letter counts again (``foo``, ``(?i)foo``), a repeated class does not.
   result = 1.0
   for k in countdown(sets.len - 1, 0):
-    if k == 0 or sets[k] notin sets.toOpenArray(0, k - 1) or isSingleByte(sets[k]):
+    if k == 0 or sets[k] notin sets.toOpenArray(0, k - 1) or isOneLetter(sets[k]):
       result = result * nibbleShare(sets[k])
 
 const MaxBuckets = 8 ## The bucket scan's, a bit of a byte each.
@@ -3363,12 +3375,21 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8): PrefixScan =
   ##
   ## Also nil where a position holds no byte, or where the first holds every
   ## run [leadSetScan] could send the block loop by: from 0x00 to 0xFF.
+  ##
+  ## Under ``early``, a way's byte past ASCII is a way of its own, every byte
+  ## after it: ``(?i)bar`` is ``[Bb][Aa][Rr]`` and ``[Bb][\xE1\xF0]..``
+  ## (``ẚ`` folds to ``aʾ``).
   for k in 0 ..< p.len:
     if p.sets[k] == {}:
       return nil
   if 0'u8 in p.sets[0] and 0xFF'u8 in p.sets[0] and initByteSetScan(p.sets[0]).runs == 0:
     return nil
   var ways = newSeqOfCap[array[MaxPrefixLen, set[uint8]]](max(p.alts.len, 1))
+  template offer(t: array[MaxPrefixLen, set[uint8]]) =
+    # Past a few, alike ways are found next to each other once sorted.
+    if p.alts.len > MaxBuckets or t notin ways:
+      ways.add t
+
   for w in 0 ..< max(p.alts.len, 1):
     var t: array[MaxPrefixLen, set[uint8]]
     for k in 0 ..< p.len:
@@ -3377,9 +3398,25 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8): PrefixScan =
           p.sets[k]
         else:
           p.alts[w][k]
-    # Past a few, alike ways are found next to each other once sorted.
-    if p.alts.len > MaxBuckets or t notin ways:
-      ways.add t
+    if p.early:
+      # A byte past ASCII ends what is known of its way: it is a way of its
+      # own, any byte after it.  The ASCII bytes go on.
+      var whole = true
+      for k in 0 ..< p.len:
+        let high = t[k] * HighBytes
+        if high != {}:
+          var h = t
+          h[k] = high
+          for j in k + 1 ..< p.len:
+            h[j] = AllBytes
+          offer(h)
+          t[k] = t[k] - HighBytes
+          if t[k] == {}:
+            whole = false
+            break
+      if not whole:
+        continue
+    offer(t)
   if ways.len > MaxBuckets:
     # By the least byte at each position, the first the most significant;
     # then by the whole sets, so that equal ways end up side by side.
@@ -3413,7 +3450,8 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8): PrefixScan =
     rate += bucketRate(buckets[b].toOpenArray(0, p.len - 1))
   if rate * PrefixGain > share or rate * PrefixRarity > 1.0:
     return nil
-  result = PrefixScan(len: p.len, sets: p.sets, shuffle: width, rate: rate)
+  result =
+    PrefixScan(len: p.len, early: p.early, sets: p.sets, shuffle: width, rate: rate)
   for k in 0 ..< p.len:
     result.scans[k] = initByteSetScan(p.sets[k])
   for b in 0 ..< n:
@@ -3434,7 +3472,7 @@ proc matchPrefix(ast: Node, flags: RegexFlags, fc: FirstCharInfo): PrefixScan =
     if fc.kind != fcByteSet or width == 0 and setWeight(fc.bytes) <= PrefixMinWeight:
       return nil
     for early in [false, true]:
-      var p = MatchPrefix(whole: true, early: early, ways: width != 0 and not early)
+      var p = MatchPrefix(whole: true, early: early, ways: width != 0)
       p.addPrefix(ast, flags)
       var high = false
       for k in 0 ..< p.len:
@@ -3652,13 +3690,11 @@ type
 
   TailWalk = object
     ## A walk over a pattern from its end to its start.  ``bytes`` is what the
-    ## nodes passed may have consumed as the line's last byte.
+    ## nodes passed may have consumed as the line's last byte.  A subject line
+    ## mode searches is well-formed, so a character past ASCII ends with a
+    ## byte of [HighBytes] and holds no ASCII byte.
     state: TailState
     bytes: set[uint8]
-
-const HighBytes = {0x80'u8 .. 0xFF'u8}
-  ## What a character past ASCII may end with.  A subject line mode searches
-  ## is well-formed, so such a character holds no ASCII byte.
 
 proc consume(w: var TailWalk, bs: set[uint8]) =
   ## One character that ends with a byte of ``bs``, ``{}`` where not known.
