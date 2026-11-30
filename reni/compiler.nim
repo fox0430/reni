@@ -2702,18 +2702,34 @@ const LeadScanWeight = 120
 
 const RarePairWeight = 6
   ## A pair no heavier than this keeps its ``memchr`` cursors even where there
-  ## is a prefix: they look for both bytes by ``memchr`` from the start, where
-  ## [findPrefix] does only after a stretch without either.
+  ## is a set prefix: they look for both bytes by ``memchr`` from the start,
+  ## where [findPrefix] does only after a stretch without either.  A bucket
+  ## prefix (``shuffle``) is read instead, cursors or not: ``TODO|FIXME``.
 
 proc leadSetScan(fc: FirstCharInfo, prefix: PrefixScan): ByteSetScan =
   ## The scan's lead set laid out for the block scan, or ``runs`` 0 where it
   ## reads a byte at a time: a heavy set, and a pair, which the scan looks
   ## for with a ``memchr`` cursor per byte.  Under ``prefix`` the first
   ## position's, some or all of ``fc.bytes``, so that ``runs`` sends the scan
-  ## to the block loop.
+  ## to the block loop.  Under a bucket prefix, where that has too many runs,
+  ## a range around it instead, which no one reads but for ``runs``: the
+  ## scan reads the prefix, and line mode reads ``leadScan`` only without
+  ## one.
   if prefix != nil:
-    if not fc.pairOk or setWeight(fc.bytes) > RarePairWeight:
+    if not fc.pairOk or setWeight(fc.bytes) > RarePairWeight or prefix.shuffle != 0:
       result = prefix.scans[0]
+      if result.runs == 0 and prefix.shuffle != 0:
+        # Too many runs for the block test, which the bucket scan does not
+        # read: one run from its least byte to its greatest sends it there.
+        # [shuffleLayOut] refuses an empty set, and a range of every byte.
+        var lo, hi = -1
+        for b in prefix.sets[0]:
+          if lo < 0:
+            lo = int(b)
+          hi = int(b)
+        result = initByteSetScan({uint8(lo) .. uint8(hi)})
+        when not defined(release):
+          doAssert result.runs != 0
   elif fc.kind == fcByteSet and not fc.pairOk and setWeight(fc.bytes) <= LeadScanWeight:
     result = initByteSetScan(fc.bytes)
 
@@ -3085,6 +3101,22 @@ type MatchPrefix = object
   whole: bool
   early: bool
   sets: array[MaxPrefixLen, set[uint8]]
+  ways: bool ## Whether ``alts`` is kept, for [shuffleLayOut].
+  alts: seq[array[MaxPrefixLen, set[uint8]]]
+    ## Under ``ways``: ``sets`` way by way, each the bytes of the matches one
+    ## way through the alternations; their union by position is ``sets``.
+    ## Empty for a single way, ``sets`` itself, so a pattern without an
+    ## alternation allocates nothing.
+
+const MaxPrefixAlts = 64
+  ## Ways an alternation may leave before they are kept as their union.
+
+proc put(p: var MatchPrefix, bs: set[uint8]) =
+  ## ``bs`` at the next position, in every way too.
+  p.sets[p.len] = bs
+  for a in p.alts.mitems:
+    a[p.len] = bs
+  inc p.len
 
 proc add(p: var MatchPrefix, bs: set[uint8], goesOn: bool) =
   ## One more character, which begins with a byte of ``bs``.  Only a byte
@@ -3093,8 +3125,7 @@ proc add(p: var MatchPrefix, bs: set[uint8], goesOn: bool) =
   if bs == {}:
     p.whole = false
     return
-  p.sets[p.len] = bs
-  inc p.len
+  p.put(bs)
   if p.len == MaxPrefixLen or not goesOn or
       not p.early and bs * {0x80'u8 .. 0xFF'u8} != {}:
     p.whole = false
@@ -3106,8 +3137,7 @@ proc addRune(p: var MatchPrefix, cp: int32, flags: RegexFlags) =
     var buf: array[4, char]
     for i in 0 ..< utf8Encode(cp, buf):
       if p.len < MaxPrefixLen:
-        p.sets[p.len] = {uint8(buf[i])}
-        inc p.len
+        p.put({uint8(buf[i])})
     if p.len == MaxPrefixLen:
       p.whole = false
   elif cp >= 0x80:
@@ -3181,6 +3211,17 @@ proc addPrefix(p: var MatchPrefix, node: Node, flags: RegexFlags) =
       if i == 0:
         all = b
       else:
+        if all.ways:
+          # Before the union below: the first branch's sets are its way.
+          if all.alts.len == 0:
+            all.alts = @[all.sets]
+          if all.alts.len + max(b.alts.len, 1) > MaxPrefixAlts:
+            all.ways = false
+            all.alts = @[]
+          elif b.alts.len == 0:
+            all.alts.add b.sets
+          else:
+            all.alts.add b.alts
         all.whole = all.whole and b.whole and all.len == b.len
         all.len = min(all.len, b.len)
         for k in 0 ..< all.len:
@@ -3206,9 +3247,10 @@ const
     ## to leave, by weight.
   PrefixRarity = 50 ## It is to leave at most one start in this many.
   PrefixMinWeight = 4
-    ## A set no heavier than this ([setWeight]) is rare enough by itself:
-    ## line mode took ``日本|中国`` (2) 85 ms over the GREP corpus by its set
-    ## and 163 by the prefix.
+    ## A set no heavier than this ([setWeight]) is rare enough by itself for
+    ## a set prefix: line mode took ``日本|中国`` (2) 85 ms over the GREP
+    ## corpus by its set and 163 by the prefix.  A bucket prefix may still be
+    ## laid out over it ([matchPrefix]).
 
 func weightShare(bs: set[uint8]): float =
   ## The share of bytes expected to be in ``bs``.
@@ -3232,6 +3274,14 @@ proc prefixRate(p: MatchPrefix | PrefixScan): float =
           weightShare(bs * {0x80'u8 .. 0xFF'u8})
       else:
         result = result * weightShare(bs)
+
+proc scanRate(p: PrefixScan): float =
+  ## The share of positions the scan leaves by ``p``: by its buckets where it
+  ## has them, which the union of its sets ([prefixRate]) overstates.
+  if p.shuffle != 0:
+    p.rate
+  else:
+    prefixRate(p)
 
 proc prefixServes(p: MatchPrefix | PrefixScan, share: float): bool =
   ## Whether ``p`` leaves few enough positions next to one that leaves
@@ -3257,6 +3307,118 @@ proc layOut(p: MatchPrefix, share: float): PrefixScan =
         return nil
       break
 
+func isSingleByte(bs: set[uint8]): bool =
+  ## Whether ``bs`` has one member, without ``card``'s library call.
+  let words = cast[array[4, uint64]](bs)
+  var seen = false
+  for w in words:
+    if w != 0:
+      if seen or (w and (w - 1)) != 0:
+        return false
+      seen = true
+  seen
+
+func leastByte(bs: set[uint8]): int =
+  ## The least member of ``bs``, or 256 for none, without walking its bytes.
+  when cpuEndian == littleEndian:
+    let words = cast[array[4, uint64]](bs)
+    for i, w in words:
+      if w != 0:
+        return i * 64 + countTrailingZeroBits(w)
+  else:
+    for x in bs:
+      return int(x)
+  256
+
+proc nibbleShare(bs: set[uint8]): float =
+  ## [weightShare] of what the bucket scan takes for ``bs``: each byte whose
+  ## nibbles both come from bytes of it.
+  let (lo, hi) = nibbleMasks(bs)
+  var w = 0
+  var h = hi
+  while h != 0:
+    let hb = countTrailingZeroBits(h)
+    h = h and (h - 1)
+    var l = lo
+    while l != 0:
+      w += ByteWeight[uint8((hb shl 4) or countTrailingZeroBits(l))]
+      l = l and (l - 1)
+  w.float / TotalWeight.float
+
+proc bucketRate(sets: openArray[set[uint8]]): float =
+  ## [prefixRate] of one bucket, as the bucket scan reads it.  A repeated
+  ## byte counts again (``foo``), a repeated class does not.
+  result = 1.0
+  for k in countdown(sets.len - 1, 0):
+    if k == 0 or sets[k] notin sets.toOpenArray(0, k - 1) or isSingleByte(sets[k]):
+      result = result * nibbleShare(sets[k])
+
+const MaxBuckets = 8 ## The bucket scan's, a bit of a byte each.
+
+proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8): PrefixScan =
+  ## ``p`` laid out for the bucket scan, a branch of its alternations to a
+  ## bucket, or nil where that leaves no fewer positions than ``share``
+  ## asks.  Past [MaxBuckets] ways, neighbours once sorted share one:
+  ## ``grault|garply`` begin alike.
+  ##
+  ## Also nil where a position holds no byte, or where the first holds every
+  ## run [leadSetScan] could send the block loop by: from 0x00 to 0xFF.
+  for k in 0 ..< p.len:
+    if p.sets[k] == {}:
+      return nil
+  if 0'u8 in p.sets[0] and 0xFF'u8 in p.sets[0] and initByteSetScan(p.sets[0]).runs == 0:
+    return nil
+  var ways = newSeqOfCap[array[MaxPrefixLen, set[uint8]]](max(p.alts.len, 1))
+  for w in 0 ..< max(p.alts.len, 1):
+    var t: array[MaxPrefixLen, set[uint8]]
+    for k in 0 ..< p.len:
+      t[k] =
+        if p.alts.len == 0:
+          p.sets[k]
+        else:
+          p.alts[w][k]
+    # Past a few, alike ways are found next to each other once sorted.
+    if p.alts.len > MaxBuckets or t notin ways:
+      ways.add t
+  if ways.len > MaxBuckets:
+    # By the least byte at each position, the first the most significant;
+    # then by the whole sets, so that equal ways end up side by side.
+    var keyed = newSeqOfCap[(int, int)](ways.len)
+    for i, t in ways:
+      var key = 0
+      for k in 0 ..< MaxPrefixLen:
+        key = key * 512 + leastByte(t[k])
+      keyed.add (key, i)
+    keyed.sort do(x, y: (int, int)) -> int:
+      result = cmp(x[0], y[0])
+      if result == 0:
+        let a = cast[array[MaxPrefixLen * 4, uint64]](ways[x[1]])
+        let b = cast[array[MaxPrefixLen * 4, uint64]](ways[y[1]])
+        for j in 0 ..< a.len:
+          if a[j] != b[j]:
+            return cmp(a[j], b[j])
+    var sorted = newSeqOfCap[array[MaxPrefixLen, set[uint8]]](ways.len)
+    for (_, i) in keyed:
+      if sorted.len == 0 or sorted[^1] != ways[i]:
+        sorted.add ways[i]
+    ways = move sorted
+  let n = min(ways.len, MaxBuckets)
+  var buckets: array[MaxBuckets, array[MaxPrefixLen, set[uint8]]]
+  for i, t in ways:
+    let b = i * n div ways.len
+    for k in 0 ..< p.len:
+      buckets[b][k] = buckets[b][k] + t[k]
+  var rate = 0.0
+  for b in 0 ..< n:
+    rate += bucketRate(buckets[b].toOpenArray(0, p.len - 1))
+  if rate * PrefixGain > share or rate * PrefixRarity > 1.0:
+    return nil
+  result = PrefixScan(len: p.len, sets: p.sets, shuffle: width, rate: rate)
+  for k in 0 ..< p.len:
+    result.scans[k] = initByteSetScan(p.sets[k])
+  for b in 0 ..< n:
+    result.addBucket(b, buckets[b].toOpenArray(0, p.len - 1))
+
 proc matchPrefix(ast: Node, flags: RegexFlags, fc: FirstCharInfo): PrefixScan =
   ## The scan's [PrefixScan], or nil where the first byte serves as well.
   ## Without ``early`` first: a case-sensitive ``日本`` is read on past its
@@ -3268,10 +3430,11 @@ proc matchPrefix(ast: Node, flags: RegexFlags, fc: FirstCharInfo): PrefixScan =
   ## set: it leaves out what a look-ahead or a fold rules out, which the walk
   ## does not see.
   when BlockScan:
-    if fc.kind != fcByteSet or setWeight(fc.bytes) <= PrefixMinWeight:
+    let width = shuffleWidth()
+    if fc.kind != fcByteSet or width == 0 and setWeight(fc.bytes) <= PrefixMinWeight:
       return nil
     for early in [false, true]:
-      var p = MatchPrefix(whole: true, early: early)
+      var p = MatchPrefix(whole: true, early: early, ways: width != 0 and not early)
       p.addPrefix(ast, flags)
       var high = false
       for k in 0 ..< p.len:
@@ -3279,7 +3442,17 @@ proc matchPrefix(ast: Node, flags: RegexFlags, fc: FirstCharInfo): PrefixScan =
       if p.len > 0:
         # Both hold every byte a match begins with.
         p.sets[0] = p.sets[0] * fc.bytes
-      result = layOut(p, weightShare(fc.bytes))
+        for a in p.alts.mitems:
+          a[0] = a[0] * fc.bytes
+      # The set scan loses to what it would replace on a light first set,
+      # the bucket scan does not.
+      if setWeight(fc.bytes) > PrefixMinWeight:
+        result = layOut(p, weightShare(fc.bytes))
+      # One way gains nothing by buckets over a set scan that serves.
+      if p.len >= 2 and (p.alts.len > 1 or width != 0 and not early and result == nil):
+        let s = shuffleLayOut(p, weightShare(fc.bytes), width)
+        if s != nil and (result == nil or s.rate < prefixRate(result)):
+          result = s
       if result != nil or not high:
         # ``early`` changes nothing where every set is ASCII.
         return
@@ -3296,8 +3469,13 @@ proc prefixPicksLines(
     # The second position's set is laid out, so it lacks some byte, and
     # [lineLiteral] walks the node it comes from and takes it or a lighter one.
     doAssert lineLit.kind != rlNone
-  lineLit.kind == rlSet and setWeight(lineLit.set) > PrefixMinWeight and
-    prefixRate(prefix) < weightShare(lineLit.set)
+  if lineLit.kind != rlSet:
+    return false
+  if prefix.shuffle != 0:
+    # The bucket scan reads as fast as the set's.
+    return scanRate(prefix) < weightShare(lineLit.set)
+  setWeight(lineLit.set) > PrefixMinWeight and
+    scanRate(prefix) < weightShare(lineLit.set)
 
 type RunWalk = object
   ## [lineRun]'s walk.  ``open`` holds the runs that the node that comes next
@@ -3451,7 +3629,7 @@ proc lineRun(
       return nil
     var share = weightShare(lineLit.set)
     if prefixLines:
-      share = min(share, prefixRate(prefix))
+      share = min(share, scanRate(prefix))
     for early in [false, true]:
       if early and prefixLines:
         # ``(?i)picker`` took 79 ms over the GREP corpus by its prefix of two

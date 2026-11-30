@@ -656,6 +656,9 @@ proc lineCandidate(s: string, regex: Regex, p: int): int =
       else:
         min(a, b)
     else:
+      # As in [stretchCandidate]: no prefix without a ``lineLit``.
+      when not defined(release):
+        doAssert regex.prefixScan == nil
       indexOfAnyByte(s, p, fc.bytes, regex.leadScan)
   of fcNone, fcAnchorStart, fcLineStart:
     p
@@ -793,7 +796,10 @@ proc stretchCandidate(s: string, regex: Regex, p, last: int, hitA, hitB: var int
       -1
     else:
       # No prefix here, which would leave a ``lineLit`` (``prefixPicksLines``),
-      # so ``leadScan`` is ``fc.bytes`` laid out.
+      # so ``leadScan`` is ``fc.bytes`` laid out: under a bucket prefix it
+      # may hold other bytes.
+      when not defined(release):
+        doAssert regex.prefixScan == nil
       indexOfAnyByte(view, p, fc.bytes, regex.leadScan)
   of fcNone, fcAnchorStart, fcLineStart:
     p

@@ -7,7 +7,7 @@
 import std/[importutils, random, strutils, unittest]
 
 import reni
-import reni/byte_scan
+import reni/byte_scan {.all.}
 import reni/types {.all.}
 
 privateAccess(Regex)
@@ -196,6 +196,75 @@ suite "findPrefix":
           inc hits
     check hits > 500
 
+suite "findPrefix by buckets":
+  test "agrees with a start at a time":
+    # Up to eight buckets of literals and small classes, at every width the
+    # CPU has: the 32-start loop, the 16-start one, and the starts after.
+    var r = initRand(20261130)
+    var hits = 0
+    for width in [16'u8, 32'u8]:
+      if width > shuffleWidth():
+        continue
+      for round in 0 ..< 600:
+        let ps = PrefixScan(len: 2 + r.rand(1), shuffle: width)
+        var alphabet: seq[char]
+        let nb = 1 + r.rand(7)
+        var tuples: seq[array[MaxPrefixLen, set[uint8]]]
+        for b in 0 ..< nb:
+          var t: array[MaxPrefixLen, set[uint8]]
+          for k in 0 ..< ps.len:
+            for _ in 0 .. (if r.rand(3) == 0: r.rand(3) else: 0):
+              let c = char(
+                if r.rand(5) == 0:
+                  r.rand(255)
+                else:
+                  r.rand(97 .. 122)
+              )
+              t[k].incl uint8(c)
+              alphabet.add c
+            ps.sets[k] = ps.sets[k] + t[k]
+          ps.addBucket(b, t)
+          tuples.add t
+        let n = 1 + r.rand(150)
+        var s = newString(n)
+        for i in 0 ..< n:
+          s[i] =
+            if r.rand(3) == 0:
+              alphabet[r.rand(alphabet.high)]
+            else:
+              '.'
+        for _ in 0 .. r.rand(2):
+          # A whole start of some bucket.
+          let t = tuples[r.rand(tuples.high)]
+          let at = r.rand(n - 1)
+          for k in 0 ..< min(ps.len, n - at):
+            for b in t[k]:
+              s[at + k] = char(b)
+              break
+        for start in 0 .. n:
+          for size in [n, max(start, n - 1), min(n, start + 17), min(n, start + 40)]:
+            var want = -1
+            for i in start .. size - ps.len:
+              if bucketsHold(bytesOf(s), i, ps):
+                want = i
+                break
+            let got = findPrefix(bytesOf(s), start, size, ps)
+            check got == want
+            if got >= 0:
+              inc hits
+            # A bucket's own bytes always hold: nothing is passed over.
+            block first:
+              for i in start .. size - ps.len:
+                for t in tuples:
+                  var all = true
+                  for k in 0 ..< ps.len:
+                    all = all and uint8(s[i + k]) in t[k]
+                  if all:
+                    check got >= 0 and got <= i
+                    break first
+    if shuffleWidth() > 0:
+      check hits > 1000
+
 proc spans(s: string, r: Regex): seq[Span] =
   for m in s.findAll(r):
     result.add m.matchSpan
@@ -218,13 +287,15 @@ suite "searches over the block scan":
     "(?i)hax", "(?i)stop|halt", "(?i)while", "[A-Z][A-Z_]+b", "\\Rqz|zqb",
     "[bq](?=o)o|(?<=f)oq", "(?:qu){2}x|zzb", "(?i)\\s*picker", "(?i)\\w+stop",
     "\\w+(?:foo|bar)", "(?i)\\w*(?:while|hax)", "(?i)a\\w*sst?op", "[qz].*(?:foo|bar)",
-    "(?i)\\s*stop", "(?i)\\w+hax",
+    "(?i)\\s*stop", "(?i)\\w+hax", "foo|bar", "TODO|FIXME",
+    "ab|cd|ef|gh|ij|kl|mn|op|qr", "\\b(?:proc|func)\\b", "(?:fo|ba)[a-z]x", "é|ab",
+    "q(?:ux|uu)|zé", "aqx|cqx|eqx|gqx|iqx|kqx|mqx|oqx|qqx|sqx",
   ]
   const pieces = [
     "a", "b", "q", "z", "x", "K", "_", "AB", " ", "\n", "é", "ü", "\xE9", "\xF0",
     "\x80", "foo", "bar", "picker", "PiCkEr", "quux", "\xE2\x84\xAA", "e", "de", "ẞ",
     "ﬃ", "ẖ", "ﬆ", "ﬀ", "ſ", "h", "H", "s", "t", "stop", "While", "ha", "op",
-    "\xC1\xB3", "\xE0\x81\xB3",
+    "\xC1\xB3", "\xE0\x81\xB3", "TODO", "FIX", "proc", "func", "cd", "ux",
   ]
 
   test "a lead set is laid out where it is rare":
@@ -234,25 +305,60 @@ suite "searches over the block scan":
     check re("[a-z]+_").leadScan.runs == 0
     check re(r"\d{6,}").leadScan.runs > 0
 
+  test "a prefix is laid out by buckets where the CPU has the scan":
+    if shuffleWidth() > 0:
+      for pat in [
+        "foo|bar|baz|qux|quux|corge|grault|garply", "foo|bar", "TODO|FIXME",
+        r"\b(proc|func|method|iterator)\b", "fuzzyRank|newPicker",
+      ]:
+        check re(pat).prefixScan != nil and re(pat).prefixScan.shuffle > 0
+      # The pair's cursors give way to the bucket scan, which line mode
+      # picks its lines by.
+      let todo = re("TODO|FIXME", {rfLineMode})
+      check todo.leadScan.runs > 0 and todo.prefixLines
+      # A run is weighed against the buckets' rate, not the union of the
+      # sets': here the run beats the union and loses to the buckets.
+      let buckets = re(r"(?:ta|ne|si|or)\s+[xzk][qjv]", {rfLineMode})
+      check buckets.prefixLines and buckets.lineRun == nil
+      # One way, nothing to split: the set scan as before.
+      check re("(?i)picker").prefixScan.shuffle == 0
+      check re("[0-9][0-9a-f]{3}").prefixScan.shuffle == 0
+      check re("foo").prefixScan == nil
+      check re("foo|b|qux").prefixScan == nil
+      # A first set of more runs than the block test takes still sends the
+      # search to the bucket scan.
+      let many = re("aqx|cqx|eqx|gqx|iqx|kqx|mqx|oqx|qqx|sqx")
+      check many.prefixScan.scans[0].runs == 0 and many.prefixScan.shuffle > 0
+      check many.leadScan.runs > 0
+      # Past eight ways, a way met twice takes no bucket share of its own,
+      # though another of its first bytes sorts between them.
+      let twice = re("a[bc]q|abq|a[bc]q|eqz|gqz|iqz|kqz|mqz|oqz|sqz").prefixScan
+      let once = re("a[bc]q|abq|eqz|gqz|iqz|kqz|mqz|oqz|sqz").prefixScan
+      check twice.shuffle > 0 and once.shuffle > 0
+      check twice.rate == once.rate
+      check twice.nibLo == once.nibLo and twice.nibHi == once.nibHi
+
   test "a prefix is laid out where it is rarer than the first byte":
     when BlockScan:
-      check re("foo|bar|baz|qux|quux|corge|grault|garply").prefixScan.len == 3
-      check re("(?i)foo|bar").prefixScan.early
+      # Whether or not the bucket scan is there.
       check re("[A-Z]{3,}_[A-Z]+").prefixScan == nil
       check re(r"\w+_\w+\(").prefixScan == nil
       check re("foo").prefixScan == nil
       # A branch of one character leaves nothing to test after the first.
       check re("foo|b|qux").prefixScan == nil
-      check re("foo|bar|qux", {rfLineMode}).prefixLines
-      # A rare pair keeps its cursors, and a rare line set picks its lines.
-      let todo = re("TODO|FIXME", {rfLineMode})
-      check todo.leadScan.runs == 0 and not todo.prefixLines
-      check re("日本|中国").prefixScan == nil
       # What is weighed is what the first byte alone looks for, less what a
       # look-ahead takes from it.
       check re("(?=[~@#])[!-/:-@~][0-9]").prefixScan == nil
       # A set that holds an earlier one is not the runs of that one.
       check re("[0-9][0-9a-f]{3}").prefixScan != nil
+      check re("foo|bar|qux", {rfLineMode}).prefixLines
+      if shuffleWidth() == 0:
+        check re("foo|bar|baz|qux|quux|corge|grault|garply").prefixScan.len == 3
+        check re("(?i)foo|bar").prefixScan.early
+        # A rare pair keeps its cursors, and a rare line set picks its lines.
+        let todo = re("TODO|FIXME", {rfLineMode})
+        check todo.leadScan.runs == 0 and not todo.prefixLines
+        check re("日本|中国").prefixScan == nil
     else:
       check re("foo|bar|qux").prefixScan == nil
 
