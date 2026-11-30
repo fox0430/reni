@@ -290,12 +290,15 @@ suite "searches over the block scan":
     "(?i)\\s*stop", "(?i)\\w+hax", "foo|bar", "TODO|FIXME",
     "ab|cd|ef|gh|ij|kl|mn|op|qr", "\\b(?:proc|func)\\b", "(?:fo|ba)[a-z]x", "é|ab",
     "q(?:ux|uu)|zé", "aqx|cqx|eqx|gqx|iqx|kqx|mqx|oqx|qqx|sqx",
+    "(?i)foo|bar|baz|qux|quux|corge|grault|garply",
+    "(?i)error|warning|fatal|panic|abort|trace|debug|info|notice", "(?i)xss|yss|zss",
   ]
   const pieces = [
     "a", "b", "q", "z", "x", "K", "_", "AB", " ", "\n", "é", "ü", "\xE9", "\xF0",
     "\x80", "foo", "bar", "picker", "PiCkEr", "quux", "\xE2\x84\xAA", "e", "de", "ẞ",
     "ﬃ", "ẖ", "ﬆ", "ﬀ", "ſ", "h", "H", "s", "t", "stop", "While", "ha", "op",
-    "\xC1\xB3", "\xE0\x81\xB3", "TODO", "FIX", "proc", "func", "cd", "ux",
+    "\xC1\xB3", "\xE0\x81\xB3", "TODO", "FIX", "proc", "func", "cd", "ux", "ﬁ",
+    "\xEF\xAC", "Error", "panic", "xs", "ſs",
   ]
 
   test "a lead set is laid out where it is rare":
@@ -320,6 +323,21 @@ suite "searches over the block scan":
       # sets': here the run beats the union and loses to the buckets.
       let buckets = re(r"(?:ta|ne|si|or)\s+[xzk][qjv]", {rfLineMode})
       check buckets.prefixLines and buckets.lineRun == nil
+      # Under (?i) a byte past ASCII (ẚ for a, ſ for s) is a way of its own,
+      # any byte after it; the letters go on as they would.
+      for pat in [
+        "(?i)foo|bar", "(?i)error|warning", r"\b(?i:proc|func|method|iterator)\b"
+      ]:
+        let ps = re(pat).prefixScan
+        check ps != nil and ps.shuffle > 0 and ps.early
+      for (pat, s, at) in [
+        ("(?i)foo|bar", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxBAR", 47),
+        ("(?i)foo|bar|sxy", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxſXY", 47),
+        ("(?i)foo|bar|bsx", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxbſx", 47),
+        ("(?i)foo|bar|fix", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxﬁx", 47),
+      ]:
+        check re(pat).prefixScan.shuffle > 0
+        check search(s, re(pat)).matchSpan.a == at
       # One way, nothing to split: the set scan as before.
       check re("(?i)picker").prefixScan.shuffle == 0
       check re("[0-9][0-9a-f]{3}").prefixScan.shuffle == 0
