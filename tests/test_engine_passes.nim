@@ -719,6 +719,72 @@ suite "sequence-run scan":
       check seqOk(pattern)
       check spans(subject, re(pattern)) == general(subject, pattern)
 
+  test "a capture around the body holds the last iteration":
+    # The run writes the span from the iteration ends it stores; a give-back
+    # to no iteration at all puts back what the group held before.
+    proc groups(subject: string, rx: Regex): seq[seq[Span]] =
+      for start in 0 .. subject.len:
+        let m = search(subject, rx, start)
+        result.add(
+          if m.found:
+            m.boundaries
+          else:
+            @[]
+        )
+
+    check seqOk("(\\w+\\s+){3}\\w+\\(")
+    check seqOk("(?<w>[ab]+[bc]+)+")
+    # A capture over part of the body, or a repeat of the capture alone
+    # around a body that is not a sequence of leaf runs, stays general.
+    check not seqOk("(?:(\\w+)\\s+){3}")
+    check not seqOk("(?:\\w+(\\s+)){3}")
+    check search("aa bb cc dd(", re("(\\w+\\s+){3}\\w+\\(")).boundaries ==
+      @[Span(a: 0, b: 12), Span(a: 6, b: 9)]
+    # From 1 the iteration ``(c`` fails at the ``\(``; zero iterations leave
+    # group 1 unset, not ``(c``'s span.
+    check search("a(c", re("(.?[a-c]++)*\\("), 1).boundaries ==
+      @[Span(a: 1, b: 2), UnsetSpan]
+    for (subject, pattern) in [
+      ("aa bb cc dd(", "(\\w+\\s+){3}\\w+\\("),
+      ("a(c", "(.?[a-c]++)*\\("),
+      ("aabbcc", "([ab]+[bc]+){2,}"),
+      ("aabbcc", "([ab]+[bc]+){2,}(?=c)"),
+      ("ababcc", "(?<n>[ab]+[bc]+)*c"),
+      ("ababab", "([ab]+[bc]+)*ab"),
+      ("ababx", "(?:([ab]+[bc]+){2}|\\1)+x"),
+    ]:
+      let rx = re(pattern)
+      check seqOkOn(rx)
+      let closed = re(pattern)
+      closeSeqRun(closed)
+      check groups(subject, rx) == groups(subject, closed)
+
+  test "a capture asking for more than its span refuses the run":
+    # A read of the group clears it on entry; a reference with a level needs
+    # close records (history, or open order for ``\k<n+0>`` over two groups).
+    # Either sends the repeat to the general path.
+    privateAccess(MatchContext)
+    for (subject, pattern, cap, closes) in [
+      ("aa bb aa ", "(\\w+\\s+){2}\\1", 1, false),
+      ("aa bb bb ", "(\\w+\\s+){2}\\1", 1, false),
+      ("ab ab ab x", "(?:([ab]+\\s+){2}|\\1)+x", 1, false),
+      ("aa bb bb ", "(\\w+\\s+){2}\\k<1+1>", 1, true),
+      ("aa bb bb ", "(?<n>x)?(?<n>\\w+\\s+){2}\\k<n+0>", 2, true),
+    ]:
+      let rx = re(pattern)
+      check seqOkOn(rx)
+      check rx.opensUnset(cap)
+      let ctx = newMatchContext()
+      ctx.resetForRegex(subject, rx.unsafeAddr, 1_000_000, 100)
+      check ctx.trackCloses == closes
+      ctx.seqCacheCap = int32(cap)
+      check ctx.seqRunCaptureRefused
+      let closed = re(pattern)
+      closeSeqRun(closed)
+      for start in 0 .. subject.len:
+        check search(subject, rx, start).boundaries ==
+          search(subject, closed, start).boundaries
+
   test "a scan's seq-region does not survive a search of another subject":
     # A search of another subject on this ctx must drop the region, or the
     # 0x80 in the first subject is never re-read.

@@ -328,6 +328,10 @@ type
     seqRegionHigh: bool
       ## Terminator is non-ASCII, so no accept set decides it.  Read only
       ## under ``seqRegionDone``.
+    seqCacheCap: int32
+      ## Group (1-based) of [seqRunCapture] around ``seqCacheNode``'s body, or
+      ## 0.  Here, not beside ``seqCacheK``, to sit in the padding before
+      ## ``seqRegionData``: the matcher's code moves with field offsets.
     seqRegionData: pointer
       ## Buffer the stretch was walked on.  ``releaseBorrowed`` clears
       ## ``subject``, so ``sameSubject`` is checked against this pointer.
@@ -3815,9 +3819,12 @@ proc ensureRepCap(ctx: MatchContext, n: int) {.inline.} =
     ctx.repPeak = n
 
 proc seqRunLoad(ctx: MatchContext, node: Node): int {.inline.} =
-  ## ``node``'s elements and accept sets, in the context's one slot.
+  ## ``node``'s elements and accept sets, in the context's one slot.  The
+  ## capture comes back through [seqRunShape]: any other lookup here moved
+  ## the code gcc makes for ``seqRunAdvance``'s loop, +1.2% to +3.5%
+  ## instructions on ``(?:\w+\s+){3,}``.
   if ctx.seqCacheNode != node.id:
-    ctx.seqCacheK = int32(seqRunShape(node, ctx.seqCacheElems))
+    ctx.seqCacheK = int32(seqRunShape(node, ctx.seqCacheElems, ctx.seqCacheCap))
     # A shape of none would spin: ``j == k`` advances nothing.
     doAssert ctx.seqCacheK >= 2, "quantSeqOk on a body of fewer than two leaf runs"
     ctx.seqCacheUnion = {}
@@ -3827,12 +3834,72 @@ proc seqRunLoad(ctx: MatchContext, node: Node): int {.inline.} =
     ctx.seqCacheNode = node.id
   int(ctx.seqCacheK)
 
+proc seqRunCaptureRefused(ctx: MatchContext): bool {.noinline.} =
+  ## Whether the group ``ctx.seqCacheCap`` names asks for more than its span:
+  ## a clear on entry ([clearOnOpen]) or a close record (history, open
+  ## order).  The general path then runs the repeat.  The close record is
+  ## needed: without it ``(\w+\s+){2}\k<1+1>`` on "aa bb bb " finds no match
+  ## and ``(?<n>x)?(?<n>\w+\s+){2}\k<n+0>`` meets a set group with no open
+  ## stamp.  For the clear on entry no row was found where lifting it
+  ## changes an answer.
+  ctx.trackCloses or ctx.regex[].opensUnset(int(ctx.seqCacheCap))
+
+proc seqRunWriteCapture(ctx: MatchContext, start, posOff, iters: int) {.noinline.} =
+  ## Write group ``ctx.seqCacheCap`` as a ``chSeqRun`` state of ``iters``
+  ## iterations from ``start`` leaves it: the last iteration, from the end
+  ## of the one before.  Each write of a span leaves an undo; the write for
+  ## no iterations leaves none (see below).
+  let capIdx = int(ctx.seqCacheCap)
+  if iters == 0:
+    # Only a later state has none (a first one of none has no later one), so
+    # the first state's undo lies just under the ``chSeqRun`` on top: put
+    # back the span from before the repeat.  Nothing follows this state.
+    # Every other capture write leaves an undo; this one needs none, as it
+    # writes exactly what that undo restores when the ``chSeqRun`` goes.
+    # Writing anything else here would need one.
+    when not defined(release):
+      let u = ctx.choicesLen - 2
+      doAssert u >= 0 and ctx.choices[u].kind == chUndoCapture and
+        int(ctx.choices[u].ucCapIdx) == capIdx, "first seqRun capture undo moved"
+    ctx.captures[capIdx] = ctx.choices[ctx.choicesLen - 2].ucSavedCap
+    ctx.capturesDirty = true
+    return
+  let a =
+    if iters == 1:
+      start
+    else:
+      ctx.repPositions[posOff + (iters - 1) * int(ctx.seqCacheK) - 1]
+  # ``pushChoice`` spelled out: one more call to it in this module, cold as
+  # it is, moved gcc's inlining in ``runMachine`` (+0.3% instructions on
+  # ``\w++\s``, which has no such repeat).
+  if ctx.choicesLen >= ctx.choices.len:
+    ctx.choices.setLen(max(16, ctx.choices.len * 2))
+  let undo = Choice(
+    kind: chUndoCapture,
+    ucCapIdx: int32(capIdx),
+    ucIndex: int32(capIdx - 1),
+    ucMyDepth: -1,
+    ucSavedCap: ctx.captures[capIdx],
+    ucSavedStackEntry: UnsetSpan,
+    ucFlags: ctx.flags,
+  )
+  storeSlot(ctx.choices[ctx.choicesLen], undo)
+  inc ctx.choicesLen
+  if ctx.choicesLen > ctx.choicesPeak:
+    ctx.choicesPeak = ctx.choicesLen
+  ctx.captures[capIdx] = span(a, ctx.pos)
+  ctx.capturesDirty = true
+
 proc seqRunRegion(ctx: MatchContext, node: Node): int {.noinline.} =
   ## First position at or after ``ctx.pos`` that no element of ``node``
   ## accepts, or -1 when this cannot answer (non-ASCII terminator, or the
   ## step budget ended the walk).  Grows [MatchContext.seqRegionEnd]
   ## rather than rewalking; a give-back reuses the stretch on the ``Choice``.
+  ## Also -1 for a capture around the body that asks for more than its span
+  ## ([seqRunCaptureRefused]).
   discard ctx.seqRunLoad(node)
+  if ctx.seqCacheCap != 0 and ctx.seqRunCaptureRefused:
+    return -1
   let start = ctx.pos
   let stop = ctx.subjectEnd
   if ctx.seqRegionEnd < 0 or ctx.seqCacheUnion != ctx.seqRegionUnion or
@@ -3901,9 +3968,9 @@ template seqRunScan(
         raise newException(RegexLimitError, "match step limit exceeded")
     n
 
-proc seqRunAdvance(
+proc seqRunStep(
     ctx: MatchContext, node: Node, region, posOff: int, iters: var int, resume: bool
-): bool {.noinline.} =
+): bool {.inline.} =
   ## Next state of a ``quantSeqOk`` repeat, or false when none remain.
   ## ``ctx.pos`` is the repeat's start on entry (caller restored the snapshot)
   ## and the state's end on exit; ``iters`` is the iteration count both ways.
@@ -4001,6 +4068,19 @@ proc seqRunAdvance(
           # First visit to the leading repeat; the skip reads this end.
           ctx.leadRunEnd = pos
         inc j
+
+proc seqRunAdvance(
+    ctx: MatchContext, node: Node, region, posOff: int, iters: var int, resume: bool
+): bool {.noinline.} =
+  ## [seqRunStep], then the capture around the body, if any.  The first
+  ## state's undo lies under the ``chSeqRun`` choice, which the machine
+  ## pushes after this returns; each later state's goes on top of it.  Here
+  ## rather than in the machine, where the two tests moved items with no
+  ## such repeat by up to +0.9% instructions.
+  let start = ctx.pos
+  result = ctx.seqRunStep(node, region, posOff, iters, resume)
+  if result and ctx.seqCacheCap != 0 and (iters > 0 or resume):
+    ctx.seqRunWriteCapture(start, posOff, iters)
 
 proc runMachine(
     ctx: MatchContext, startNode: Node, startCont: ContId, startMode = mMatch
