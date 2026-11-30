@@ -335,16 +335,59 @@ const MaxSeqRunElems* = 8
 
 proc seqRunPassThrough*(node: Node): Node =
   ## Groups the matcher steps straight into.  A capture is not one: it writes
-  ## a span per iteration, which a sequence of runs records nowhere.
+  ## a span per iteration.  Only one around the whole body is let through,
+  ## by [seqRunBody].
   result = node
   while result != nil and result.kind == nkGroup and result.groupBodyKeepsFlags:
     result = result.groupBody
 
-proc seqRunShape*(node: Node, elems: var array[MaxSeqRunElems, SeqRunElem]): int =
+proc seqRunCapture*(node: Node): Node =
+  ## The capture that holds repeat ``node``'s whole body, as in ``(A+B+){3}``,
+  ## or nil.  It writes the last iteration's span, which the matcher reads
+  ## off the run's positions.  Not a group a call can run (a call level opens
+  ## with it) nor one that switches flags; the matcher refuses the rest
+  ## (``Regex.opensUnset``, close records) where it reads the shape.
+  let g {.cursor.} = seqRunPassThrough(node.quantBody)
+  if g == nil:
+    return nil
+  case g.kind
+  of nkCapture:
+    if g.captureBodyKeepsFlags and not g.captureCalled:
+      return g
+  of nkNamedCapture:
+    if g.namedCaptureBodyKeepsFlags and not g.namedCaptureCalled:
+      return g
+  else:
+    discard
+  nil
+
+proc seqRunBody(node: Node): Node =
+  ## Repeat ``node``'s body past the groups and the one capture
+  ## ([seqRunCapture]) a sequence of runs steps through.
+  let c {.cursor.} = seqRunCapture(node)
+  if c == nil:
+    seqRunPassThrough(node.quantBody)
+  elif c.kind == nkCapture:
+    seqRunPassThrough(c.captureBody)
+  else:
+    seqRunPassThrough(c.namedCaptureBody)
+
+proc seqRunShape*(
+    node: Node, elems: var array[MaxSeqRunElems, SeqRunElem], cap: var int32
+): int =
   ## Elements of ``node``'s body as a sequence of leaf runs, or 0 where it
   ## is not one in shape.  Structure only; what each leaf accepts is
-  ## ``Node.quantSeqOk``'s business.
-  let body {.cursor.} = seqRunPassThrough(node.quantBody)
+  ## ``Node.quantSeqOk``'s business.  ``cap`` is the group (1-based) of the
+  ## [seqRunCapture] around the body, or 0.
+  let c {.cursor.} = seqRunCapture(node)
+  cap =
+    if c == nil:
+      0'i32
+    elif c.kind == nkCapture:
+      int32(c.captureIndex + 1)
+    else:
+      int32(c.namedCaptureIndex + 1)
+  let body {.cursor.} = seqRunBody(node)
   if body == nil or body.kind != nkConcat:
     return 0
   let k = body.children.len
@@ -380,11 +423,12 @@ proc buildSeqRuns*(nodes: seq[Node], flags: RegexFlags) =
   ## is the leaf-run scan already), and one must consume so an iteration
   ## moves.
   var elems: array[MaxSeqRunElems, SeqRunElem]
+  var cap: int32
   for i in 1 ..< nodes.len:
     let node {.cursor.} = nodes[i]
     if node.kind != nkQuantifier or node.quantKind != qkGreedy:
       continue
-    let k = seqRunShape(node, elems)
+    let k = seqRunShape(node, elems, cap)
     if k == 0:
       continue
     var ok = true
