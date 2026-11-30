@@ -8,9 +8,12 @@ import std/[importutils, random, strutils, unittest]
 
 import reni
 import reni/byte_scan {.all.}
+import reni/compiler {.all.}
 import reni/types {.all.}
 
 privateAccess(Regex)
+privateAccess(RunWalk)
+privateAccess(MatchPrefix)
 
 proc naiveFind(s: string, start, size: int, bs: set[uint8]): int =
   for i in start ..< size:
@@ -467,6 +470,46 @@ suite "searches over the block scan":
       # ``nse`` may lie in fewer lines than the prefix.
       check runOf("(?i)license").len == 3
     check re("(?i)^\\s*todo").lineRun == nil
+
+  test "a run through an alternation is laid out by buckets, a branch to each":
+    # ``odo`` or ``xme``: the union of the sets takes ``ode`` and ``ome`` too.
+    for pattern in [
+      "(?i)todo|fixme", "(?i)\\b(todo|fixme)\\b", "(?i)\\s+(?:todo|fixme)"
+    ]:
+      let r = re(pattern, {rfLineMode})
+      if shuffleWidth() > 0:
+        check r.lineRun != nil and r.lineRun.shuffle > 0
+      let slow = byteAtATime(r)
+      var rnd = initRand(17)
+      const words = [
+        "todo", "TODO", "fixme", "FiXmE", "code", "some", "mode", "xm", "od", " ", "\n",
+        "\r\n", "\xE9", "é", "ﬁxme", "ſ", "t", "o", "d", "x", "m", "e",
+      ]
+      for _ in 0 ..< 2000:
+        var s = ""
+        for _ in 0 ..< rnd.rand(30):
+          s.add words[rnd.rand(words.high)]
+        check spans(s, r) == spans(s, slow)
+      check spans("code\nsome todo\nmode\n FIXME\nxme", r).len == 2
+    # A bucket prefix finds the starts themselves: no run over it.
+    if shuffleWidth() > 0:
+      let r = re("(?i)todo|fixme|hack|xxx", {rfLineMode})
+      check r.prefixScan != nil and r.prefixScan.shuffle > 0 and r.lineRun == nil
+    # Branches the bucket scan refuses leave the run the union walk picks:
+    # ``he`` (early), not nil or the union ``[ACac..][BDbd]``.  The walk does
+    # offer ``ab|cd`` as ways, so this is the fallback and not a pattern the
+    # bucket path never sees.
+    when BlockScan:
+      for (pattern, len) in {
+        "(?i)^\\s*the\\w*(?:ab|cd)": 2, "(?i)^\\s*ate\\w*(?:ab|cd)": 3
+      }:
+        let r = re(pattern, {rfLineMode})
+        check r.lineRun != nil and r.lineRun.len == len and r.lineRun.shuffle == 0
+        if shuffleWidth() > 0:
+          var w = RunWalk(early: true, ways: true)
+          w.runWalk(r.ast, {rfLineMode, rfIgnoreCase})
+          w.close()
+          check w.wayBest.len == 2 and w.wayBest.alts.len == 2
 
   test "a run goes through a character wider than its byte in the set":
     # U+212A is a fold of ``k``, U+017F of ``s``, U+FB06 of ``st``.

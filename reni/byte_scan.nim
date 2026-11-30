@@ -67,12 +67,15 @@ type PrefixScan* = ref object
     ## ``scans`` instead.  Under ``early`` a bucket holds every byte at the
     ## positions after one past ASCII.
   nibLo*, nibHi*: array[MaxPrefixLen, array[16, uint8]]
-    ## Up to eight buckets, a bit each, of the starts a match may have: an
-    ## alternation's branches.  Position ``k`` of a start is in bucket ``b``
-    ## where its byte's low nibble has bit ``b`` in ``nibLo[k]`` and its high
-    ## nibble in ``nibHi[k]``; a start is a candidate where some bucket
-    ## holds at every position.  Laid out by [addBucket].
-  rate*: float ## Under ``shuffle``, the share of starts it is expected to leave.
+    ## Up to eight buckets, a bit each: an alternation's branches.  Under
+    ## ``Regex.prefixScan`` a bucket holds the starts a branch's match may
+    ## have; under ``Regex.lineRun`` it holds a branch's run, which lies
+    ## anywhere in a matching line, so a hit there is no start.  Position
+    ## ``k`` is in bucket ``b`` where its byte's low nibble has bit ``b`` in
+    ## ``nibLo[k]`` and its high nibble in ``nibHi[k]``; a position is a
+    ## candidate where some bucket holds at every one from it.  Laid out by
+    ## [addBucket].
+  rate*: float ## Under ``shuffle``, the share of positions it is expected to leave.
 
 func nibbleMasks*(bs: set[uint8]): tuple[lo, hi: uint16] =
   ## The low nibbles of the bytes of ``bs``, a bit each, and their high ones.
@@ -589,11 +592,11 @@ proc findPrefix*(
 
   when ShuffleScan:
     if ps.shuffle != 0:
-      # Under ``early`` too: no match begins past ``starts``.  A match consumes a
-      # byte at least for each position up to one past ASCII, and that
-      # character at least one for each after it: no character is narrower
-      # than the ASCII characters it folds to (``ß`` is two bytes, ``ﬀ``
-      # three).
+      # Under ``early`` too: no match begins past ``starts``, nor does a run
+      # of ``Regex.lineRun``.  A match, or a run of one, consumes a byte at
+      # least for each position up to one past ASCII, and that character at
+      # least one for each after it: no character is narrower than the ASCII
+      # characters it folds to (``ß`` is two bytes, ``ﬀ`` three).
       return findBuckets(data, start, starts, ps)
   let probe = min(last, start + PrefixProbe)
   while i < probe:

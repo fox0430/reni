@@ -3105,12 +3105,14 @@ type MatchPrefix = object
   whole: bool
   early: bool
   sets: array[MaxPrefixLen, set[uint8]]
-  ways: bool ## Whether ``alts`` is kept, for [shuffleLayOut].
+  ways: bool ## Whether [addPrefix] keeps ``alts``, for [shuffleLayOut].
   alts: seq[array[MaxPrefixLen, set[uint8]]]
-    ## Under ``ways``: ``sets`` way by way, each the bytes of the matches one
-    ## way through the alternations; their union by position is ``sets``.
-    ## Empty for a single way, ``sets`` itself, so a pattern without an
-    ## alternation allocates nothing.
+    ## ``sets`` way by way; their union by position is ``sets``.  For a
+    ## prefix (kept under ``ways``), each way is the bytes of the matches one
+    ## way through the alternations.  For a run of [runWalk] (kept under
+    ## ``RunWalk.ways``, with ``ways`` false), each is one branch's run,
+    ## which may begin anywhere in the branch.  Empty for a single way,
+    ## ``sets`` itself, so a pattern without an alternation allocates nothing.
 
 const MaxPrefixAlts = 64
   ## Ways an alternation may leave before they are kept as their union.
@@ -3520,14 +3522,22 @@ type RunWalk = object
   ## goes on from, the longest first: at most two, as they are of one byte and
   ## of two, and [MaxPrefixLen] end one.
   early: bool
+  ways: bool ## Whether an alternation's run keeps its branches' as ``alts``.
   high: bool ## Some run had a set that holds a byte past ASCII.
   openLen: int
   open: array[MaxPrefixLen - 1, MatchPrefix]
   best: MatchPrefix ## The rarest run, or none yet (``len`` 0).
   rate: float ## What ``best`` leaves.
+  wayBest: MatchPrefix
+    ## The rarest run of some ``alts``, by what the bucket scan would leave,
+    ## or none yet.  Only a run its ways leave fewer positions of than its
+    ## union does ([offer]).  Kept apart from ``best``: [shuffleLayOut] may
+    ## refuse it, and ``best`` is then what is left.
+  wayRate: float ## What ``wayBest`` leaves.
 
 proc offer(w: var RunWalk, run: MatchPrefix) =
-  ## ``run``, which goes on no further.
+  ## ``run``, which goes on no further: a candidate for ``best``, and for
+  ## ``wayBest`` when it keeps ``alts``.
   ##
   ## One of a single byte tells of ``high`` too: the ``s`` of ``(?i)\s+state``
   ## ends its run without ``early``.
@@ -3539,10 +3549,21 @@ proc offer(w: var RunWalk, run: MatchPrefix) =
   for k in 0 ..< p.len:
     # No match holds one under ``rfLineMode``, and every line ends with one.
     p.sets[k].excl uint8('\n')
+    for a in p.alts.mitems:
+      a[k].excl uint8('\n')
   let rate = prefixRate(p)
   if w.best.len == 0 or rate < w.rate:
     w.best = p
     w.rate = rate
+  if p.alts.len > 1:
+    # What the bucket scan would leave, a way to a bucket: the union's sets
+    # count the ways' bytes in every mix.
+    var sum = 0.0
+    for a in p.alts:
+      sum += bucketRate(a.toOpenArray(0, p.len - 1))
+    if sum < rate and (w.wayBest.len == 0 or sum < w.wayRate):
+      w.wayBest = p
+      w.wayRate = sum
 
 proc close(w: var RunWalk) =
   ## What comes next does not follow what was read.
@@ -3580,10 +3601,12 @@ proc runWalk(w: var RunWalk, node: Node, flags: RegexFlags) =
     # A run that goes through it, or begins with it, reads every branch.
     w.advance(p):
       p.addPrefix(node, flags)
-    # And what some branch holds is one of their runs, joined.
+    # And what some branch holds is one of their runs, joined.  Each branch's
+    # is a way too, for the bucket scan: ``(?i)todo|fixme`` holds ``odo`` or
+    # ``xme``, and their union takes every ``ode`` and ``ome`` as well.
     var all: MatchPrefix
     for i, alt in node.alternatives.view:
-      var b = RunWalk(early: w.early)
+      var b = RunWalk(early: w.early, ways: w.ways)
       b.runWalk(alt, flags)
       b.close()
       w.high = w.high or b.high
@@ -3591,10 +3614,23 @@ proc runWalk(w: var RunWalk, node: Node, flags: RegexFlags) =
         all = b.best
       else:
         all.len = min(all.len, b.best.len)
+        if i == 1 and w.ways and all.alts.len == 0 and all.len > 0:
+          # The first branch is a way of its own, kept only now a second
+          # one has a run: most alternations end up without one.
+          all.alts = @[all.sets]
         for k in 0 ..< all.len:
           all.sets[k] = all.sets[k] + b.best.sets[k]
+        if all.alts.len + max(b.best.alts.len, 1) > MaxPrefixAlts:
+          all.alts = @[]
+        elif all.alts.len > 0:
+          if b.best.alts.len == 0:
+            all.alts.add b.best.sets
+          else:
+            all.alts.add b.best.alts
       if all.len == 0:
         break
+    if all.alts.len < 2:
+      all.alts = @[]
     w.offer(all)
   of nkString:
     # By index: a ``for`` over it would copy the seq.
@@ -3659,7 +3695,8 @@ proc lineRun(
   ## Under ``rfLineMode``: two or three bytes every match holds one after
   ## another anywhere in its line, the rarest there are, as [matchPrefix] has
   ## them at its start; or nil where ``lineLit`` or the prefix picks lines as
-  ## well.  ``^\s*todo`` under ``(?i)`` has no prefix, and a third of the GREP
+  ## well.  Laid out by buckets, it holds a branch's run in each, and a
+  ## matching line holds one of them: a hit is no start.  ``^\s*todo`` under ``(?i)`` has no prefix, and a third of the GREP
   ## corpus's lines hold a ``d``.
   when BlockScan:
     if lineLit.kind != rlSet or setWeight(lineLit.set) <= PrefixMinWeight:
@@ -3673,10 +3710,22 @@ proc lineRun(
         # ``(?i)picker`` took 79 ms over the GREP corpus by its prefix of two
         # and 91 by a run with ``early``, which costs a test a position.
         return nil
-      var w = RunWalk(early: early)
+      # The branches' runs, a way to a bucket ([offer]).  Not over a bucket
+      # prefix that picks the lines, which reads ways too and finds the
+      # starts themselves: ``(?i)todo|fixme|hack|xxx`` took 104 ms over the
+      # GREP corpus by its prefix and 197 by runs, ``hack``'s cut to ``ck``
+      # (``h`` and ``a`` fold to ``ẖ`` and ``ẚ``).
+      let width = shuffleWidth()
+      var w = RunWalk(
+        early: early, ways: width != 0 and not (prefixLines and prefix.shuffle != 0)
+      )
       w.runWalk(ast, flags)
       w.close()
       result = layOut(w.best, share)
+      if w.wayBest.len > 0:
+        let s = shuffleLayOut(w.wayBest, share, width)
+        if s != nil and (result == nil or s.rate < prefixRate(result)):
+          result = s
       if result != nil or not w.high:
         # As for the prefix: the cheaper test where it serves.
         return
