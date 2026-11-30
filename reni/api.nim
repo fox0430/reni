@@ -39,6 +39,7 @@ proc searchIntoCtx*(
   ## allocates nothing.  ``ctx`` must not be shared across threads.
   ##
   ## Returns ``m.found`` for ``if searchIntoCtx(...): ...`` usage.
+  forgetLine(ctx)
   if start < 0 or start > subject.len:
     raise newException(ValueError, "start index out of range: " & $start)
   if rfLineMode in regex.flags:
@@ -80,6 +81,7 @@ proc searchBackwardIntoCtx*(
   ##
   ## ``start = -1`` means "scan from the end of ``subject``"; any other
   ## negative value or ``start > subject.len`` raises ``ValueError``.
+  forgetLine(ctx)
   if start < -1 or start > subject.len:
     raise newException(ValueError, "start index out of range: " & $start)
   if rfLineMode in regex.flags:
@@ -115,9 +117,24 @@ proc matchAtIntoCtx*(
     stepLimit: int = DefaultStepLimit,
     maxRecursionDepth: int = DefaultMaxRecursionDepth,
     options: MatchOptions = {},
+    sameSubject: bool = false,
 ): bool {.discardable.} =
   ## In-place variant of ``matchAt``.  See ``searchIntoCtx`` for the
   ## allocation-reuse contract.
+  ##
+  ## ``sameSubject`` promises that ``subject`` is the string the last call on
+  ## ``ctx`` read, with not a byte of it changed since.  Under ``rfLineMode``
+  ## each call then reads what the last one found out about the line it
+  ## tried: where it begins and ends, and whether it holds malformed UTF-8.
+  ## Without the promise every call reads the whole line holding ``pos``, so
+  ## a walk of one long line costs a pass over it per call.  Any regex may
+  ## have made the last call.  Only the buffer's address and length are
+  ## checked; a broken promise gives wrong answers.  Any call on ``ctx``
+  ## without the promise drops what was kept, one that raises included, and
+  ## so does every ``scanNext`` of a scanner without ``rfLineMode``.  Without
+  ## ``rfLineMode`` the flag changes nothing.
+  if not sameSubject:
+    forgetLine(ctx)
   if pos < 0 or pos > subject.len:
     raise newException(ValueError, "pos index out of range: " & $pos)
   if rfLineMode in regex.flags:
@@ -130,6 +147,7 @@ proc matchAtIntoCtx*(
       stepLimit = stepLimit,
       maxRecursionDepth = maxRecursionDepth,
       options = options,
+      sameSubject = sameSubject,
     )
   else:
     matchAtImplInto(
@@ -553,6 +571,9 @@ proc scanNextLines(
   ## scan of a whole subject pays one flag test for it and nothing else: with
   ## the test inside its loop, ``scanNext`` cost the benchmark +0.6% of its
   ## instructions.
+  if not sc.started:
+    # The scan's first search makes no promise ([forgetLine]).
+    forgetLine(ctx)
   scanNextIn(sc, ctx, subject, regex, m, true)
 
 proc scanNext*(
@@ -570,6 +591,10 @@ proc scanNext*(
   ## apart -- see ``MatchScanner``.
   if rfLineMode in regex.flags:
     return scanNextLines(sc, ctx, subject, regex, m)
+  # No search here reads the line memo, so it is dropped on every call, which
+  # costs a store; testing for the scan's first call cost the benchmark +0.15%
+  # of its instructions.
+  forgetLine(ctx)
   scanNextIn(sc, ctx, subject, regex, m, false)
 
 proc takeGap*(sc: var MatchScanner, m: Match): Span =

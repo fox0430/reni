@@ -346,8 +346,8 @@ type
     reqHitFor: pointer
     lineMemoData: pointer
       ## Line mode: the line ``[lineMemoStart, lineMemoEnd]`` of the buffer at
-      ## ``lineMemoData``, ``lineMemoLen`` bytes long, where the last search
-      ## found its match.  ``lineMemoEnd`` is the line's ``\n``, or the
+      ## ``lineMemoData``, ``lineMemoLen`` bytes long, of the last search's
+      ## match or ``matchAt`` attempt; ``lineMemoEnd`` is its ``\n``, or the
       ## subject end.  A scan's next search starts in that line, and reading
       ## to its ends on every call would cost a long line a pass per match.
       ## Honoured only under ``sameSubject``, as the region memo is; at the
@@ -361,10 +361,10 @@ type
     lineMemoStretch: int
     lineMemoStretchEnd: int
       ## Line mode: in a memo line that holds a malformed byte, the stretch
-      ## ``[lineMemoStretch, lineMemoStretchEnd)`` the match was found in.  A
-      ## scan's next search walks the stretches on from there, not from the
-      ## line's start, and does not look for the stretch's end again; either
-      ## would cost a long line a pass per match.
+      ## ``[lineMemoStretch, lineMemoStretchEnd)`` of that match or attempt
+      ## (an attempt's holds its ``pos``).  A scan's next search walks on
+      ## from there, not from the line's start, and does not look for the
+      ## stretch's end again; either would cost a long line a pass per match.
     cut: bool
       ## Line mode: the view is cut by a malformed byte at an edge
       ## (``cutStart``, ``cutEnd``); ``\B`` declines there ([atCut]).
