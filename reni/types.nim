@@ -1297,6 +1297,12 @@ type
       ## its sets one after another in its line, and a forward search passes
       ## over a line that lacks them or ``lineLit``.  Last, for the reason
       ## ``requiredLit`` gives.
+    leadLit: RequiredLiteral
+      ## ``rlString`` where every match begins with this string of two bytes
+      ## or more, compared byte for byte (``literalScan``, ``fcByte`` of its
+      ## first byte), outside ``rfLineMode``: the scan looks for starts by
+      ## the whole string ([findNeedle]) rather than its first byte.
+      ## ``rlNone`` otherwise.  Last, for the reason ``requiredLit`` gives.
 
   Span* = object
     ## Half-open byte range [a, b). `a` is the start (inclusive), `b` is
@@ -1536,6 +1542,10 @@ proc lineTail*(r: Regex): lent set[uint8] {.inline.} =
 proc lineScan*(r: Regex): lent ByteSetScan {.inline.} =
   ## Borrowed, like [requiredByte].
   r.lineScan
+
+proc leadLit*(r: Regex): lent RequiredLiteral {.inline.} =
+  ## Borrowed, like [requiredByte].
+  r.leadLit
 
 proc literalScan*(r: Regex): bool {.inline.} =
   r.literalScan
@@ -1801,6 +1811,7 @@ proc initRegex*(
     prefixLines: bool = false,
     lineTail: set[uint8] = {},
     lineRun: PrefixScan = nil,
+    leadLit: RequiredLiteral = RequiredLiteral(),
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -1856,6 +1867,7 @@ proc initRegex*(
     prefixLines: prefixLines,
     lineTail: lineTail,
     lineRun: lineRun,
+    leadLit: leadLit,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =
