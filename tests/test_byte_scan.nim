@@ -943,3 +943,85 @@ suite "a leading string over the pair scan":
           s.add sample(r, ["a", "b", "c", "x", " ", "é", "\x80", "aab", "abbc"])
         for start in 0 .. s.len:
           check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+
+suite "a required byte's chain":
+  # Where every match consumes runs of known bytes right before its required
+  # byte ([RegionChain]), the scan reads them leftwards from each occurrence
+  # and passes over one they rule out; the same ``Regex`` without the chain
+  # walks back over the union only, so its answers are the reference.
+  proc withoutChain(r: Regex): Regex =
+    result = r
+    result.regionChain = nil
+
+  proc firstFrom(s: string, r: Regex, start: int): (bool, Span) =
+    let m = search(s, r, start)
+    (m.found, (if m.found: m.matchSpan else: Span()))
+
+  proc shape(pattern: string): string =
+    let ch = re(pattern).regionChain
+    if ch == nil:
+      "nil"
+    else:
+      $ch.len & (if ch.complete: " complete" else: "")
+
+  test "which patterns read a chain":
+    check shape("(\\w+\\s+){3}\\w+\\(") == "7 complete"
+    check shape("\\w+\\s*=") == "2 complete"
+    check shape("(\\w+)\\s*=\\s*(\\w+)") == "2 complete"
+    check shape("[A-Z]{3,}_[A-Z]+") == "1 complete"
+    check shape("[ab]\\s+x?=") == "3 complete" # x? may be empty: \s+ and [ab] apart
+    check shape("\\w+\\w=") == "2 complete" # the fixed \w decides where \w+ ends
+    check shape("(?:\\w+\\s+){2,}\\(") == "4" # more iterations may come before
+    check shape("\\b\\w+=") == "1" # an anchor ends it
+    check shape("\\w\\w+=") == "1" # \w+ cannot be told from the \w before it
+    check shape("ab\\s+=") == "nil" # the byte is a, the first literal
+    check shape("\\w+_\\w+\\(") == "nil" # _ is in \w, before the byte too
+    check shape("\\w+(?=\\()") == "nil" # the byte is in a look-ahead
+    check shape("[A-Za-z_][A-Za-z0-9_]*\\s*=") == "nil" # only parts that may be empty
+    check shape("(?i)ab=") == "nil"
+    check shape("proc ") == "nil" # nothing before the byte
+    # An empty iteration ends the count: nested counts never multiply.
+    check shape("(?:(?:(?:(?:)){1000}){1000}){1000}\\w=") == shape("\\w=")
+    check shape("(?:(?:()){100000}){100000}\\w+\\s=") == shape("\\w+\\s=")
+
+  test "chainStart reads the bytes before an occurrence":
+    let ch = re("(\\w+\\s+){3}\\w+\\(").regionChain
+    proc at(s: string, floor = 0): int =
+      chainStart(bytesOf(s), floor, s.find('('), ch)
+
+    check at("a b c(") == -1
+    check at("a b c d(") == 0
+    check at("x a b c d(") == 2
+    check at("x a b c d(", floor = 3) == -1
+    check at("a b c\xC3\xA9 d(") == 0 # a run that goes on past ASCII: no answer
+    check at("\xF0 a b c d(") == 0 # the lead may take " a " in: no answer
+    check at("\xF0xy a b c d(") == 0
+    check at("\xF0xyz a b c d(") == 5 # past its reach
+    check at("a\tb c d(") == 0
+    check at("a b c d (") == -1
+
+  test "agree with the walk over the union":
+    var r = initRand(20261205)
+    const patterns = [
+      "(\\w+\\s+){3}\\w+\\(", "\\w+\\s*=", "(\\w+)\\s*=\\s*(\\w+)", "[A-Z]{3,}_[A-Z]+",
+      "(?:\\w+\\s+){2,}\\(", "\\b\\w+=", "[ab]\\s+x?=", "\\w{2}=", "\\w{1,2}\\s=",
+      "(?>\\w+)\\(", "\\d+\\s*x?=", "(?:[ab]\\s+){1,2}\\(", "\\w+\\w=", "\\b\\w{3}=",
+    ]
+    for pattern in patterns:
+      for flags in [{}, {rfLineMode}]:
+        let fast = re(pattern, flags)
+        check fast.regionChain != nil
+        let slow = withoutChain(fast)
+        for round in 0 ..< 200:
+          var s = ""
+          let size = r.rand(60)
+          while s.len < size:
+            s.add sample(
+              r,
+              [
+                "a", "bc", "AB", "1", " ", "  ", "\t", "=", "(", "_", "\n", "é",
+                "\xE0", "\xF0", "\x80",
+              ],
+            )
+          for start in 0 .. s.len:
+            check firstFrom(s, fast, start) == firstFrom(s, slow, start)

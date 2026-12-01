@@ -1303,6 +1303,12 @@ type
       ## first byte), outside ``rfLineMode``: the scan looks for starts by
       ## the whole string ([findNeedle]) rather than its first byte.
       ## ``rlNone`` otherwise.  Last, for the reason ``requiredLit`` gives.
+    regionChain: RegionChain
+      ## Under ``requiredByte.regionOk``, where the byte is not in its
+      ## ``prefix``: what every match consumes right before the byte, which
+      ## the scan reads leftwards from each occurrence to pass over one no
+      ## match can end its prefix at ([chainStart]).  nil otherwise.  Last,
+      ## for the reason ``requiredLit`` gives.
 
   Span* = object
     ## Half-open byte range [a, b). `a` is the start (inclusive), `b` is
@@ -1546,6 +1552,10 @@ proc lineScan*(r: Regex): lent ByteSetScan {.inline.} =
 proc leadLit*(r: Regex): lent RequiredLiteral {.inline.} =
   ## Borrowed, like [requiredByte].
   r.leadLit
+
+proc regionChain*(r: Regex): lent RegionChain {.inline.} =
+  ## Borrowed, like [prefixScan].
+  r.regionChain
 
 proc literalScan*(r: Regex): bool {.inline.} =
   r.literalScan
@@ -1812,6 +1822,7 @@ proc initRegex*(
     lineTail: set[uint8] = {},
     lineRun: PrefixScan = nil,
     leadLit: RequiredLiteral = RequiredLiteral(),
+    regionChain: RegionChain = nil,
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -1868,6 +1879,7 @@ proc initRegex*(
     lineTail: lineTail,
     lineRun: lineRun,
     leadLit: leadLit,
+    regionChain: regionChain,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =

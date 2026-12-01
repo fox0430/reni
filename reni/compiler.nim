@@ -2491,9 +2491,15 @@ proc consumable(node: Node, flags: RegexFlags, s: var set[uint8]): bool =
     false
 
 proc regionWalk(
-    node: Node, flags: RegexFlags, prefix: var set[uint8], found: var uint8
+    node: Node,
+    flags: RegexFlags,
+    prefix: var set[uint8],
+    found: var uint8,
+    path: var seq[int32],
 ): RegionStep =
   ## Collect bytes before the required byte into ``prefix``; byte in ``found``.
+  ## On ``rsFound``, ``path`` holds the index of the child taken at each
+  ## concatenation on the way down, innermost first ([chainPath] reads it).
   if node == nil:
     return rsRefuse
   case node.kind
@@ -2502,7 +2508,7 @@ proc regionWalk(
   of nkLookaround:
     # Positive look-ahead only; its body precedes the byte.
     if node.lookKind == lkAhead and extractRequiredByte(node.lookBody, flags).valid:
-      if regionWalk(node.lookBody, flags, prefix, found) == rsFound:
+      if regionWalk(node.lookBody, flags, prefix, found, path) == rsFound:
         rsFound
       else:
         rsRefuse
@@ -2522,9 +2528,10 @@ proc regionWalk(
     addAccept(prefix, a)
     rsNone
   of nkConcat:
-    for child in node.children.view:
-      case regionWalk(child, flags, prefix, found)
+    for i, child in node.children.view:
+      case regionWalk(child, flags, prefix, found, path)
       of rsFound:
+        path.add int32(i)
         return rsFound
       of rsRefuse:
         return rsRefuse
@@ -2532,17 +2539,17 @@ proc regionWalk(
         discard
     rsNone
   of nkGroup:
-    regionWalk(node.groupBody, flags, prefix, found)
+    regionWalk(node.groupBody, flags, prefix, found, path)
   of nkCapture:
-    regionWalk(node.captureBody, flags, prefix, found)
+    regionWalk(node.captureBody, flags, prefix, found, path)
   of nkNamedCapture:
-    regionWalk(node.namedCaptureBody, flags, prefix, found)
+    regionWalk(node.namedCaptureBody, flags, prefix, found, path)
   of nkAtomicGroup:
-    regionWalk(node.atomicBody, flags, prefix, found)
+    regionWalk(node.atomicBody, flags, prefix, found, path)
   of nkQuantifier:
     if node.quantMax != 0 and node.quantMin >= 1:
       # Mandatory: a byte inside is in the first iteration.
-      let step = regionWalk(node.quantBody, flags, prefix, found)
+      let step = regionWalk(node.quantBody, flags, prefix, found, path)
       if step != rsNone:
         return step
       if not consumable(node.quantBody, flags, prefix):
@@ -2562,9 +2569,10 @@ proc regionWalk(
     rsRefuse
 
 proc requiredByteRegion(
-    ast: Node, flags: RegexFlags, rb: RequiredByteInfo
+    ast: Node, flags: RegexFlags, rb: RequiredByteInfo, path: var seq[int32]
 ): RequiredByteInfo =
-  ## Attach the walk-back set; off under folding or ``\g<...>``.
+  ## Attach the walk-back set; off under folding or ``\g<...>``.  ``path``:
+  ## [regionWalk]'s, for [regionChainOf].
   result = rb
   if not rb.valid:
     return
@@ -2573,9 +2581,143 @@ proc requiredByteRegion(
   var prefix: set[uint8]
   var found = 0'u8
   # Both walks must agree on the byte.
-  if regionWalk(ast, flags, prefix, found) == rsFound and found == rb.byte:
+  if regionWalk(ast, flags, prefix, found, path) == rsFound and found == rb.byte:
     result.regionOk = true
     result.prefix = prefix
+
+proc chainPush(ch: RegionChain, accept: set[uint8], lo, hi: int): bool =
+  ## Append the element left of the last one, or false where the chain ends:
+  ## full, or a variable element this one may stand next to would no longer
+  ## have its width decided by the bytes, its set sharing a byte with this
+  ## one's.  Past an element that may be empty, the one beyond it may stand
+  ## next to this one too.
+  if ch.len == MaxChainElems or hi == 0 or accept == {}:
+    return false
+  var k = ch.len - 1
+  while k >= 0:
+    let r = ch.elems[k].addr
+    if r.min != r.max and (r.accept * accept) != {}:
+      return false
+    if r.min > 0:
+      break
+    dec k
+  ch.elems[ch.len] = ChainElem(accept: accept, min: int32(lo), max: int32(hi))
+  inc ch.len
+  true
+
+proc chainLeft(node: Node, flags: RegexFlags, ch: RegionChain): bool =
+  ## Add what ``node`` consumes to the chain, right to left; false where the
+  ## chain ends inside it (what was added still holds).
+  if node == nil:
+    return false
+  case node.kind
+  of nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType:
+    # A literal only under a repeat that may skip it: the first one a match
+    # must consume is where the required byte comes from.
+    var a: AcceptSet
+    if not leafAccept(node, flags, a):
+      return false
+    chainPush(ch, a.ascii, 1, 1)
+  of nkConcat:
+    for i in countdown(node.children.len - 1, 0):
+      if not chainLeft(node.children[i], flags, ch):
+        return false
+    true
+  of nkGroup:
+    chainLeft(node.groupBody, flags, ch)
+  of nkCapture:
+    chainLeft(node.captureBody, flags, ch)
+  of nkNamedCapture:
+    chainLeft(node.namedCaptureBody, flags, ch)
+  of nkAtomicGroup:
+    chainLeft(node.atomicBody, flags, ch)
+  of nkQuantifier:
+    let body = node.quantBody
+    if body == nil:
+      return false
+    if body.kind in {nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}:
+      var a: AcceptSet
+      if not leafAccept(body, flags, a):
+        return false
+      return chainPush(ch, a.ascii, node.quantMin, node.quantMax)
+    if node.quantMin < 1:
+      return false
+    # The last ``quantMin`` iterations stand right before what follows.  One
+    # that adds nothing consumes nothing, nor will the rest: stop there, or
+    # nested counts multiply into the compile time.
+    for _ in 1 .. node.quantMin:
+      let before = ch.len
+      if not chainLeft(body, flags, ch):
+        return false
+      if ch.len == before:
+        break
+    node.quantMax == node.quantMin
+  else:
+    false
+
+proc chainPath(
+    node: Node, flags: RegexFlags, ch: RegionChain, path: seq[int32], depth: int
+): tuple[found, going: bool] =
+  ## Descend to the literal [regionWalk] takes the required byte from, by the
+  ## ``path`` it recorded (``depth`` concatenations taken so far), then add
+  ## what stands before it on the way out.  ``going``: the chain may still
+  ## grow leftwards.
+  case node.kind
+  of nkLiteral, nkEscapedLiteral, nkString:
+    (true, true)
+  of nkConcat:
+    # Read from the end: the walk added the outermost index last.
+    let k = path.len - 1 - depth
+    if k < 0 or path[k] >= node.children.len:
+      return (false, false)
+    let i = int(path[k])
+    var (found, going) = chainPath(node.children[i], flags, ch, path, depth + 1)
+    if not found:
+      return (false, false)
+    var j = i - 1
+    while going and j >= 0:
+      going = chainLeft(node.children[j], flags, ch)
+      dec j
+    (true, going)
+  of nkGroup:
+    chainPath(node.groupBody, flags, ch, path, depth)
+  of nkCapture:
+    chainPath(node.captureBody, flags, ch, path, depth)
+  of nkNamedCapture:
+    chainPath(node.namedCaptureBody, flags, ch, path, depth)
+  of nkAtomicGroup:
+    chainPath(node.atomicBody, flags, ch, path, depth)
+  of nkQuantifier:
+    # The byte is in the first iteration: nothing of the repeat before it.
+    if node.quantMin >= 1 and node.quantMax != 0:
+      chainPath(node.quantBody, flags, ch, path, depth)
+    else:
+      (false, false)
+  else:
+    # A look-ahead's byte, or anything else: no chain.
+    (false, false)
+
+proc regionChainOf(
+    ast: Node, flags: RegexFlags, rb: RequiredByteInfo, path: seq[int32], used: bool
+): RegionChain =
+  ## [RegionChain] for ``rb``, or nil.  Only where the byte is not in its
+  ## prefix: then the first occurrence at or after a start is the one every
+  ## match from that start ends its prefix at, so ruling it out rules out
+  ## every start up to it.  ``used``: the search reads the region at all (see
+  ## ``useRegion`` in [searchScan]); else no chain is built.
+  if not used or not rb.regionOk or rb.byte in rb.prefix:
+    return nil
+  let ch = RegionChain()
+  let (found, going) = chainPath(ast, flags, ch, path, 0)
+  ch.complete = going
+  # A last element that may be empty decides nothing, and leaves the one
+  # before it next to whatever precedes the chain.
+  while ch.len > 0 and ch.elems[ch.len - 1].min == 0:
+    dec ch.len
+    ch.complete = false
+  if not found or ch.len == 0:
+    return nil
+  ch
 
 proc foldedLeadBytes(cp: int32): set[uint8] =
   ## The lead bytes of every subject character that can stand where the
@@ -5020,8 +5162,10 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # The look-aheads only narrow a byte hint ([meetFirstChar]), so the scan's
   # bytes are then some of these.
   let firstConsumed = consumedFirst.kind in {fcByte, fcByteSet}
-  let requiredByte =
-    requiredByteRegion(ast, finalFlags, extractRequiredByte(ast, finalFlags))
+  var regionPath: seq[int32]
+  let requiredByte = requiredByteRegion(
+    ast, finalFlags, extractRequiredByte(ast, finalFlags), regionPath
+  )
   var prefixBranched = false
   let prefix = matchPrefix(ast, finalFlags, firstChar, prefixBranched)
   let lineLit =
@@ -5085,6 +5229,14 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     lineTail = lineTail,
     lineRun = lineRun,
     leadLit = leadLiteral(ast, finalFlags, firstChar, literalScan),
+    # Under the conditions [searchScan] turns its region off on, no chain.
+    regionChain = regionChainOf(
+      ast,
+      finalFlags,
+      requiredByte,
+      regionPath,
+      firstChar.kind != fcAnchorStart and not semiEnd and not literalScan,
+    ),
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime
