@@ -2621,6 +2621,29 @@ const ByteWeight = block:
     t[ord(c)] = 3
   t
 
+func rareBytes(str: string): tuple[at, at2: int] =
+  ## Where ``str``'s least likely byte stands by ``ByteWeight``, the first
+  ## of a tie, and where its next least likely one does, at another place.
+  ## A copy of the first's byte weighs a little more than a space there: it
+  ## comes in runs (``\t\t``, ``qq``), so it rules out few starts the first
+  ## does not, and a space at its own distance from the first rules out more
+  ## (``\t\t `` in tab-indented code).  A one-byte ``str`` gets ``at2`` 0.
+  for i in 1 ..< str.len:
+    if ByteWeight[uint8(str[i])] < ByteWeight[uint8(str[result.at])]:
+      result.at = i
+  template weight2(i: int): int =
+    if str[i] == str[result.at]:
+      ByteWeight[uint8(' ')] + 1
+    else:
+      ByteWeight[uint8(str[i])]
+
+  result.at2 = -1
+  for i in 0 ..< str.len:
+    if i != result.at and (result.at2 < 0 or weight2(i) < weight2(result.at2)):
+      result.at2 = i
+  if result.at2 < 0:
+    result.at2 = 0
+
 const ByteWeights = block:
   ## The weights ``ByteWeight`` gives, lightest first.
   var weights: seq[int]
@@ -3042,9 +3065,7 @@ proc requiredLiteral(
   if w.str.len > 0:
     result.kind = rlString
     result.str = w.str
-    for i in 1 ..< w.str.len:
-      if ByteWeight[uint8(w.str[i])] < ByteWeight[uint8(w.str[result.at])]:
-        result.at = i
+    (result.at, result.at2) = rareBytes(w.str)
   elif w.set.weight >= 0:
     # A set no less likely than the first-byte scan's own only reads the
     # subject a second time.
@@ -3079,9 +3100,7 @@ proc lineLiteral(ast: Node, flags: RegexFlags): RequiredLiteral =
   if w.str.len > 0:
     result.kind = rlString
     result.str = w.str
-    for i in 1 ..< w.str.len:
-      if ByteWeight[uint8(w.str[i])] < ByteWeight[uint8(w.str[result.at])]:
-        result.at = i
+    (result.at, result.at2) = rareBytes(w.str)
   elif w.set.weight >= 0:
     if w.set.bs.card == 1:
       result.kind = rlString
@@ -3558,8 +3577,8 @@ proc prefixPicksLines(
     prefix: PrefixScan, lineLit: RequiredLiteral, flags: RegexFlags
 ): bool =
   ## Whether line mode looks for its lines by ``prefix`` before it looks for
-  ## ``lineLit``'s set in them.  Only ever a set, as ``memchr`` or ``memmem``
-  ## finds a string.
+  ## ``lineLit``'s set in them.  Only ever a set, as a string is found by
+  ## two of its bytes at once ([findPair]), or ``memchr`` and ``memmem``.
   if rfLineMode notin flags:
     return false
   when not defined(release):
