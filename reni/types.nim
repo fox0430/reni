@@ -1111,7 +1111,12 @@ type
     str*: string ## Under ``rlString``.
     at*: int
       ## Under ``rlString``: where in ``str`` its least likely byte stands,
-      ## which the search looks for first.
+      ## which the search looks for first, with ``at2``'s under [findPair].
+    at2*: int
+      ## Under ``rlString`` of two bytes or more: where its next least likely
+      ## byte stands, never at ``at``.  The block scan compares the two
+      ## together.  Under a one-byte ``str`` it means nothing and may equal
+      ## ``at``: never hand it to [findPair] there.
     set*: set[uint8] ## Two or more bytes, under ``rlSet``.
 
   LeadBehindInfo* = object

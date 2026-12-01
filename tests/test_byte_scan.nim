@@ -140,6 +140,68 @@ proc naivePrefix(s: string, start, size: int, ps: PrefixScan): int =
         return i
   -1
 
+suite "findPair":
+  # Builds without the block scan never call it.
+  when PairScan:
+    proc pairOrFind(s, needle: string, start, i1, i2: int): int =
+      ## [findPair]'s answer, its give-up finished by ``find`` as the engine does.
+      var next = -1
+      let hit = findPair(bytesOf(s), start, s.len, needle, i1, i2, next)
+      if hit == PairGaveUp:
+        check next >= start
+        check find(s, needle, start) notin start ..< next
+        find(s, needle, next)
+      else:
+        hit
+
+    test "agrees with find":
+      var r = initRand(20261201)
+      for round in 0 ..< 3000:
+        let alphabet = if r.rand(1) == 0: "ab" else: "abcdefgh"
+        let n = 2 + r.rand(6)
+        var needle = newString(n)
+        for j in 0 ..< n:
+          needle[j] = alphabet[r.rand(alphabet.high)]
+        var s = newString(16 + n + r.rand(200))
+        for j in 0 ..< s.len:
+          s[j] = alphabet[r.rand(alphabet.high)]
+        let start = r.rand(s.len - n + 1 - 16)
+        let i1 = r.rand(n - 1)
+        var i2 = r.rand(n - 2)
+        if i2 >= i1:
+          inc i2
+        check pairOrFind(s, needle, start, i1, i2) == find(s, needle, start)
+
+    test "a hit at each place in and around a block":
+      for size in [16 + 3, 31 + 3, 32 + 3, 33 + 3, 64 + 3, 70 + 3, 100]:
+        for at in 0 .. size - 4:
+          var s = repeat('x', size)
+          s[at ..< at + 4] = "TODO"
+          for start in [0, max(0, at - 1), at]:
+            if size - 3 - start >= 16:
+              check pairOrFind(s, "TODO", start, 0, 1) == at
+          if size - 3 - (at + 1) >= 16:
+            check pairOrFind(s, "TODO", at + 1, 0, 1) == -1
+
+    test "gives up where every start is a candidate":
+      let s = repeat('a', 100_000) & "b"
+      var next = -1
+      let hit = findPair(bytesOf(s), 0, s.len, repeat('a', 40) & "b", 0, 1, next)
+      check hit == PairGaveUp
+      check next in 1 ..< s.len
+      check pairOrFind(s, repeat('a', 40) & "b", 0, 0, 1) == 100_000 - 40
+
+  test "the two bytes the compiler picks":
+    check rareBytes("TODO") == (0, 1)
+    check rareBytes("proc ") == (0, 3)
+    check rareBytes("zzq") == (0, 2) # a tie goes to another byte
+    check rareBytes("\t\tif") == (0, 3) # so does a heavier one
+    check rareBytes("qq_") == (0, 2)
+    check rareBytes("\t\t ") == (0, 2) # a space too
+    check rareBytes("\t\t") == (0, 1) # unless there is no other
+    check rareBytes("aa") == (0, 1)
+    check rareBytes("ab") == (1, 0)
+
 suite "findPrefix":
   test "agrees with a byte at a time":
     var r = initRand(20261124)
@@ -732,3 +794,67 @@ suite "searches over the block scan":
         check r.prefixScan != nil
         check r.prefixScan.sets[0] <= r.firstCharInfo.bytes
         check r.leadScan == initByteSetScan(r.prefixScan.sets[0])
+
+suite "a required string over the pair scan":
+  # The search reads a required string by two of its bytes over sixteen starts
+  # or more ([findPair]); the same ``Regex`` without the string tries every
+  # start, so its answers are the reference.
+  proc withoutString(r: Regex): Regex =
+    result = byteAtATime(r)
+    result.requiredLit = RequiredLiteral()
+    result.lineLit = RequiredLiteral()
+
+  proc firstFrom(s: string, r: Regex, start: int): (bool, Span) =
+    let m = search(s, r, start)
+    (m.found, (if m.found: m.matchSpan else: Span()))
+
+  const patterns = ["\\w+TODO", "\\w*: \\w", "\\d*abab", "\\w+ != nil", "x?\\t\\t "]
+
+  test "each pattern reads a string":
+    for pattern in patterns:
+      check re(pattern).requiredLit.kind == rlString
+
+  test "agree around the sixteen starts the scan needs":
+    for pattern in patterns:
+      for flags in [RegexFlags({}), {rfLineMode}]:
+        let fast = re(pattern, flags)
+        let slow = withoutString(fast)
+        let n = fast.requiredLit.str.len
+        let hit = "zz" & fast.requiredLit.str
+        for starts in 13 .. 19:
+          # ``starts`` places the string could begin at from 0; a hit last,
+          # first, or none.
+          let size = starts + n - 1
+          for s in [
+            repeat('-', size - hit.len) & hit,
+            hit & repeat('-', size - hit.len),
+            repeat('-', size),
+            repeat(fast.requiredLit.str[0], size),
+          ]:
+            for start in 0 .. s.len:
+              check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+
+  test "agree where the scan gives up":
+    # Every other start is a candidate in a run of ``qz``, all failing at the
+    # ``k``: the scan gives up, and the search finishes from where it stopped,
+    # which may be the hit itself.
+    let needle = repeat("qz", 10) & "k"
+    let fast = re("[^b]?" & needle)
+    check fast.requiredLit.kind == rlString
+    check fast.requiredLit.str == needle
+    let slow = withoutString(fast)
+    let run = repeat("qz", 10_000)
+    when PairScan:
+      var next = -1
+      let lit = fast.requiredLit
+      check findPair(bytesOf(run), 0, run.len, needle, lit.at, lit.at2, next) ==
+        PairGaveUp
+      check next in 1 ..< run.len - needle.len
+    else:
+      let next = 100
+    var subjects = @[run, run & needle, needle & run]
+    for d in -2 .. 2:
+      subjects.add run[0 ..< next + d] & needle & run[next + d .. ^1]
+    for s in subjects:
+      for start in [0, 1, 15, 16, 17, max(0, next - 1), next, s.len - 22, s.len - 21]:
+        check firstFrom(s, fast, start) == firstFrom(s, slow, start)

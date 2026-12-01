@@ -46,6 +46,23 @@ type ByteSetScan* = object
   lo*: array[MaxScanRuns, array[16, uint8]] ## Each run's first byte.
   width*: array[MaxScanRuns, array[16, uint8]] ## Each run's last byte less its first.
 
+const
+  PairGaveUp* = -2
+    ## [findPair]'s answer where its candidates failed too often for the
+    ## scan to stay linear; the caller reads on from ``next`` another way.
+  PairCredit = 2
+    ## What [findPair] may spend at failed candidates for each start it
+    ## reads, on top of [PairCandidates] of them, in bytes compared.
+  PairFailCost {.intdefine: "reniPairFailCost".} = 16
+    ## What a failed candidate costs [findPair] on top of its needle's
+    ## length: the compare's call and the branches around it.  Charged the
+    ## length alone, a short needle that fails at every other start (``ab_``
+    ## over ``b_b_…``) never ran out and read 5 times slower than ``memmem``.
+  PairCandidates = 4
+    ## Candidates [findPair] may fail before any credit: what the ``memchr``
+    ## loop it replaces compared on every call, so a caller that calls it
+    ## once per line does not compare more per call than before.
+
 const MaxPrefixLen* = 3 ## Positions a [PrefixScan] tests at once.
 
 type PrefixScan* = ref object
@@ -353,6 +370,59 @@ when BlockScan:
         return q + countTrailingZeroBits(m)
     -1
 
+  proc findPairBlocks(
+      data: Bytes,
+      start, starts: int,
+      needle: Bytes,
+      n, i1, i2: int,
+      budget: var int,
+      next: var int,
+  ): int {.noinline.} =
+    ## [findPair] over the starts ``[start, starts)``, at least sixteen of
+    ## them, sixteen at a time with SSE2.
+    let v1 = mmSet1(cast[int8](needle[i1]))
+    let v2 = mmSet1(cast[int8](needle[i2]))
+    template maskAt(q: int): uint32 =
+      let a = mmLoadu(cast[ptr M128i](addr data[q + i1]))
+      let b = mmLoadu(cast[ptr M128i](addr data[q + i2]))
+      cast[uint32](mmMoveMask(mmAnd(mmCmpEq(a, v1), mmCmpEq(b, v2))))
+
+    template confirm(q: int, mask: uint32) =
+      var m = mask
+      while m != 0:
+        let c = q + countTrailingZeroBits(m)
+        if equalMem(addr data[c], needle, n):
+          return c
+        budget -= n + PairFailCost
+        if budget < 0:
+          next = c + 1
+          return PairGaveUp
+        m = m and (m - 1)
+
+    # Each block earns its credit before its candidates spend it.
+    var i = start
+    while i + 32 <= starts:
+      budget += 32 * PairCredit
+      let m = maskAt(i) or (maskAt(i + 16) shl 16)
+      if m != 0:
+        confirm(i, m)
+      i += 32
+    if i + 16 <= starts:
+      budget += 16 * PairCredit
+      let m = maskAt(i)
+      if m != 0:
+        confirm(i, m)
+      i += 16
+    if i < starts:
+      # The last sixteen starts, of which those below ``i`` are read already
+      # and the rest earn their credit here.
+      budget += (starts - i) * PairCredit
+      let q = starts - 16
+      let m = maskAt(q) and not ((1'u32 shl (i - q)) - 1)
+      if m != 0:
+        confirm(q, m)
+    -1
+
   proc newlineOrHighBlocks(data: Bytes, start, size: int): int {.noinline.} =
     ## [findNewlineOrHigh] over ``[start, size)``, at least sixteen bytes long.
     ## A byte past ASCII has its sign bit set, and so does a ``\n`` once
@@ -393,7 +463,14 @@ when ShuffleScan:
   {.
     emit: """/*INCLUDESECTION*/
 #include <immintrin.h>
+#include <string.h>
 """
+  .}
+  {.
+    emit:
+      "/*INCLUDESECTION*/\n#define RENI_PAIR_CREDIT " & $PairCredit &
+      "\n#define RENI_PAIR_FAIL_COST " & $PairFailCost & "\n#define RENI_PAIR_GAVE_UP " &
+      $PairGaveUp & "\n"
   .}
   {.
     emit: """
@@ -438,6 +515,46 @@ __attribute__((target("avx2"))) static NI reni_shuf32(
     _mm256_movemask_epi8, RENI_BCAST256)
 }
 
+/* The pair scan over the starts [i, starts), at least 32 of them: a start
+   is a candidate where its bytes at i1 and i2 are the needle's, and a hit
+   where the whole needle is there.  RENI_PAIR_GAVE_UP with *next at the
+   first start not ruled out once *budget runs out.  The constants are
+   findPair's. */
+__attribute__((target("avx2"))) static NI reni_pair32(
+    const unsigned char* d, NI i, NI starts, const unsigned char* nd, NI n,
+    NI i1, NI i2, NI* budget, NI* next) {
+  __m256i v1 = _mm256_set1_epi8((char)nd[i1]), v2 = _mm256_set1_epi8((char)nd[i2]);
+  NI b = *budget;
+  #define RENI_PAIR_MASK(q) ((unsigned)_mm256_movemask_epi8(_mm256_and_si256( \
+    _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)(d + (q) + i1)), v1), \
+    _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)(d + (q) + i2)), v2))))
+  #define RENI_PAIR_CONFIRM(q, mask) do { \
+    unsigned m_ = (mask); \
+    while (m_ != 0) { \
+      NI c_ = (q) + __builtin_ctz(m_); \
+      if (memcmp(d + c_, nd, (size_t)n) == 0) { *budget = b; return c_; } \
+      b -= n + RENI_PAIR_FAIL_COST; \
+      if (b < 0) { *budget = b; *next = c_ + 1; return RENI_PAIR_GAVE_UP; } \
+      m_ &= m_ - 1; \
+    } \
+  } while (0)
+  for (; i + 32 <= starts; i += 32) {
+    b += 32 * RENI_PAIR_CREDIT;
+    unsigned m = RENI_PAIR_MASK(i);
+    if (m != 0) RENI_PAIR_CONFIRM(i, m);
+  }
+  if (i < starts) {
+    b += (starts - i) * RENI_PAIR_CREDIT;
+    NI q = starts - 32;
+    unsigned m = RENI_PAIR_MASK(q) & ~((1u << (i - q)) - 1u);
+    if (m != 0) RENI_PAIR_CONFIRM(q, m);
+  }
+  #undef RENI_PAIR_MASK
+  #undef RENI_PAIR_CONFIRM
+  *budget = b;
+  return -1;
+}
+
 static int reni_shuffle_width(void) {
   __builtin_cpu_init();
   if (__builtin_cpu_supports("avx2")) return 32;
@@ -463,6 +580,15 @@ static int reni_shuffle_width(void) {
     next: var int,
   ): int {.importc: "reni_shuf32", nodecl.}
 
+  proc pair32(
+    d: ptr UncheckedArray[char],
+    i, starts: int,
+    needle: ptr UncheckedArray[char],
+    n, i1, i2: int,
+    budget: var int,
+    next: var int,
+  ): int {.importc: "reni_pair32", nodecl.}
+
   proc cShuffleWidth(): cint {.importc: "reni_shuffle_width", nodecl.}
 
 const ShuffleWidthCap {.intdefine: "reniShuffleWidth".} = 32
@@ -481,6 +607,45 @@ proc shuffleWidth*(): uint8 {.inline.} =
   ## Starts the bucket scan reads at a time on this CPU: 32 under AVX2, 16
   ## under SSSE3, else 0 (no bucket scan).
   when ShuffleScan: cpuShuffleWidth else: 0
+
+const PairScan* = BlockScan
+  ## Whether [findPair] reads a block at a time; without, the caller keeps
+  ## its own scan.
+
+proc findPair*(
+    data: ptr UncheckedArray[char],
+    start, size: int,
+    needle: string,
+    i1, i2: int,
+    next: var int,
+): int =
+  ## Index of the first ``needle`` in ``data[start ..< size]``, or -1, or
+  ## [PairGaveUp] with ``next`` at the first index not ruled out.  Two bytes
+  ## of ``needle``, at ``i1`` and ``i2``, are compared at many starts at once
+  ## (the packed pair of Rust's ``memchr::memmem``), and the needle at each
+  ## start where both are there.  The caller picks the two least likely bytes.
+  ## Where the needle's bytes are common and its start rare (``aab`` in a run
+  ## of ``a``), every start is a candidate: once failed ones cost more than
+  ## [PairCredit] per start read ([PairFailCost] and the needle's length
+  ## each), it gives up, which the caller answers with ``memmem`` to stay
+  ## linear.  Needs ``needle.len >= 2``, ``i1 != i2``, both below
+  ## ``needle.len``, and sixteen starts, ``size - needle.len + 1 - start``.
+  ## Builds without [PairScan] give up at once.
+  when PairScan:
+    let n = needle.len
+    let starts = size - n + 1
+    when not defined(release):
+      doAssert n >= 2 and i1 != i2 and i1 in 0 ..< n and i2 in 0 ..< n
+      doAssert start >= 0 and starts - start >= 16
+    let nd = cast[ptr UncheckedArray[char]](unsafeAddr needle[0])
+    var budget = PairCandidates * (n + PairFailCost)
+    when ShuffleScan:
+      if cpuShuffleWidth == 32 and starts - start >= 32:
+        return pair32(data, start, starts, nd, n, i1, i2, budget, next)
+    findPairBlocks(data, start, starts, nd, n, i1, i2, budget, next)
+  else:
+    next = start
+    PairGaveUp
 
 proc findAnyByte*(
     data: ptr UncheckedArray[char], start, size: int, bs: set[uint8], sc: ByteSetScan

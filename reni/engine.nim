@@ -628,9 +628,26 @@ proc findString(s: string, lit: RequiredLiteral, start: int): int =
   ## least likely byte and a compare around it cost nothing to set up.  After
   ## a few places that fail, the rest goes to ``memmem``, so the search stays
   ## linear in the subject.
+  ##
+  ## Over sixteen starts or more, two of its bytes are compared at many starts
+  ## at once instead ([findPair]), until candidates fail too often.
   let n = lit.str.len
   let k = lit.at
   var c = start # The first place not yet ruled out.
+  when PairScan:
+    if n >= 2 and s.len - n + 1 - c >= 16:
+      let hit = findPair(
+        cast[ptr UncheckedArray[char]](unsafeAddr s[0]),
+        c,
+        s.len,
+        lit.str,
+        k,
+        lit.at2,
+        c,
+      )
+      if hit != PairGaveUp:
+        return hit
+      return find(s, lit.str, c)
   for _ in 0 ..< ReqCandidates:
     let p = indexOfByte(s, c + k, uint8(lit.str[k]))
     if p < 0 or p - k > s.len - n:
