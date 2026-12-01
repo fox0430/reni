@@ -29,6 +29,10 @@ proc indexOfByte(s: Subject, start: int, b: uint8): int {.inline.} =
   else:
     cast[int](q) -% cast[int](s.data)
 
+proc scanData(s: Subject): ptr UncheckedArray[char] {.inline.} =
+  ## [scanData] over a view.
+  s.data
+
 proc indexOfAnyByte(
     s: Subject, start: int, bs: set[uint8], sc: ByteSetScan
 ): int {.inline.} =

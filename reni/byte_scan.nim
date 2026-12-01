@@ -894,3 +894,123 @@ proc findNewlineOrHigh*(
       return i
     inc i
   -1
+
+const MaxChainElems* = 8 ## Elements a [RegionChain] holds at most.
+
+type
+  ChainElem* = object
+    ## One element of a [RegionChain]: ``min`` to ``max`` (-1 unbounded)
+    ## bytes of ``accept``, all ASCII.
+    accept*: set[uint8]
+    min*, max*: int32
+
+  RegionChain* = ref object
+    ## What every match consumes right before the required byte, read
+    ## leftwards from it: ``elems[0]`` ends where the byte stands.  Each
+    ## element but the last has a width the bytes decide: a fixed one, or a
+    ## variable one whose set shares no byte with the next element's (nor,
+    ## past next ones that may be empty, with the first beyond them that may
+    ## not), so it takes the whole run of its bytes.  The last may not be
+    ## empty.  ``complete``: nothing a match consumes comes before
+    ## ``elems[len - 1]``.
+    len*: int
+    complete*: bool
+    elems*: array[MaxChainElems, ChainElem]
+
+proc chainStart(
+    data: ptr UncheckedArray[char], floor, q: int, ch: RegionChain
+): int {.inline.} =
+  ## Leftmost start of a match whose required byte is ``data[q]`` that the
+  ## bytes ``data[floor ..< q]`` allow by ``ch``: -1 when they allow none,
+  ## ``floor`` where they cannot tell (a byte past ASCII, which may belong to
+  ## a character of an element's class) or where ``ch`` is not ``complete``.
+  ## ``floor`` is a character's first byte.
+  template leadNear(low, reach: int): bool =
+    # Every byte read is ASCII, but a lead byte up to ``reach`` before
+    # ``low`` may take some of them into its character (a malformed one).
+    # ``floor`` heads a character, so none before it reaches past it.
+    var near = false
+    if low - 4 >= floor:
+      # One load: a byte past ASCII in the four (or the three nearest).
+      var w: uint32
+      copyMem(addr w, addr data[low - 4], 4)
+      when cpuEndian == littleEndian:
+        let mask = if reach >= 4: 0x80808080'u32 else: 0x80808000'u32
+      else:
+        let mask = if reach >= 4: 0x80808080'u32 else: 0x00808080'u32
+      near = (w and mask) != 0
+    else:
+      for i in max(floor, low - reach) ..< low:
+        if uint8(data[i]) >= 0x80'u8:
+          near = true
+    near
+
+  template refuted(low: int): int =
+    # ``low`` is the lowest byte read.
+    (if leadNear(low, 3): floor else: -1)
+
+  var p = q
+  for j in 0 ..< ch.len:
+    let e = addr ch.elems[j]
+    if e.min == e.max:
+      let n = int(e.min)
+      if p - n < floor:
+        return refuted(p)
+      for i in 1 .. n:
+        let b = uint8(data[p - i])
+        if b notin e.accept:
+          return (if b >= 0x80'u8: floor else: refuted(p - i))
+      p -= n
+    else:
+      var i = p - 1
+      while i >= floor and uint8(data[i]) in e.accept:
+        dec i
+      if i >= floor and uint8(data[i]) >= 0x80'u8:
+        # The run may go on through characters past ASCII.
+        return floor
+      let c = p - 1 - i
+      let low = max(i, floor)
+      if c < int(e.min):
+        return refuted(low)
+      if j == ch.len - 1:
+        p -= (if e.max >= 0 and c > int(e.max): int(e.max)
+        else: c)
+      else:
+        if e.max >= 0 and c > int(e.max):
+          # The next element cannot take the rest of the run.
+          return refuted(low)
+        p = i + 1
+  if ch.complete:
+    # ``p`` heads a character, and the last element stopped on the byte
+    # before it, unless a lead byte up to four before ``p`` takes either in
+    # (the one at ``floor`` too, which heads a character that may be long).
+    if leadNear(p, 4): floor else: p
+  else:
+    floor
+
+proc chainRegion*(
+    data: ptr UncheckedArray[char],
+    floor, size: int,
+    q: var int,
+    ch: RegionChain,
+    b: uint8,
+): int {.noinline.} =
+  ## From ``q``, an occurrence of the required byte ``b``, the first one in
+  ## ``data[q ..< size]`` that [chainStart] does not rule out, into ``q``
+  ## (-1 for none), and the start it allows.  Past an occurrence it rules
+  ## out the next is read with the same ``floor``: the chain never walks past
+  ## an occurrence, for want of the byte in its sets.  Out of ``engine``'s
+  ## translation unit, as the block loops are, and out of line: the scan
+  ## calls it once an occurrence, and only for a pattern with a chain.
+  while true:
+    let lo = chainStart(data, floor, q, ch)
+    if lo >= 0:
+      return lo
+    if q + 1 >= size:
+      q = -1
+      return floor
+    let hit = cMemchr(addr data[q + 1], cint(b), csize_t(size - q - 1))
+    if hit == nil:
+      q = -1
+      return floor
+    q = cast[int](hit) -% cast[int](data)

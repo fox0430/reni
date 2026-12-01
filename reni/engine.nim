@@ -932,6 +932,11 @@ proc advanceChainTo*(s: string, start, target: int, byteScan: bool): int {.inlin
       return stop
     result = nextScanPos(s, h)
 
+proc scanData(s: string): ptr UncheckedArray[char] {.inline.} =
+  ## ``s``'s bytes, for a helper that reads them by pointer.  Never on an
+  ## empty ``s``.
+  cast[ptr UncheckedArray[char]](unsafeAddr s[0])
+
 proc regionStopHolds(s: string, l: int, prefix: set[uint8]): bool {.inline.} =
   ## Whether walk-back stop ``l`` holds. False inside a character or on a
   ## consumed multi-byte tail; always true on well-formed UTF-8.
@@ -5964,6 +5969,11 @@ template searchScan() {.dirty.} =
   var regionPrefix: set[uint8]
   if useRegion:
     regionPrefix = regex.requiredByte.prefix
+  when subject isnot string:
+    # Hoisted in line mode's copy, read in place in this one's: either way
+    # round moved the other's instructions up to 1.7% (gcc's register use in
+    # a long loop), with no chain to read.
+    let hasChain = useRegion and regex.regionChain != nil
   var regionEnd = if useRegion: -1 else: int.high ## Region end; ``int.high`` means none.
   var regionTried = 0
   var regionSkipped = 0
@@ -6016,16 +6026,31 @@ template searchScan() {.dirty.} =
       exhausted = true
     if not exhausted and startPos > regionEnd:
       # Walk back over the union, floored at the scan position.
-      let q = indexOfByte(subject, startPos, rbByte)
+      var q = indexOfByte(subject, startPos, rbByte)
+      var l = q
+      if q >= 0 and (when subject is string: regex.regionChain != nil
+      else: hasChain):
+        # Past the occurrences the chain rules out, and from the start it
+        # allows: one the walk over the union reaches at best, the chain's
+        # sets being in it.  Never ``q`` itself: an element before the byte
+        # consumes.
+        l = chainRegion(
+          scanData(subject), startPos, subject.len, q, regex.regionChain, rbByte
+        )
+        if l == startPos:
+          l = q
       if q < 0:
         exhausted = true
       else:
-        var l = q
-        while l > startPos and subject[l - 1].uint8 in regionPrefix:
-          dec l
-        if l > startPos and not regionStopHolds(subject, l, regionPrefix):
-          # Invalid stop skips nothing.
-          l = startPos
+        if l == q:
+          while l > startPos and subject[l - 1].uint8 in regionPrefix:
+            dec l
+          if l > startPos and not regionStopHolds(subject, l, regionPrefix):
+            # Invalid stop skips nothing.  Past occurrences the chain ruled
+            # out too: flooring this at the first of them cost patterns
+            # without a chain up to 1% Ir, for a stop that fails on
+            # malformed bytes only.
+            l = startPos
         inc regionTried
         regionSkipped += l - startPos
         regionEnd = q
