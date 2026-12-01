@@ -3117,6 +3117,15 @@ type MatchPrefix = object
 const MaxPrefixAlts = 64
   ## Ways an alternation may leave before they are kept as their union.
 
+func branched(p: MatchPrefix): bool =
+  ## Whether [addPrefix], begun with ``ways``, went through an alternation of
+  ## two branches or more: its ways are in ``alts``, or past [MaxPrefixAlts]
+  ## their union is one and ``ways`` is off.  [matchPrefix] weighs such a
+  ## prefix's buckets as an alternation's.  A field for it instead made gcc
+  ## call ``MatchPrefix``'s copy rather than inline it: compiling the grammar
+  ## patterns plain and in line mode took 0.29% more instructions.
+  p.alts.len > 1 or not p.ways
+
 proc put(p: var MatchPrefix, bs: set[uint8]) =
   ## ``bs`` at the next position, in every way too.
   p.sets[p.len] = bs
@@ -3369,18 +3378,41 @@ proc bucketRate(sets: openArray[set[uint8]]): float =
 
 const MaxBuckets = 8 ## The bucket scan's, a bit of a byte each.
 
-proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8): PrefixScan =
+const OneWaySlack = 3.0
+  ## How many times the positions a set scan leaves one way's buckets may
+  ## leave and still be read instead: their nibbles take more bytes than the
+  ## sets hold (``[0-9a-f]`` takes the backtick and ``g``-``i``, 1.32x; the
+  ## way past ASCII after ``(?i)li`` takes nine lead bytes for ``İ``'s four,
+  ## 2.17x), and they still read faster.  Over the GREP corpus, line mode /
+  ## plain: ``[0-9][0-9a-f]{3}`` 652 / 465 ms by its sets, 638 / 411 by
+  ## buckets; ``(?i)result`` (1.43x) 226 / 201, 107 / 79; ``(?i)warning``
+  ## (1.82x) 84 / 79, 48 / 43; ``(?i)license`` (2.17x) 192 / 176, 62 / 55.
+  ## An alternation takes a tie only: ``(?i)todo|fixme`` (1.88x) took 52 ms
+  ## in line mode by the runs of its branches, and 245 by buckets, which then
+  ## picked its lines ([prefixPicksLines], [lineRun]).  So does one past
+  ## [MaxPrefixAlts] ways, where they are one ([branched]):
+  ## ``[0-9](?:9[0-9]|a0|…|f9)`` (70 ways) took 142 / 99 ms by buckets and
+  ## 102 / 86 by sets, its matches many.
+
+proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap = Inf): PrefixScan =
   ## ``p`` laid out for the bucket scan, a branch of its alternations to a
   ## bucket, or nil where that leaves no fewer positions than ``share``
-  ## asks.  Past [MaxBuckets] ways, neighbours once sorted share one:
-  ## ``grault|garply`` begin alike.
+  ## asks, or more than ``cap`` of them: what it is weighed against.  Both
+  ## are weighed before anything is laid out.  Past [MaxBuckets] ways,
+  ## neighbours once sorted share one: ``grault|garply`` begin alike.
   ##
   ## Also nil where a position holds no byte, or where the first holds every
   ## run [leadSetScan] could send the block loop by: from 0x00 to 0xFF.
   ##
-  ## Under ``early``, a way's byte past ASCII is a way of its own, every byte
-  ## after it: ``(?i)bar`` is ``[Bb][Aa][Rr]`` and ``[Bb][\xE1\xF0]..``
-  ## (``ẚ`` folds to ``aʾ``).
+  ## A way's bytes past ASCII, next to ASCII ones, are a way of their own,
+  ## whose nibbles then stay apart from the letters': ``(?i)result``'s third
+  ## set ``[Ss\xC3\xC5\xE0-\xE1\xEF-\xF0]`` is ``[Ss]`` and the lead bytes.
+  ## Under ``early`` one also ends what is known of its way, so every byte
+  ## follows it: ``(?i)bar`` is ``[Bb][Aa][Rr]`` and ``[Bb][\xE1\xF0]..``
+  ## (``ẚ`` folds to ``aʾ``).  Without it the way keeps the sets after its
+  ## own, as every match consumes a byte of each there: one way's set past
+  ## ASCII is its last, but a union of branches whose characters differ in
+  ## width ([lineRun]) holds both kinds anywhere.
   for k in 0 ..< p.len:
     if p.sets[k] == {}:
       return nil
@@ -3400,25 +3432,22 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8): PrefixScan =
           p.sets[k]
         else:
           p.alts[w][k]
-    if p.early:
-      # A byte past ASCII ends what is known of its way: it is a way of its
-      # own, any byte after it.  The ASCII bytes go on.
-      var whole = true
-      for k in 0 ..< p.len:
-        let high = t[k] * HighBytes
-        if high != {}:
-          var h = t
-          h[k] = high
+    var whole = true
+    for k in 0 ..< p.len:
+      let high = t[k] * HighBytes
+      if high != {} and (p.early or high != t[k]):
+        var h = t
+        h[k] = high
+        if p.early:
           for j in k + 1 ..< p.len:
             h[j] = AllBytes
-          offer(h)
-          t[k] = t[k] - HighBytes
-          if t[k] == {}:
-            whole = false
-            break
-      if not whole:
-        continue
-    offer(t)
+        offer(h)
+        t[k] = t[k] - HighBytes
+        if t[k] == {}:
+          whole = false
+          break
+    if whole:
+      offer(t)
   if ways.len > MaxBuckets:
     # By the least byte at each position, the first the most significant;
     # then by the whole sets, so that equal ways end up side by side.
@@ -3450,7 +3479,7 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8): PrefixScan =
   var rate = 0.0
   for b in 0 ..< n:
     rate += bucketRate(buckets[b].toOpenArray(0, p.len - 1))
-  if rate * PrefixGain > share or rate * PrefixRarity > 1.0:
+  if rate * PrefixGain > share or rate * PrefixRarity > 1.0 or rate > cap:
     return nil
   result =
     PrefixScan(len: p.len, early: p.early, sets: p.sets, shuffle: width, rate: rate)
@@ -3459,43 +3488,71 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8): PrefixScan =
   for b in 0 ..< n:
     result.addBucket(b, buckets[b].toOpenArray(0, p.len - 1))
 
-proc matchPrefix(ast: Node, flags: RegexFlags, fc: FirstCharInfo): PrefixScan =
+proc matchPrefix(
+    ast: Node, flags: RegexFlags, fc: FirstCharInfo, prefixBranched: var bool
+): PrefixScan =
   ## The scan's [PrefixScan], or nil where the first byte serves as well.
   ## Without ``early`` first: a case-sensitive ``日本`` is read on past its
-  ## lead byte, which is common where there is any such text.  And two
-  ## positions without it do: ``(?i)picker`` took 137 ms by them over the GREP
-  ## corpus and 170 by three with it, a letter's fold leads being many runs.
+  ## lead byte, which is common where there is any such text.  Then with it,
+  ## by buckets, where that leaves fewer: ``(?i)picker`` stops at ``i``
+  ## without it (``İ`` folds to ``i̇``), and took 137 ms over the GREP corpus
+  ## by its two sets, 170 by three sets with ``early`` (a letter's fold leads
+  ## being many runs) and 49 by three positions in buckets.
+  ##
+  ## The bucket scan tests every position at once, where the set scan tests
+  ## the rest wherever the first holds, so it takes a tie, and one way takes
+  ## it up to [OneWaySlack] times what the sets leave, the buckets laid out
+  ## with ``early`` or without it.  ``(?i)error``, a tie, took 212 / 184 ms
+  ## (line mode / plain) by its sets and 106 / 73 by buckets.  Buckets with
+  ## ``early`` are to leave fewer than buckets without it.
   ##
   ## ``fc.bytes`` is what the prefix is weighed against, and cuts its first
   ## set: it leaves out what a look-ahead or a fold rules out, which the walk
   ## does not see.
+  ##
+  ## ``prefixBranched`` is set where the prefix is laid out by buckets from
+  ## an alternation ([branched]), for [lineRun].
   when BlockScan:
     let width = shuffleWidth()
     if fc.kind != fcByteSet or width == 0 and setWeight(fc.bytes) <= PrefixMinWeight:
       return nil
+    let share = weightShare(fc.bytes)
+    var high = false
+    var plainLen = 0 ## The prefix's length without ``early``.
     for early in [false, true]:
+      if early and
+          (not high or result != nil and (width == 0 or plainLen == MaxPrefixLen)):
+        # ``early`` changes nothing where every set is ASCII, and reads no
+        # further than a prefix that is whole without it.
+        return
       var p = MatchPrefix(whole: true, early: early, ways: width != 0)
       p.addPrefix(ast, flags)
-      var high = false
-      for k in 0 ..< p.len:
-        high = high or p.sets[k] * {0x80'u8 .. 0xFF'u8} != {}
+      if not early:
+        plainLen = p.len
+        for k in 0 ..< p.len:
+          high = high or p.sets[k] * HighBytes != {}
       if p.len > 0:
         # Both hold every byte a match begins with.
         p.sets[0] = p.sets[0] * fc.bytes
         for a in p.alts.mitems:
           a[0] = a[0] * fc.bytes
       # The set scan loses to what it would replace on a light first set,
-      # the bucket scan does not.
-      if setWeight(fc.bytes) > PrefixMinWeight:
-        result = layOut(p, weightShare(fc.bytes))
-      # One way gains nothing by buckets over a set scan that serves.
-      if p.len >= 2 and (p.alts.len > 1 or width != 0 and not early and result == nil):
-        let s = shuffleLayOut(p, weightShare(fc.bytes), width)
-        if s != nil and (result == nil or s.rate < prefixRate(result)):
+      # the bucket scan does not.  With ``early``, only where nothing served
+      # without it.
+      if result == nil and setWeight(fc.bytes) > PrefixMinWeight:
+        result = layOut(p, share)
+      if p.len >= 2 and width != 0:
+        let cap =
+          if result == nil:
+            Inf
+          elif result.shuffle == 0:
+            prefixRate(result) * (if p.branched: 1.0 else: OneWaySlack)
+          else:
+            result.rate
+        let s = shuffleLayOut(p, share, width, cap)
+        if s != nil and (result == nil or result.shuffle == 0 or s.rate < result.rate):
           result = s
-      if result != nil or not high:
-        # ``early`` changes nothing where every set is ASCII.
-        return
+          prefixBranched = p.branched
 
 proc prefixPicksLines(
     prefix: PrefixScan, lineLit: RequiredLiteral, flags: RegexFlags
@@ -3512,7 +3569,11 @@ proc prefixPicksLines(
   if lineLit.kind != rlSet:
     return false
   if prefix.shuffle != 0:
-    # The bucket scan reads as fast as the set's.
+    # The bucket scan reads as fast as the set's, and a light set
+    # ([PrefixMinWeight]) does not beat it, an alternation's or one way's:
+    # over the GREP corpus ``(?i)license.*X`` took 76 ms by its buckets and
+    # 170 by ``X``, ``(?i)picker.*X`` 61 and 159, ``(?i)error.*Q`` 168 and
+    # 206.
     return scanRate(prefix) < weightShare(lineLit.set)
   setWeight(lineLit.set) > PrefixMinWeight and
     scanRate(prefix) < weightShare(lineLit.set)
@@ -3691,13 +3752,15 @@ proc lineRun(
     lineLit: RequiredLiteral,
     prefix: PrefixScan,
     prefixLines: bool,
+    prefixBranched: bool,
 ): PrefixScan =
   ## Under ``rfLineMode``: two or three bytes every match holds one after
   ## another anywhere in its line, the rarest there are, as [matchPrefix] has
   ## them at its start; or nil where ``lineLit`` or the prefix picks lines as
   ## well.  Laid out by buckets, it holds a branch's run in each, and a
-  ## matching line holds one of them: a hit is no start.  ``^\s*todo`` under ``(?i)`` has no prefix, and a third of the GREP
-  ## corpus's lines hold a ``d``.
+  ## matching line holds one of them: a hit is no start.  ``^\s*todo`` under
+  ## ``(?i)`` has no prefix, and a third of the GREP corpus's lines hold a
+  ## ``d``.  ``prefixBranched`` as [matchPrefix] sets it.
   when BlockScan:
     if lineLit.kind != rlSet or setWeight(lineLit.set) <= PrefixMinWeight:
       # [PrefixMinWeight] says why.
@@ -3710,21 +3773,56 @@ proc lineRun(
         # ``(?i)picker`` took 79 ms over the GREP corpus by its prefix of two
         # and 91 by a run with ``early``, which costs a test a position.
         return nil
-      # The branches' runs, a way to a bucket ([offer]).  Not over a bucket
-      # prefix that picks the lines, which reads ways too and finds the
-      # starts themselves: ``(?i)todo|fixme|hack|xxx`` took 104 ms over the
-      # GREP corpus by its prefix and 197 by runs, ``hack``'s cut to ``ck``
-      # (``h`` and ``a`` fold to ``ẖ`` and ``ẚ``).
+      # The branches' runs, a way to a bucket ([offer]).  Not over an
+      # alternation's bucket prefix that picks the lines, which reads ways too
+      # and finds the starts themselves: ``(?i)todo|fixme|hack|xxx`` took
+      # 104 ms over the GREP corpus by its prefix and 197 by runs, ``hack``'s
+      # cut to ``ck`` (``h`` and ``a`` fold to ``ẖ`` and ``ẚ``).  One way's
+      # reads none.
       let width = shuffleWidth()
       var w = RunWalk(
-        early: early, ways: width != 0 and not (prefixLines and prefix.shuffle != 0)
+        early: early,
+        ways:
+          width != 0 and not (prefixLines and prefix.shuffle != 0 and prefixBranched),
       )
       w.runWalk(ast, flags)
       w.close()
       result = layOut(w.best, share)
       if w.wayBest.len > 0:
-        let s = shuffleLayOut(w.wayBest, share, width)
-        if s != nil and (result == nil or s.rate < prefixRate(result)):
+        let cap =
+          if result == nil:
+            Inf
+          else:
+            prefixRate(result)
+        # A tie too, as [matchPrefix] takes it.
+        let s = shuffleLayOut(w.wayBest, share, width, cap)
+        if s != nil:
+          result = s
+      if width != 0 and w.best.len >= 2 and (result == nil or result.shuffle == 0):
+        # One way, as [matchPrefix] takes it: a run, or the union of an
+        # alternation's whose branches' buckets gave nothing.  Over a bucket
+        # prefix that picks the lines too, what the buckets replace is then a
+        # run by sets, not the prefix; over an alternation's, where the walk
+        # keeps no ways, every alternation's run comes here as its union.
+        # Over the GREP corpus, ``(?i)assert``, ``(?i)password`` and
+        # ``(?i)license`` took 73, 50 and 55 ms by buckets, 160, 129 and 155
+        # by sets and 72, 44 and 67 by the prefix alone.  Unions:
+        # ``(?i)select|insert|update|delete`` 280 by buckets and 348 by sets,
+        # ``(?i)using\s+(?:namespace|module)\s+\w+`` 95 and 158 (its branches'
+        # buckets leave more than the union's sets), and where there is no run
+        # otherwise ``(?i)final|abstract|public|private|protected|static``
+        # 2.98 s and 3.78, ``(?i:\s*\b(Empty|False|Nothing|Null|True)\b)``
+        # 22.8 and 34.0.
+        let cap =
+          if result == nil:
+            Inf
+          else:
+            prefixRate(result) * OneWaySlack
+        # Its union: [shuffleLayOut] reads ``alts`` as the ways.  Nothing below
+        # reads them.
+        w.best.alts.setLen 0
+        let s = shuffleLayOut(w.best, share, width, cap)
+        if s != nil:
           result = s
       if result != nil or not w.high:
         # As for the prefix: the cheaper test where it serves.
@@ -4829,7 +4927,8 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   let firstConsumed = consumedFirst.kind in {fcByte, fcByteSet}
   let requiredByte =
     requiredByteRegion(ast, finalFlags, extractRequiredByte(ast, finalFlags))
-  let prefix = matchPrefix(ast, finalFlags, firstChar)
+  var prefixBranched = false
+  let prefix = matchPrefix(ast, finalFlags, firstChar, prefixBranched)
   let lineLit =
     if rfLineMode in finalFlags:
       lineLiteral(ast, finalFlags)
@@ -4841,7 +4940,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     else:
       {}
   let prefixLines = prefix != nil and prefixPicksLines(prefix, lineLit, finalFlags)
-  let lineRun = lineRun(ast, finalFlags, lineLit, prefix, prefixLines)
+  let lineRun = lineRun(ast, finalFlags, lineLit, prefix, prefixLines, prefixBranched)
   let leadAnchors = leadAnchorSet(ast, finalFlags)
   let semiEnd = semiEndAnchored(ast)
   when not defined(release):

@@ -4,7 +4,7 @@
 ## against a loop, and a search against the same ``Regex`` with its layouts
 ## cleared, which the search then reads a byte at a time.
 
-import std/[importutils, random, strutils, unittest]
+import std/[bitops, importutils, random, strutils, unittest]
 
 import reni
 import reni/byte_scan {.all.}
@@ -272,6 +272,14 @@ proc spans(s: string, r: Regex): seq[Span] =
   for m in s.findAll(r):
     result.add m.matchSpan
 
+proc bucketCount(ps: PrefixScan): int =
+  ## How many of its buckets ``ps`` lays out.
+  var bits = 0'u8
+  for k in 0 ..< ps.len:
+    for n in 0 ..< 16:
+      bits = bits or ps.nibLo[k][n]
+  countSetBits(bits)
+
 proc byteAtATime(r: Regex): Regex =
   result = r
   result.leadScan = ByteSetScan()
@@ -295,13 +303,16 @@ suite "searches over the block scan":
     "q(?:ux|uu)|zé", "aqx|cqx|eqx|gqx|iqx|kqx|mqx|oqx|qqx|sqx",
     "(?i)foo|bar|baz|qux|quux|corge|grault|garply",
     "(?i)error|warning|fatal|panic|abort|trace|debug|info|notice", "(?i)xss|yss|zss",
+    "(?i)error", "(?i)kick", "[ab]cd", "(?i)result", "(?i)license", "(?i)window",
+    "[0-9][0-9a-f]{3}", "(?i)\\s+todo", "[A-Z][İi]s", "[A-Z][éa]wl",
   ]
   const pieces = [
     "a", "b", "q", "z", "x", "K", "_", "AB", " ", "\n", "é", "ü", "\xE9", "\xF0",
     "\x80", "foo", "bar", "picker", "PiCkEr", "quux", "\xE2\x84\xAA", "e", "de", "ẞ",
     "ﬃ", "ẖ", "ﬆ", "ﬀ", "ſ", "h", "H", "s", "t", "stop", "While", "ha", "op",
     "\xC1\xB3", "\xE0\x81\xB3", "TODO", "FIX", "proc", "func", "cd", "ux", "ﬁ",
-    "\xEF\xAC", "Error", "panic", "xs", "ſs",
+    "\xEF\xAC", "Error", "panic", "xs", "ſs", "re", "sult", "lic", "İ", "ense", "7a",
+    "b3", "todo", "win", "Kis", "Bé", "wl", "Ai",
   ]
 
   test "a lead set is laid out where it is rare":
@@ -341,9 +352,59 @@ suite "searches over the block scan":
       ]:
         check re(pat).prefixScan.shuffle > 0
         check search(s, re(pat)).matchSpan.a == at
-      # One way, nothing to split: the set scan as before.
-      check re("(?i)picker").prefixScan.shuffle == 0
-      check re("[0-9][0-9a-f]{3}").prefixScan.shuffle == 0
+      # One way takes buckets where they leave no more than [OneWaySlack]
+      # times what its sets leave, below; (?i)'s letters are exact in
+      # nibbles, a tie.  Under ``early`` too, where they read further than the
+      # sets without it: (?i)picker stops at i there (İ folds to i̇), and goes
+      # on to c by an ASCII way and a way past it.
+      let err = re("(?i)error").prefixScan
+      check err != nil and err.shuffle > 0 and not err.early and err.len == 3
+      let picker = re("(?i)picker").prefixScan
+      check picker != nil and picker.shuffle > 0 and picker.early and picker.len == 3
+      # Without ``early`` a last set's bytes past ASCII are a way of their
+      # own: ſ folds to s.
+      let res = re("(?i)result").prefixScan
+      check res != nil and res.shuffle > 0 and not res.early and res.len == 3
+      # Where the sets without ``early`` serve, buckets with it take the
+      # slack against them too: [A-Z][İi]s stops at its class without it.
+      let upper = re("[A-Z][İi]s").prefixScan
+      check upper != nil and upper.shuffle > 0 and upper.early and upper.len == 3
+      for (pat, s, at) in [
+        ("(?i)picker", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxPICKER", 47),
+        ("(?i)error", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxeRrOr", 47),
+        ("(?i)result", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxreſult", 47),
+        ("[A-Z][İi]s", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxAİxKİs", 51),
+        (
+          "[0-9][0-9a-f]{3}", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`hi 7ab3",
+          51,
+        ),
+      ]:
+        check search(s, re(pat)).matchSpan.a == at
+      # The way past ASCII holds here; the match does not.
+      check not search(
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxpİcker", re("(?i)picker")
+      ).found
+      # One way takes buckets that leave up to [OneWaySlack] times what its
+      # sets do: the nibbles of [0-9a-f] take ` and g-i too.
+      let hex = re("[0-9][0-9a-f]{3}").prefixScan
+      check hex != nil and hex.shuffle > 0
+      # An alternation takes a tie only, which keeps line mode on the runs of
+      # its branches.
+      let tf = re("(?i)todo|fixme").prefixScan
+      check tf == nil or tf.shuffle == 0
+      let tfLines = re("(?i)todo|fixme", {rfLineMode}).lineRun
+      check tfLines != nil and tfLines.shuffle > 0
+      # So does one past 64 ways, kept as their union: the nibbles of
+      # ``[9a-f]`` take ``1``-``6`` and ``i`` too.
+      var wide = "[0-9](?:"
+      for c in "9abcdef":
+        for d in '0' .. '9':
+          if wide[^1] != ':':
+            wide.add '|'
+          wide.add c & d
+      wide.add ')'
+      let wideScan = re(wide).prefixScan
+      check wideScan != nil and wideScan.shuffle == 0
       check re("foo").prefixScan == nil
       check re("foo|b|qux").prefixScan == nil
       # A first set of more runs than the block test takes still sends the
@@ -491,10 +552,45 @@ suite "searches over the block scan":
           s.add words[rnd.rand(words.high)]
         check spans(s, r) == spans(s, slow)
       check spans("code\nsome todo\nmode\n FIXME\nxme", r).len == 2
-    # A bucket prefix finds the starts themselves: no run over it.
+    # A bucket prefix finds the starts themselves: no branch runs over it.
     if shuffleWidth() > 0:
       let r = re("(?i)todo|fixme|hack|xxx", {rfLineMode})
       check r.prefixScan != nil and r.prefixScan.shuffle > 0 and r.lineRun == nil
+      # One way's run by buckets too, as a prefix of one way.
+      for pattern in ["(?i)\\s+todo", "(?i)^\\s*todo"]:
+        let one = re(pattern, {rfLineMode})
+        check one.lineRun != nil and one.lineRun.shuffle > 0
+        check spans(" x todo\ntodo\n  TOdo\n\tTODOS", one) ==
+          spans(" x todo\ntodo\n  TOdo\n\tTODOS", byteAtATime(one))
+      # Over a bucket prefix that picks the lines as well: the run it would
+      # be otherwise is laid out by sets, which read slower.
+      let lic = re("(?i)license", {rfLineMode})
+      check lic.prefixScan != nil and lic.prefixScan.shuffle > 0 and lic.prefixLines
+      check lic.lineRun != nil and lic.lineRun.shuffle > 0
+      const licLines = "public\nLICENSE\nlİcense x\nunlicensed\nlicence\nLiCeNſE"
+      check spans(licLines, lic) == spans(licLines, byteAtATime(lic))
+      # One way's prefix reads no ways, so a later alternation's branches
+      # still take a bucket each, not one for their union.
+      let hex = re("[0-9][0-9a-f]{3}.*(?:zqj|jqz|vxk|kxv)", {rfLineMode})
+      check hex.prefixScan != nil and hex.prefixScan.shuffle > 0 and hex.prefixLines
+      check hex.lineRun != nil and hex.lineRun.shuffle > 0 and
+        bucketCount(hex.lineRun) == 4
+      const hexLines = "7ab3 zqj\nzqj 7ab3\n7ab3 zjq\n0000 kxv\n0000 kxV\n"
+      check spans(hexLines, hex) == spans(hexLines, byteAtATime(hex))
+      # Where their buckets give nothing, their union takes one, as over an
+      # alternation's prefix.
+      let usingRe = re("(?i)using\\s+(?:namespace|module)\\s+\\w+", {rfLineMode})
+      check usingRe.prefixScan != nil and usingRe.prefixScan.shuffle > 0 and
+        usingRe.prefixLines
+      check usingRe.lineRun != nil and usingRe.lineRun.shuffle > 0
+      const usingLines =
+        "using module x\nUSING  NAMESPACE y\nusing modules\nusing ſpace\n"
+      check spans(usingLines, usingRe) == spans(usingLines, byteAtATime(usingRe))
+      # And with no prefix, where there would be no run otherwise.
+      let mods = re("(?i)final|abstract|public|private|protected|static", {rfLineMode})
+      check mods.prefixScan == nil and mods.lineRun != nil and mods.lineRun.shuffle > 0
+      const modLines = "FINAL\nabſtract x\npubli\nprivatE\n\nstatic final\nprotecte\n"
+      check spans(modLines, mods) == spans(modLines, byteAtATime(mods))
     # Branches the bucket scan refuses leave the run the union walk picks:
     # ``he`` (early), not nil or the union ``[ACac..][BDbd]``.  The walk does
     # offer ``ab|cd`` as ways, so this is the fallback and not a pattern the
