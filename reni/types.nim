@@ -435,6 +435,12 @@ type
       quantMin*: int
       quantMax*: int ## -1 = unbounded
       quantKind*: QuantKind
+      quantCopies*: int8
+        ## Set by ``markQuantBodyPure`` ([copiesOf]): the leading
+        ## iterations Oniguruma compiles as copies of the body, with no
+        ## empty check, so one that matched empty does not stop the repeat.
+        ## 0, the default, checks every iteration.  In ``quantKind``'s
+        ## padding.
       quantBody*: Node
       quantBodyPure*: bool
         ## Raised by ``markQuantBodyPure``: true when ``quantBody`` provably
@@ -1309,6 +1315,11 @@ type
       ## the scan reads leftwards from each occurrence to pass over one no
       ## match can end its prefix at ([chainStart]).  nil otherwise.  Last,
       ## for the reason ``requiredLit`` gives.
+    repeatCopies: seq[int8]
+      ## By the [NodeId] of a repeat's body, as ``emptyStatus``: the
+      ## repeat's ``quantCopies``, read where an iteration matched empty.
+      ## Empty when no repeat has copies.  After ``regionChain``, so no field the
+      ## matcher reads moves.
 
   Span* = object
     ## Half-open byte range [a, b). `a` is the start (inclusive), `b` is
@@ -1424,6 +1435,18 @@ proc setEmptyStatus*(r: var Regex, status: sink seq[uint32]) =
   ## **Internal API.** Fill in ``Regex.emptyStatus``: by body [NodeId], or
   ## empty when no repeat has a set.
   r.emptyStatus = status
+
+proc repeatCopies*(r: Regex, body: NodeId): int {.inline.} =
+  ## **Internal API.** The iterations of the repeat over ``body`` that run
+  ## with no empty check; see ``Node.quantCopies``.
+  if body.int < r.repeatCopies.len:
+    r.repeatCopies[body.int].int
+  else:
+    0
+
+proc setRepeatCopies*(r: var Regex, copies: sink seq[int8]) =
+  ## **Internal API.** Fill in ``Regex.repeatCopies``.
+  r.repeatCopies = copies
 
 proc opensUnset*(r: Regex, capIdx: int): bool {.inline.} =
   ## **Internal API.** Whether entering group ``capIdx`` (1-based) clears it;
