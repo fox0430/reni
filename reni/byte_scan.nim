@@ -16,6 +16,27 @@
 
 import std/bitops
 
+func cMemchr(
+  p: pointer, c: cint, n: csize_t
+): pointer {.importc: "memchr", header: "<string.h>".}
+
+when defined(linux):
+  func cMemmem(
+    h: pointer, hn: csize_t, n: pointer, nn: csize_t
+  ): pointer {.
+    importc: "memmem",
+    header: """#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <string.h>"""
+  .}
+elif defined(bsd) or (defined(macosx) and not defined(ios)):
+  func cMemmem(
+    h: pointer, hn: csize_t, n: pointer, nn: csize_t
+  ): pointer {.importc: "memmem", header: "<string.h>".}
+  # The C libraries ``strutils.find`` takes ``memmem`` from; elsewhere
+  # (Windows among them) [findNeedle] reads by a skip table instead.
+
 const MaxScanRuns* = 8
   ## Runs of consecutive bytes a set may have and still be tested a block at
   ## a time.  Each run costs one compare per block (three under a wider run),
@@ -198,10 +219,6 @@ when BlockScan:
   func mmMoveMask(a: M128i): int32 {.importc: "_mm_movemask_epi8".}
   func mmSet1(b: int8): M128i {.importc: "_mm_set1_epi8".}
   {.pop.}
-
-  func cMemchr(
-    p: pointer, c: cint, n: csize_t
-  ): pointer {.importc: "memchr", header: "<string.h>".}
 
   type Bytes = ptr UncheckedArray[char]
 
@@ -646,6 +663,79 @@ proc findPair*(
   else:
     next = start
     PairGaveUp
+
+proc skipFind(
+    data: ptr UncheckedArray[char], start, size: int, needle: string
+): int {.raises: [].} =
+  ## Index of the first ``needle`` in ``data[start ..< size]``, or -1, by
+  ## Horspool's skip table: [findNeedle]'s ``memmem`` where the C library
+  ## has none, as ``strutils.find`` does there.
+  let n = needle.len
+  var skip {.noinit.}: array[char, int]
+  for ch in char.low .. char.high:
+    skip[ch] = n
+  for i in 0 ..< n - 1:
+    skip[needle[i]] = n - 1 - i
+  var i = start
+  while i <= size - n:
+    if equalMem(addr data[i], unsafeAddr needle[0], n):
+      return i
+    i += skip[data[i + n - 1]]
+  -1
+
+const NeedleCandidates = 4
+  ## Places [findNeedle] compares around its least likely byte, under
+  ## sixteen starts, before it hands the rest to ``memmem``.
+
+proc findNeedle*(
+    data: ptr UncheckedArray[char], start, size: int, needle: string, i1, i2: int
+): int {.noinline, raises: [].} =
+  ## Index of the first ``needle`` in ``data[start ..< size]``, or -1: by
+  ## [findPair] over sixteen starts or more, ``memmem`` once it gives up;
+  ## under sixteen, ``memchr`` for the byte at ``i1`` and a compare around
+  ## it, then ``memmem``.  ``i1`` and ``i2`` as [findPair] takes them.  Out
+  ## of line: the scan calls it once per candidate, and its body kept in
+  ## ``engine`` would move gcc's inlining there.
+  ##
+  ## ``engine.findString`` is the same search for a required string, kept
+  ## apart (see there); a change to one belongs in both.
+  let n = needle.len
+  when not defined(release):
+    doAssert n >= 2
+  let starts = size - n + 1
+  var c = max(start, 0) # The first place not yet ruled out.
+  if starts <= c:
+    return -1
+  template memmemFrom(): int =
+    when declared(cMemmem):
+      let q = cMemmem(addr data[c], csize_t(size - c), unsafeAddr needle[0], csize_t(n))
+      if q == nil:
+        -1
+      else:
+        cast[int](q) -% cast[int](data)
+    else:
+      skipFind(data, c, size, needle)
+
+  when PairScan:
+    if starts - c >= 16:
+      let hit = findPair(data, c, size, needle, i1, i2, c)
+      if hit != PairGaveUp:
+        return hit
+      return memmemFrom()
+  let b = cint(uint8(needle[i1]))
+  for _ in 0 ..< NeedleCandidates:
+    if c >= starts:
+      return -1
+    let q = cMemchr(addr data[c + i1], b, csize_t(starts - c))
+    if q == nil:
+      return -1
+    c = (cast[int](q) -% cast[int](data)) - i1
+    if equalMem(addr data[c], unsafeAddr needle[0], n):
+      return c
+    inc c
+  if c >= starts:
+    return -1
+  memmemFrom()
 
 proc findAnyByte*(
     data: ptr UncheckedArray[char], start, size: int, bs: set[uint8], sc: ByteSetScan

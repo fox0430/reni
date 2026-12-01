@@ -609,6 +609,21 @@ proc indexOfPrefix(s: string, start: int, ps: PrefixScan): int {.inline.} =
   else:
     findPrefix(cast[ptr UncheckedArray[char]](unsafeAddr s[0]), start, s.len, ps)
 
+proc indexOfNeedle(s: string, start: int, lit: RequiredLiteral): int {.inline.} =
+  ## First index at or after ``start`` where ``lit.str`` stands, or -1
+  ## ([findNeedle]).
+  if start >= s.len:
+    -1
+  else:
+    findNeedle(
+      cast[ptr UncheckedArray[char]](unsafeAddr s[0]),
+      start,
+      s.len,
+      lit.str,
+      lit.at,
+      lit.at2,
+    )
+
 proc lastIndexOfAnyByte(
     s: string, start: int, bs: set[uint8], sc: ByteSetScan
 ): int {.inline.} =
@@ -631,6 +646,12 @@ proc findString(s: string, lit: RequiredLiteral, start: int): int =
   ##
   ## Over sixteen starts or more, two of its bytes are compared at many starts
   ## at once instead ([findPair]), until candidates fail too often.
+  ##
+  ## [findNeedle] is the same search for a leading string; a change to one
+  ## belongs in both.  Calling it from here instead costs the grammars 0.33%
+  ## more instructions (gcc's inlining in this module), where the bench gains
+  ## 0.06%.  It needs a string of two bytes or more, and a required one may be
+  ## a byte.
   let n = lit.str.len
   let k = lit.at
   var c = start # The first place not yet ruled out.
@@ -6052,16 +6073,31 @@ template searchScan() {.dirty.} =
         # since a byte inside a character the walk steps over is not a start
         # position.
         var found = false
-        while startPos < subject.len:
-          let hit = indexOfByte(subject, startPos, fc.byte)
-          if hit < 0:
-            break
-          startPos = advanceChainTo(subject, startPos, hit, byteScan)
-          if startPos >= subject.len:
-            break
-          if subject[startPos].uint8 == fc.byte:
-            found = true
-            break
+        template firstByteScan() =
+          while startPos < subject.len:
+            let hit = indexOfByte(subject, startPos, fc.byte)
+            if hit < 0:
+              break
+            startPos = advanceChainTo(subject, startPos, hit, byteScan)
+            if startPos >= subject.len:
+              break
+            if subject[startPos].uint8 == fc.byte:
+              found = true
+              break
+
+        when subject is string:
+          if regex.leadLit.kind == rlString:
+            # Every match begins with the whole string, at any byte offset
+            # (``literalScan``): looked for by two of its bytes at once.
+            let hit = indexOfNeedle(subject, startPos, regex.leadLit)
+            if hit >= 0:
+              startPos = hit
+              found = true
+          else:
+            firstByteScan()
+        else:
+          # Line mode has no ``leadLit``: kept out of its copy of the scan.
+          firstByteScan()
         if not found:
           exhausted = true
       of fcByteSet:

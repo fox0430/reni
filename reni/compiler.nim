@@ -3030,6 +3030,82 @@ proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) =
     # References, calls, conditions and absent operators state no byte here.
     w.reqBreak()
 
+proc leadBytes(node: Node, flags: RegexFlags, str: var string): bool =
+  ## Adds to ``str`` the bytes every match consumes first from ``node`` on,
+  ## compared byte for byte; true where ``node`` consumes nothing else, so
+  ## what follows it goes on from them.  Walks concats and groups as
+  ## [hasLiteralPrefix] does and passes over the same zero-width nodes, but
+  ## stops at an alternation, which [hasLiteralPrefix] reads when every
+  ## branch begins with one byte; [leadLiteral] holds its string to that
+  ## scan's first byte.
+  if node == nil:
+    return true
+  case node.kind
+  of nkLiteral, nkEscapedLiteral:
+    if flags.folds:
+      return false
+    let cp =
+      if node.kind == nkLiteral:
+        int32(node.rune)
+      else:
+        int32(node.escapedRune)
+    var buf: array[4, char]
+    let n = utf8Encode(cp, buf)
+    for i in 0 ..< n:
+      str.add buf[i]
+    true
+  of nkString:
+    if flags.folds:
+      return false
+    # [stringAdvance] compares ``bytes``.
+    str.add node.bytes
+    true
+  of nkCapture:
+    leadBytes(node.captureBody, flags, str)
+  of nkNamedCapture:
+    leadBytes(node.namedCaptureBody, flags, str)
+  of nkGroup:
+    leadBytes(node.groupBody, flags, str)
+  of nkFlagGroup:
+    node.flagBody == nil or
+      leadBytes(node.flagBody, flags + node.flagsOn - node.flagsOff, str)
+  of nkQuantifier:
+    # The first iteration is the match's; what follows it is not known.
+    if node.quantMin >= 1:
+      discard leadBytes(node.quantBody, flags, str)
+    false
+  of nkConcat:
+    var cur = flags
+    for child in node.children.view:
+      if child.kind == nkFlagGroup and child.flagBody == nil:
+        cur = cur + child.flagsOn - child.flagsOff
+      elif child.kind in
+          {nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp}:
+        discard
+      elif not leadBytes(child, cur, str):
+        return false
+    true
+  else:
+    false
+
+proc leadLiteral(
+    ast: Node, flags: RegexFlags, fc: FirstCharInfo, literalScan: bool
+): RequiredLiteral =
+  ## The string every match begins with, for the scan to look for whole
+  ## ([Regex.leadLit]): two bytes or more, where the scan would look for its
+  ## first byte alone (``fcByte``) at every byte offset (``literalScan``).
+  ## Line mode picks its lines by its own literal, and its scan runs over a
+  ## line at a time.
+  if not literalScan or fc.kind != fcByte or rfLineMode in flags:
+    return
+  var str = ""
+  discard leadBytes(ast, flags, str)
+  if str.len < 2 or uint8(str[0]) != fc.byte:
+    return
+  result.kind = rlString
+  result.str = str
+  (result.at, result.at2) = rareBytes(str)
+
 proc requiredLiteral(
     ast: Node,
     flags: RegexFlags,
@@ -4962,6 +5038,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   let lineRun = lineRun(ast, finalFlags, lineLit, prefix, prefixLines, prefixBranched)
   let leadAnchors = leadAnchorSet(ast, finalFlags)
   let semiEnd = semiEndAnchored(ast)
+  let literalScan = hasLiteralPrefix(ast, finalFlags)
   when not defined(release):
     # The tree is final here: the matcher reads these marks as they stand.
     if folds:
@@ -4976,7 +5053,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     groupBodies = bodies,
     groupFlags = groupFlags,
     firstCharInfo = firstChar,
-    literalScan = hasLiteralPrefix(ast, finalFlags),
+    literalScan = literalScan,
     requiredByte = requiredByte,
     requiredLit = requiredLiteral(
       ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEnd
@@ -5007,6 +5084,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     prefixLines = prefixLines,
     lineTail = lineTail,
     lineRun = lineRun,
+    leadLit = leadLiteral(ast, finalFlags, firstChar, literalScan),
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime

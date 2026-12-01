@@ -350,6 +350,7 @@ proc byteAtATime(r: Regex): Regex =
   result.prefixScan = nil
   result.prefixLines = false
   result.lineRun = nil
+  result.leadLit = RequiredLiteral()
 
 suite "searches over the block scan":
   const patterns = [
@@ -858,3 +859,87 @@ suite "a required string over the pair scan":
     for s in subjects:
       for start in [0, 1, 15, 16, 17, max(0, next - 1), next, s.len - 22, s.len - 21]:
         check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+
+suite "findNeedle":
+  test "agrees with find, under sixteen starts and over":
+    var r = initRand(20261202)
+    for round in 0 ..< 4000:
+      let alphabet = if r.rand(1) == 0: "ab" else: "abcdefgh"
+      let n = 2 + r.rand(6)
+      var needle = newString(n)
+      for j in 0 ..< n:
+        needle[j] = alphabet[r.rand(alphabet.high)]
+      var s = newString(n + r.rand(80))
+      for j in 0 ..< s.len:
+        s[j] = alphabet[r.rand(alphabet.high)]
+      let start = r.rand(s.len)
+      let (i1, i2) = rareBytes(needle)
+      check findNeedle(bytesOf(s), start, s.len, needle, i1, i2) ==
+        find(s, needle, start)
+
+  test "a run that every start fails in stays linear and right":
+    let s = repeat('a', 100_000) & "b"
+    let needle = repeat('a', 40) & "b"
+    check findNeedle(bytesOf(s), 0, s.len, needle, 0, 1) == 100_000 - 40
+    check findNeedle(bytesOf(s), 0, s.len - 1, needle, 0, 1) == -1
+
+  test "the skip table, findNeedle's memmem without one, agrees with find":
+    var r = initRand(20261204)
+    for round in 0 ..< 4000:
+      let alphabet = if r.rand(1) == 0: "ab" else: "abcdefgh"
+      let n = 2 + r.rand(6)
+      var needle = newString(n)
+      for j in 0 ..< n:
+        needle[j] = alphabet[r.rand(alphabet.high)]
+      var s = newString(n + r.rand(80))
+      for j in 0 ..< s.len:
+        s[j] = alphabet[r.rand(alphabet.high)]
+      let start = r.rand(s.len)
+      let size = start + r.rand(s.len - start)
+      check skipFind(bytesOf(s), start, size, needle) ==
+        find(s[0 ..< size], needle, start)
+
+suite "a leading string over the pair scan":
+  # A pattern that begins with a string of two bytes or more looks for its
+  # starts by the whole string ([Regex.leadLit]); the same ``Regex`` without it
+  # looks for the first byte, so its answers are the reference.
+  proc withoutLead(r: Regex): Regex =
+    result = r
+    result.leadLit = RequiredLiteral()
+
+  proc firstFrom(s: string, r: Regex, start: int): (bool, Span) =
+    let m = search(s, r, start)
+    (m.found, (if m.found: m.matchSpan else: Span()))
+
+  test "which patterns read a leading string":
+    check re("todo:").leadLit.str == "todo:"
+    check re("\\bproc\\b").leadLit.str == "proc"
+    check re("(ab)(?:c(?=d)d)\\Ke").leadLit.str == "abcde"
+    check re("ab{2,}c").leadLit.str == "ab" # the repeat's first iteration
+    check re("ab{2}c").leadLit.str == "abbc"
+    check re("ab(?i:c)").leadLit.str == "ab"
+    check re("日本").leadLit.str == "日本"
+    check re("(?<n>ab)c|abd").leadLit.kind == rlNone # an alternation
+    check re("a").leadLit.kind == rlNone # one byte
+    check re("ab?c").leadLit.kind == rlNone
+    check re("(?i)ab").leadLit.kind == rlNone
+    check re("\\Aab").leadLit.kind == rlNone
+    check re("ab", {rfLineMode}).leadLit.kind == rlNone
+
+  test "agree with the first-byte scan":
+    var r = initRand(20261203)
+    const patterns = [
+      "ab", "aab", "ab\\b", "(ab)+x?", "a(?=b)bc", "ab{1,3}c", "\\bab", "ba\\w*", "éa",
+      "ab$", "ab\\K\\w",
+    ]
+    for pattern in patterns:
+      let fast = re(pattern)
+      check fast.leadLit.kind == rlString
+      let slow = withoutLead(fast)
+      for round in 0 ..< 200:
+        var s = ""
+        let size = r.rand(60)
+        while s.len < size:
+          s.add sample(r, ["a", "b", "c", "x", " ", "é", "\x80", "aab", "abbc"])
+        for start in 0 .. s.len:
+          check firstFrom(s, fast, start) == firstFrom(s, slow, start)
