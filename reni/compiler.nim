@@ -2890,6 +2890,33 @@ proc setWeight(bs: set[uint8]): int =
         n += popCount(words[i] and held[i])
       result += s.step * n
 
+func weighedLeads(bs: set[uint8], classLeads: bool): set[uint8] {.inline.} =
+  ## ``bs`` as it is weighed: under ``classLeads``, where it holds a class's
+  ## lead bytes past ASCII ([classLeadBytes]), with every lead byte.  The
+  ## class's leads are as common as its script, which ``ByteWeight`` does not
+  ## know: over German text ``foo|[äöü]q`` took 130 ms by ``{f, C3, E0, F0}``,
+  ## which weighs as ``{f, q}``, and none by ``{f, q}``.  A literal's leads
+  ## are weighed as they are: the prefix scan reads on past them
+  ## ([matchPrefix]).  So the narrowed leads change what is scanned, not
+  ## which set the search looks for nor how (notes/GREP_WORKLOAD.md §3.18).
+  ## [matchPrefix] weighs the hint as it is, as it weighs its own sets, taken
+  ## from the same classes: weighed against the hint with every lead byte, a
+  ## prefix over ``[α-ω]{3}`` won and took 11% longer over Greek text.
+  if classLeads:
+    bs + ClassLeadBytes
+  else:
+    bs
+
+func hintWeight(fc: FirstCharInfo): int =
+  ## [setWeight] of the first-byte hint's set, [weighedLeads] applied.
+  case fc.kind
+  of fcByte:
+    ByteWeight[fc.byte]
+  of fcByteSet:
+    setWeight(weighedLeads(fc.bytes, fc.classLeads))
+  else:
+    0
+
 const FoldedWeight = block:
   ## [setWeight] of each [FoldedLeadBytes] entry.
   var t: array[128, int]
@@ -2921,7 +2948,7 @@ proc leadSetScan(fc: FirstCharInfo, prefix: PrefixScan): ByteSetScan =
   ## scan reads the prefix, and line mode reads ``leadScan`` only without
   ## one.
   if prefix != nil:
-    if not fc.pairOk or setWeight(fc.bytes) > RarePairWeight or prefix.shuffle != 0:
+    if not fc.pairOk or hintWeight(fc) > RarePairWeight or prefix.shuffle != 0:
       result = prefix.scans[0]
       if result.runs == 0 and prefix.shuffle != 0:
         # Too many runs for the block test, which the bucket scan does not
@@ -2935,7 +2962,7 @@ proc leadSetScan(fc: FirstCharInfo, prefix: PrefixScan): ByteSetScan =
         result = initByteSetScan({uint8(lo) .. uint8(hi)})
         when not defined(release):
           doAssert result.runs != 0
-  elif fc.kind == fcByteSet and not fc.pairOk and setWeight(fc.bytes) <= LeadScanWeight:
+  elif fc.kind == fcByteSet and not fc.pairOk and hintWeight(fc) <= LeadScanWeight:
     result = initByteSetScan(fc.bytes)
 
 func folds(flags: RegexFlags): bool {.inline.} =
@@ -2947,6 +2974,7 @@ type
     ## branch.  Any one required byte will do, so no run is kept.
     weight: int ## -1 while nothing is required.
     bs: set[uint8]
+    classLeads: bool ## As [FirstCharInfo] has it: ``weight`` is [weighedLeads]'.
 
   ReqWalk = object
     ## [requiredLiteral]'s walk, which keeps the best string and set as it
@@ -2962,17 +2990,20 @@ type
     str: string ## Longest required string of two or more bytes.
     set: ReqSet
 
-proc offer(s: var ReqSet, bs: set[uint8], weight: int) =
+proc offer(s: var ReqSet, bs: set[uint8], weight: int, classLeads = false) =
   if s.weight < 0 or weight < s.weight:
     s.weight = weight
     s.bs = bs
+    s.classLeads = classLeads
 
-proc offerSet(w: var ReqWalk, bs: set[uint8], weight: int, atStart: bool) =
+proc offerSet(
+    w: var ReqWalk, bs: set[uint8], weight: int, atStart: bool, classLeads = false
+) =
   if atStart and w.skipStart:
     return
   if w.skipByte >= 0 and bs == {uint8(w.skipByte)}:
     return
-  w.set.offer(bs, weight)
+  w.set.offer(bs, weight, classLeads)
 
 proc flushRun(w: var ReqWalk) =
   if w.run.len == 0:
@@ -3085,11 +3116,12 @@ proc reqBest(p: var ReqPair, node: Node, flags: RegexFlags) =
     if u.plain.weight >= 0:
       p.plain.offer(u.plain.bs, u.plain.weight)
     if u.wide.weight >= 0:
-      p.wide.offer(u.wide.bs, u.wide.weight)
+      p.wide.offer(u.wide.bs, u.wide.weight, u.wide.classLeads)
   of nkCharClass, nkCharType:
     let bs = reqClassBytes(node, flags)
     if bs != {}:
-      p.wide.offer(bs, setWeight(bs))
+      let leads = narrowedLeads(bs)
+      p.wide.offer(bs, setWeight(weighedLeads(bs, leads)), leads)
   else:
     discard
 
@@ -3102,6 +3134,7 @@ proc reqUnion(node: Node, flags: RegexFlags): ReqPair =
     return
   var plain, wide: set[uint8]
   var plainHeld = true
+  var leads = false ## Whether ``wide`` holds a class's narrowed leads.
   for alt in node.alternatives.view:
     var b = NoReqPair
     b.reqBest(alt, flags)
@@ -3109,11 +3142,13 @@ proc reqUnion(node: Node, flags: RegexFlags): ReqPair =
       # Nor does ``plain``, which takes no offer ``wide`` does not.
       return
     wide = wide + b.wide.bs
+    leads = leads or b.wide.classLeads
     if b.plain.weight < 0:
       plainHeld = false
     else:
       plain = plain + b.plain.bs
-  result.wide = ReqSet(weight: setWeight(wide), bs: wide)
+  result.wide =
+    ReqSet(weight: setWeight(weighedLeads(wide, leads)), bs: wide, classLeads: leads)
   if plainHeld:
     result.plain = ReqSet(weight: setWeight(plain), bs: plain)
     if result.plain.weight < result.wide.weight:
@@ -3194,7 +3229,7 @@ proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) =
     w.flushRun()
     let u = reqUnion(node, flags).wide
     if u.weight >= 0:
-      w.offerSet(u.bs, u.weight, false)
+      w.offerSet(u.bs, u.weight, false, u.classLeads)
     w.reqBreak()
   of nkCharClass, nkCharType:
     # One character whose bytes are not known, only those it begins with:
@@ -3206,7 +3241,8 @@ proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) =
     if not (w.atStart and w.skipStart):
       let bs = reqClassBytes(node, flags)
       if bs != {}:
-        w.offerSet(bs, setWeight(bs), w.atStart)
+        let leads = narrowedLeads(bs)
+        w.offerSet(bs, setWeight(weighedLeads(bs, leads)), w.atStart, leads)
     w.reqBreak()
   else:
     # References, calls, conditions and absent operators state no byte here.
@@ -3335,14 +3371,8 @@ proc requiredLiteral(
   elif w.set.weight >= 0:
     # A set no less likely than the first-byte scan's own only reads the
     # subject a second time.
-    if fc.kind in {fcByte, fcByteSet}:
-      let scan =
-        if fc.kind == fcByte:
-          {fc.byte}
-        else:
-          fc.bytes
-      if w.set.weight >= setWeight(scan):
-        return
+    if fc.kind in {fcByte, fcByteSet} and w.set.weight >= hintWeight(fc):
+      return
     if w.set.bs.card == 1:
       # A string of one, which the search hands to ``memchr``.
       result.kind = rlString

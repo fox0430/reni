@@ -96,6 +96,48 @@ suite "findAnyByte and rfindAnyByte":
           check rfindAnyByte(bytesOf(s), start, size, bs, sc) ==
             naiveRfind(s, start, size, bs)
 
+  test "a set past ASCII agrees over ASCII, whose blocks its sign bits rule out":
+    var r = initRand(20261202)
+    for round in 0 ..< 400:
+      var bs: set[uint8]
+      for _ in 0 .. r.rand(MaxScanRuns + 1):
+        let lo = 0x80 + r.rand(127)
+        for b in lo .. min(255, lo + (if r.rand(1) == 0: 0 else: r.rand(20))):
+          bs.incl uint8(b)
+      let sc = initByteSetScan(bs)
+      # ASCII but for a byte past it now and then, in the set or not.
+      let n = 1 + r.rand(120)
+      var s = newString(n)
+      for i in 0 ..< n:
+        s[i] =
+          if r.rand(30) == 0:
+            char(0x80 + r.rand(127))
+          else:
+            char(r.rand(127))
+      for start in 0 .. n:
+        for size in [n, max(start, n - 1), min(n, start + 32), min(n, start + 33)]:
+          check findAnyByte(bytesOf(s), start, size, bs, sc) ==
+            naiveFind(s, start, size, bs)
+          check rfindAnyByte(bytesOf(s), start, size, bs, sc) ==
+            naiveRfind(s, start, size, bs)
+    let bs = {0xCE'u8, 0xCF, 0xE0, 0xF0}
+    let sc = initByteSetScan(bs)
+    check sc.runs > 0
+    for n in [16, 31, 32, 33, 63, 64, 65, 96]:
+      for at in 0 ..< n:
+        for hit in [0xCF'u8, 0xF0]:
+          var s = newString(n)
+          for i in 0 ..< n:
+            s[i] = 'a'
+          if at > 0:
+            s[at - 1] = '\xC3' # past ASCII, out of the set
+          s[at] = char(hit)
+          for start in 0 .. n:
+            check findAnyByte(bytesOf(s), start, n, bs, sc) ==
+              (if start <= at: at else: -1)
+            check rfindAnyByte(bytesOf(s), start, n, bs, sc) ==
+              (if start <= at: at else: -1)
+
   test "a hit at each place in and around a block":
     let bs = {uint8('q'), uint8('x') .. uint8('z')}
     let sc = initByteSetScan(bs)
@@ -1069,3 +1111,89 @@ suite "a required byte's chain":
             )
           for start in 0 .. s.len:
             check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+
+suite "a class past ASCII":
+  # A class leads with its members' lead bytes and those of their overlong
+  # forms, which the decode reads as the same characters, and not with every
+  # lead byte (notes/GREP_WORKLOAD.md §3.18).
+  const
+    Overlong = {0xE0'u8, 0xF0}
+    patterns = [
+      "[α-ω]+", "[αβγ]", "[а-я]+x", "[à-ÿ]+", "[😀-🙏]",
+      "[\\x{800}-\\x{FFFF}]", "[[α-ω]x]", "[α-ω&&[^ο]]", "[a-zé]+", "x[α-ω]",
+      "[α-ω]|é", "(?:[α-ω]\\s)+", "[ä]", "[\\x{7FF}-\\x{801}]",
+      "[\\x{FFFF}-\\x{10000}]", "[\\x{10FFFF}]",
+    ]
+    pieces = [
+      "a", "x", " ", "\n", "α", "ω", "ο", "π", "я", "а", "é", "ÿ", "😀",
+      "🙏", "日", "\xE0\x8E\xB1", "\xF0\x80\x8E\xB1", "\xCE1", "\xCF\xC9",
+      "\xE0\x0E\xF1", "\xD0\x30", "\xF0\x9F\x98", "\xCE", "\xE0", "\xF0", "\x80",
+      "\xFF", "\xC1\xB1", "\xDF\xBF", "\xE0\xA0\x80", "\xEF\xBF\xBF",
+      "\xF0\x90\x80\x80", "\xF4\x8F\xBF\xBF", "abcdefghijklmnopqrstuvwxyz0123456789",
+    ]
+
+  proc hint(pattern: string): set[uint8] =
+    let fc = re(pattern).firstCharInfo
+    case fc.kind
+    of fcByteSet:
+      fc.bytes
+    of fcByte:
+      {fc.byte}
+    else:
+      {}
+
+  test "the lead bytes a class's members and their overlong forms begin with":
+    check hint("[α-ω]+") == {0xCE'u8, 0xCF} + Overlong
+    check hint("[αβγ]") == {0xCE'u8} + Overlong
+    check hint("[а-я]+") == {0xD0'u8, 0xD1} + Overlong
+    check hint("[à-ÿ]+") == {0xC3'u8} + Overlong
+    check hint("[😀-🙏]") == {0xF0'u8} # past U+FFFF: no overlong form
+    check hint("[\\x{800}-\\x{FFFF}]") == {0xE0'u8 .. 0xEF'u8, 0xF0}
+    check hint("[[α-ω]x]") == {uint8('x'), 0xCE, 0xCF} + Overlong
+    check hint("[α-ω&&[^ο]]") == {0xCE'u8, 0xCF} + Overlong
+    check hint("[a-zé]") == {uint8('a') .. uint8('z'), 0xC3} + Overlong
+    # A range across the ASCII boundary takes stray bytes up to its end, and
+    # an atom that is no literal or range every lead byte.
+    check hint("[a-ÿ]") >= {0x80'u8 .. 0xFF'u8}
+    for pattern in ["[α\\w]", "[\\p{Greek}]", "[α[:alpha:]]", "[α[^x]]"]:
+      check hint(pattern) >= ClassLeadBytes
+    check re("[α-ω]+", {rfLineMode}).lineLit.set == {0xCE'u8, 0xCF} + Overlong
+    # One lead byte is still a set, marked as the rest.
+    check re("[😀]").firstCharInfo.kind == fcByteSet
+    check re("[😀]|[😁]").firstCharInfo.bytes == {0xF0'u8}
+
+  test "weighed as every lead byte, which a class's script is full of":
+    # Marked through an alternation and a look-ahead's narrowing.
+    for pattern in ["[α-ω]+", "[😀]", "x|[α-ω]", "(?=[α-ω])\\w"]:
+      check re(pattern).firstCharInfo.classLeads
+    for pattern in ["[a-z]+", "é", "x|é", "\\w", "[^α-ω]", "[a-ÿ]"]:
+      let fc = re(pattern).firstCharInfo
+      check fc.kind != fcByteSet or not fc.classLeads
+    # The required set is not dropped for the first-byte scan's set, nor
+    # replaced by a class's leads: over German text each took a try at every
+    # accented letter.
+    check re("foo|[äöü]q").requiredLit.set == {uint8('f'), uint8('q')}
+    check re("[äöüß]x|yz").requiredLit.set == {uint8('x'), uint8('z')}
+    check re("\\w+[äöü]q", {rfLineMode}).lineLit.str == "q"
+    # Where it is the only set, the narrowed one is kept.
+    check re("\\d[äöü]").requiredLit.set == {0xC3'u8} + Overlong
+    # A literal's leads are weighed as they are.
+    check re("foo|äq").requiredLit.kind == rlNone
+
+  test "agree with the search that reads no hint":
+    var r = initRand(20261203)
+    for pattern in patterns:
+      for flags in [RegexFlags({}), {rfLineMode}]:
+        let fast = re(pattern, flags)
+        let slow = byteAtATime(fast)
+        var bare = slow
+        bare.firstCharInfo = FirstCharInfo(kind: fcNone)
+        bare.requiredLit = RequiredLiteral()
+        bare.lineLit = RequiredLiteral()
+        for _ in 0 ..< 300:
+          var s = ""
+          for _ in 0 ..< r.rand(30):
+            s.add pieces[r.rand(pieces.high)]
+          let want = spans(s, bare)
+          check spans(s, fast) == want
+          check spans(s, slow) == want
