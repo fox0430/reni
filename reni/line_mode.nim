@@ -592,9 +592,9 @@ proc lineOptions(options: MatchOptions, ls: int, holdsStart: bool): MatchOptions
 
 proc prefixCandidate(s: string, regex: Regex, p: int): int =
   ## [lineCandidate] under ``prefixLines``: the first offset at or after ``p``
-  ## where ``prefixScan`` holds and a byte of ``lineLit``'s set follows in the
-  ## line.  A match begins no earlier than the line's first hit, and holds such
-  ## a byte from there on.  The prefix alone would pick nearly every line for
+  ## where ``prefixScan`` holds and ``lineLit`` (a byte of its set, or its one
+  ## byte) follows in the line.  A match begins no earlier than the line's
+  ## first hit, and holds such a byte from there on.  The prefix alone would pick nearly every line for
   ## ``(?:the|and) [qz]``: how rare words are is not told by their letters.
   ## From a hit without one, the next such byte's line is the first that can
   ## match, so either of the two, where rare, skips the lines between.

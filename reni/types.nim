@@ -1290,7 +1290,8 @@ type
       ## pick lines by it.
     prefixLines: bool
       ## Under ``rfLineMode``: ``prefixScan`` is expected to turn away more
-      ## lines than ``lineLit`` does, and is looked for first.
+      ## lines than ``lineLit`` (a set, or a string of one byte) does, and is
+      ## looked for first.
     lineTail: set[uint8]
       ## Under ``rfLineMode``: where not ``{}``, every match ends at its
       ## line's end and has consumed the line's last byte, one of these.  A
@@ -1926,8 +1927,8 @@ proc byteSetHint(bs: set[uint8]): FirstCharInfo =
   ## bytes, so the search reads ``pair`` rather than walking the set per call.
   ## Every ``fcByteSet`` is built through this but in [firstCharFromRune],
   ## which fills a letter's case pair itself, in the same ascending order,
-  ## and in [extractFirstChar]'s string arm, whose sets hold three bytes or
-  ## more.
+  ## in [extractFirstChar]'s string arm, whose sets hold three bytes or
+  ## more, and in ``re``'s common lead byte, a set of one.
   result = FirstCharInfo(kind: fcByteSet, bytes: bs)
   if bs.card == 2:
     var i = 0

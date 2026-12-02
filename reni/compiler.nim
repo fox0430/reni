@@ -3270,6 +3270,14 @@ proc leadBytes(node: Node, flags: RegexFlags, str: var string): bool =
   else:
     false
 
+proc leadStringShort(ast: Node, flags: RegexFlags): bool =
+  ## Whether every match begins with fewer than two bytes compared byte for
+  ## byte ([leadBytes]): a cheap test before [matchPrefix] is walked again
+  ## for a lead byte (most grammar patterns begin with a string).
+  var str = ""
+  discard leadBytes(ast, flags, str)
+  str.len < 2
+
 proc leadLiteral(
     ast: Node, flags: RegexFlags, fc: FirstCharInfo, literalScan: bool
 ): RequiredLiteral =
@@ -3543,6 +3551,32 @@ const
     ## a set prefix: line mode took ``日本|中国`` (2) 85 ms over the GREP
     ## corpus by its set and 163 by the prefix.  A bucket prefix may still be
     ## laid out over it ([matchPrefix]).
+
+const CommonLeads = {
+  uint8('0') .. uint8('9'),
+  uint8('A') .. uint8('Z'),
+  uint8('a') .. uint8('z'),
+  uint8('\t'),
+  uint8(' '),
+  uint8('"'),
+  uint8('#'),
+  uint8('\''),
+  uint8('(') .. uint8('/'),
+  uint8(':') .. uint8('>'),
+  uint8('[') .. uint8(']'),
+  uint8('_') .. uint8('`'),
+  uint8('{') .. uint8('}'),
+}
+  ## The bytes past one in a thousand of the GREP corpus's
+  ## (notes/GREP_WORKLOAD.md §3.17), which ``ByteWeight`` does not tell from
+  ## the rarer ones: a match's one lead byte among them is looked for by a
+  ## bucket prefix where one serves, the rest by ``memchr``.  ``%``
+  ## (0.012%) took plain ``%[*/ox]%`` from 18.8M instructions to 39.1M by
+  ## buckets, ``?`` (0.051%) ``\?[a-z][0-9]`` from 43.1M to 62.7M; ``;``
+  ## (0.19%) ``;[a-z][0-9]`` went from 129.3M to 56.6M.
+  ## ``\n`` and ``\r`` are past it too but left out: no match in line mode
+  ## begins with one, and they would take a bucket slot only for plain
+  ## patterns led by a line break.
 
 func weightShare(bs: set[uint8]): float =
   ## The share of bytes expected to be in ``bs``.
@@ -3835,7 +3869,9 @@ proc prefixPicksLines(
     prefix: PrefixScan, lineLit: RequiredLiteral, flags: RegexFlags
 ): bool =
   ## Whether line mode looks for its lines by ``prefix`` before it looks for
-  ## ``lineLit``'s set in them.  Only ever a set, as a string is found by
+  ## ``lineLit`` in them.  A set, or a string of one byte weighed as a set of
+  ## one: ``(?i)todo1`` took 595 ms over the GREP corpus by its ``1`` and 47
+  ## by its buckets, ``(?i)todo:`` 221 and 49.  A longer string is found by
   ## two of its bytes at once ([findPair]), or ``memchr`` and ``memmem``.
   if rfLineMode notin flags:
     return false
@@ -3843,8 +3879,12 @@ proc prefixPicksLines(
     # The second position's set is laid out, so it lacks some byte, and
     # [lineLiteral] walks the node it comes from and takes it or a lighter one.
     doAssert lineLit.kind != rlNone
-  if lineLit.kind != rlSet:
-    return false
+  if lineLit.kind == rlString:
+    if lineLit.str.len != 1:
+      return false
+    return prefixPicksLines(
+      prefix, RequiredLiteral(kind: rlSet, set: {uint8(lineLit.str[0])}), flags
+    )
   if prefix.shuffle != 0:
     # The bucket scan reads as fast as the set's, and a light set
     # ([PrefixMinWeight]) does not beat it, an alternation's or one way's:
@@ -5199,7 +5239,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # the byte the scan looks for is one the match consumes
   # ([requiredLiteral]).
   let consumedFirst = extractFirstChar(ast, finalFlags)
-  let firstChar =
+  var firstChar =
     if p.sawAhead:
       extractSearchFirstChar(ast, finalFlags)
     else:
@@ -5212,7 +5252,21 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     ast, finalFlags, extractRequiredByte(ast, finalFlags), regionPath
   )
   var prefixBranched = false
-  let prefix = matchPrefix(ast, finalFlags, firstChar, prefixBranched)
+  var prefix = matchPrefix(ast, finalFlags, firstChar, prefixBranched)
+  # [matchPrefix] takes no ``fcByte`` hint, so ``prefix`` is nil here.
+  if firstChar.kind == fcByte and firstChar.byte in CommonLeads and
+      leadStringShort(ast, finalFlags):
+    # One byte every match begins with, then a set: ``(?i):todo``.  Looked
+    # for by ``memchr``, a common byte leaves an attempt at each, where the
+    # buckets test the set after it too.  A string past the byte is left to
+    # ``memchr`` and the pair scan ([leadLiteral], [lineLiteral]).
+    let asSet = FirstCharInfo(kind: fcByteSet, bytes: {firstChar.byte})
+    var branched = false
+    let s = matchPrefix(ast, finalFlags, asSet, branched)
+    if s != nil and s.shuffle != 0 and s.sets[1].card > 1:
+      firstChar = asSet
+      prefix = s
+      prefixBranched = branched
   let lineLit =
     if rfLineMode in finalFlags:
       lineLiteral(ast, finalFlags)
