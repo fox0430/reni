@@ -544,6 +544,50 @@ suite "searches over the block scan":
     check spans("z the cat\nand\nthe z\nthe q", r) ==
       @[Span(a: 14, b: 19), Span(a: 20, b: 25)]
 
+  test "a common lead byte or line byte gives way to buckets":
+    # A one-byte line literal (``:``, ``1``) is weighed against the prefix as
+    # a set of one; a common lead byte followed by a set takes buckets, a
+    # rare one (``%``) or one followed by a string keeps ``memchr``.
+    when BlockScan:
+      if shuffleWidth() > 0:
+        for pat in ["(?i)todo:", "(?i)todo1", "(?i)to-do"]:
+          let r = re(pat, {rfLineMode})
+          check r.lineLit.kind == rlString and r.prefixLines
+        for pat in ["(?i):todo", "(?i)#if", "\"[`*]+\"", ";[a-z][0-9]"]:
+          for fl in [RegexFlags({}), {rfLineMode}]:
+            let r = re(pat, fl)
+            check r.firstCharInfo.kind == fcByteSet and r.prefixScan != nil and
+              r.prefixScan.shuffle > 0
+        for pat in ["%[*/ox]%", "\\?[a-z][0-9]", ":todo", "ab[cd]"]:
+          check re(pat).firstCharInfo.kind == fcByte
+        check re(":todo").leadLit.kind == rlString
+    var rnd = initRand(17)
+    const words = [
+      ":", "todo", "TODO", "ſ", "\xE1\xBA\x97", "to", "do", "1", "-", "#", "if", "İf",
+      "\n", " ", "\xC5", "\"", "`", "*", ";", "q7",
+    ]
+    for pat in [
+      "(?i)todo:", "(?i)todo1", "(?i)to-do", "(?i):todo", "(?i)#if", "\"[`*]+\"",
+      ";[a-z][0-9]",
+    ]:
+      for fl in [RegexFlags({}), {rfLineMode}]:
+        let fast = re(pat, fl)
+        let slow = byteAtATime(fast)
+        # The hint as it was before the lead byte was taken as a set of one,
+        # so the conversion itself is tested and not only the scans.
+        var unconverted = slow
+        let fc = fast.firstCharInfo
+        if fc.kind == fcByteSet and fc.bytes.card == 1:
+          for b in fc.bytes:
+            unconverted.firstCharInfo = FirstCharInfo(kind: fcByte, byte: b)
+        for _ in 0 ..< 400:
+          var s = ""
+          for _ in 0 ..< rnd.rand(50):
+            s.add words[rnd.rand(words.high)]
+          let want = spans(s, unconverted)
+          check spans(s, fast) == want
+          check spans(s, slow) == want
+
   test "a run anywhere in the match picks lines":
     proc runOf(pattern: string, flags: RegexFlags = {}): seq[set[uint8]] =
       let run = re(pattern, flags + {rfLineMode}).lineRun
