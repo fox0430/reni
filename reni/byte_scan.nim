@@ -1,8 +1,9 @@
 ## Looking for the first (or last) byte of a set: the scan's lead set
-## (``fcByteSet`` past two members), a required byte set (``rlSet``) and line
-## mode's set literal.  A byte at a time, a set costs a load and a bit test per
-## byte; here, where the set is a few runs of consecutive bytes, sixteen bytes
-## are tested at once with SSE2, which every x86-64 has.
+## (``fcByteSet`` past two members, or a class's narrowed lead bytes, which
+## may be one: ``[😀]`` leads with {F0}), a required byte set (``rlSet``) and
+## line mode's set literal.  A byte at a time, a set costs a load and a bit
+## test per byte; here, where the set is a few runs of consecutive bytes,
+## sixteen bytes are tested at once with SSE2, which every x86-64 has.
 ##
 ## [findPrefix] tests the first bytes of a match together, for a pattern such
 ## as ``foo|bar`` whose first byte alone is everywhere.
@@ -258,10 +259,33 @@ when BlockScan:
       let v = mmLoadu(cast[ptr M128i](addr data[q]))
       cast[uint32](mmMoveMask(inSet(v, sc, ns, n)))
 
+  template pastAscii(sc: ByteSetScan, ns, n: int): bool =
+    ## Whether every byte of ``sc`` is past ASCII, so a block of ASCII (most
+    ## of a source file) is ruled out by its sign bits alone.  The one-byte
+    ## runs come first and the rest after, each in order, so the first of
+    ## each is its least.  An ASCII set answers at ``lo[0]``: the bench
+    ## items that read ``[0-9]`` this way took 0.28-0.48% more instructions
+    ## when both firsts were read first.  Over one file in ten of the GREP
+    ## corpus, ``[α-ω]+`` took 236M instructions with its lead bytes read by
+    ## the runs alone, 221M of them here, and 58M with the sign bits first
+    ## (notes/GREP_WORKLOAD.md §3.18).
+    sc.lo[0][0] >= 0x80'u8 and (ns == 0 or ns == n or sc.lo[ns][0] >= 0x80'u8)
+
   proc findBlocks(data: Bytes, start, size: int, sc: ByteSetScan): int {.noinline.} =
     ## [findAnyByte] over ``[start, size)``, at least sixteen bytes long.
     blockMasks(data, sc)
     var i = start
+    if pastAscii(sc, ns, n):
+      while i + 32 <= size:
+        let a = mmLoadu(cast[ptr M128i](addr data[i]))
+        let b = mmLoadu(cast[ptr M128i](addr data[i + 16]))
+        if mmMoveMask(mmOr(a, b)) != 0:
+          let m =
+            cast[uint32](mmMoveMask(inSet(a, sc, ns, n))) or
+            (cast[uint32](mmMoveMask(inSet(b, sc, ns, n))) shl 16)
+          if m != 0:
+            return i + countTrailingZeroBits(m)
+        i += 32
     while i + 32 <= size:
       let m = maskAt(i) or (maskAt(i + 16) shl 16)
       if m != 0:
@@ -284,6 +308,17 @@ when BlockScan:
     ## [rfindAnyByte] over ``[start, size)``, at least sixteen bytes long.
     blockMasks(data, sc)
     var e = size # Bytes at and past ``e`` are read.
+    if pastAscii(sc, ns, n):
+      while e - 32 >= start:
+        let a = mmLoadu(cast[ptr M128i](addr data[e - 32]))
+        let b = mmLoadu(cast[ptr M128i](addr data[e - 16]))
+        if mmMoveMask(mmOr(a, b)) != 0:
+          let m =
+            cast[uint32](mmMoveMask(inSet(a, sc, ns, n))) or
+            (cast[uint32](mmMoveMask(inSet(b, sc, ns, n))) shl 16)
+          if m != 0:
+            return e - 32 + 31 - countLeadingZeroBits(m)
+        e -= 32
     while e - 32 >= start:
       let m = maskAt(e - 32) or (maskAt(e - 16) shl 16)
       if m != 0:

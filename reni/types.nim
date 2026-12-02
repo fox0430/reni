@@ -726,6 +726,10 @@ type
         ## The two members when ``pairOk``: a set that small is scanned with
         ## one memchr cursor per byte.
       pairOk*: bool ## Whether ``bytes`` has exactly two members.
+      classLeads*: bool
+        ## Whether ``bytes`` holds a class's lead bytes past ASCII, which
+        ## [classLeadBytes] narrows to its members' leads.  The compiler
+        ## weighs such a set as one with every lead byte ([weighedLeads]).
     of fcNone, fcAnchorStart, fcLineStart:
       discard
 
@@ -898,6 +902,14 @@ const
     ## characters above U+007F, which reach neither container.
   XdigitAsciiBytes* = asciiBytes(acXdigit, true)
   NotXdigitAsciiBytes* = asciiBytes(acXdigit, false)
+
+func narrowedLeads*(bs: set[uint8]): bool {.inline.} =
+  ## Whether ``bs``, a class's or a type's set, holds lead bytes narrowed to
+  ## the class's members' (``classLeads``).  Every other set of a class or a
+  ## type holds all of them or none.  [classFirstChar] marks its hint by it
+  ## and the compiler its required sets, and the two are weighed against
+  ## each other, so both must read the one rule.
+  bs * ClassLeadBytes != {} and not (ClassLeadBytes <= bs)
 
 proc buildAsciiCharTypeSets(): array[CharTypeKind, set[uint8]] =
   ## The ASCII bytes each character type matches.  No flag changes the answer
@@ -1928,7 +1940,9 @@ proc byteSetHint(bs: set[uint8]): FirstCharInfo =
   ## Every ``fcByteSet`` is built through this but in [firstCharFromRune],
   ## which fills a letter's case pair itself, in the same ascending order,
   ## in [extractFirstChar]'s string arm, whose sets hold three bytes or
-  ## more, and in ``re``'s common lead byte, a set of one.
+  ## more, and in ``re``'s common lead byte, a set of one.  A set of one is
+  ## also kept from a class's narrowed lead bytes (``[😀]`` leads with
+  ## {F0}), by [classFirstChar], [mergeFirstChar] and [meetFirstChar].
   result = FirstCharInfo(kind: fcByteSet, bytes: bs)
   if bs.card == 2:
     var i = 0
@@ -1947,6 +1961,9 @@ proc toByteSet(info: FirstCharInfo): set[uint8] =
   else:
     {}
 
+func hasClassLeads(info: FirstCharInfo): bool {.inline.} =
+  info.kind == fcByteSet and info.classLeads
+
 proc mergeFirstChar(a, b: FirstCharInfo): FirstCharInfo =
   ## Merge two FirstCharInfo for alternation (union of acceptable bytes).
   if a.kind == fcNone or b.kind == fcNone:
@@ -1959,10 +1976,12 @@ proc mergeFirstChar(a, b: FirstCharInfo): FirstCharInfo =
         FirstCharInfo(kind: fcNone)
   # Both are fcByte or fcByteSet
   let merged = a.toByteSet + b.toByteSet
-  if merged.card == 1:
+  let leads = a.hasClassLeads or b.hasClassLeads
+  if merged.card == 1 and not leads:
     for v in merged:
       return FirstCharInfo(kind: fcByte, byte: v)
-  byteSetHint(merged)
+  result = byteSetHint(merged)
+  result.classLeads = leads
 
 proc utf8LeadByte(cp: int32): uint8 =
   ## Return the UTF-8 lead byte for a code point.
@@ -2376,6 +2395,57 @@ proc atomsReachNonAscii*(atoms: seq[CcAtom]): bool =
       return true
   false
 
+proc highLeadBytes(atoms: seq[CcAtom]): set[uint8] =
+  ## The bytes a character above U+007F that a member of ``atoms`` matches
+  ## can begin with, case folding aside: a literal's or a range's own lead
+  ## bytes and those of their overlong forms ([readLeadBytes]), and
+  ## [ClassLeadBytes] for any other atom that reaches past ASCII.  A lead
+  ## byte fixes the high bits of what [decodeAt] reads (it checks no
+  ## continuation byte), so the lead bytes of a range's ends bound every
+  ## lead between them.  Read only for a class that is not negated: a stray
+  ## byte above 0x7F reaches no member ([codeIsClassifiable]), and a range
+  ## written across the ASCII boundary takes such bytes in the ASCII set.
+  ## Over the GREP corpus ``[α-ω]+`` took 157 ms by ``\xC2``..``\xF4`` where
+  ## ``(?:α|β|γ)`` took 25 (notes/GREP_WORKLOAD.md §2.4).
+  for atom in atoms:
+    case atom.kind
+    of ccLiteral:
+      let cp = int32(atom.rune)
+      if cp >= 0x80:
+        result.incl readLeadBytes(cp)
+    of ccRange:
+      let hi = int32(atom.rangeTo)
+      if hi >= 0x80:
+        let lo = max(int32(atom.rangeFrom), 0x80'i32)
+        result = result + {utf8LeadByte(lo) .. utf8LeadByte(hi)} + readLeadBytes(lo)
+    of ccNestedClass:
+      if atom.nestedNegated:
+        return ClassLeadBytes
+      result = result + highLeadBytes(atom.nestedAtoms)
+    of ccIntersection:
+      # A member of both sides, so of either side's leads.
+      let left =
+        if atom.interLeftNeg:
+          ClassLeadBytes
+        else:
+          highLeadBytes(atom.interLeft)
+      let right =
+        if atom.interRightNeg:
+          ClassLeadBytes
+        else:
+          highLeadBytes(atom.interRight)
+      result = result + left * right
+    of ccCharType:
+      # As [atomsReachNonAscii] reads a type.
+      case atom.charType
+      of ctDot, ctAnyChar, ctGraphemeCluster:
+        return ClassLeadBytes
+      else:
+        if charTypeBytes(atom.charType) - AllAsciiBytes != {}:
+          return ClassLeadBytes
+    of ccPosix, ccNegPosix, ccUnicodeProp, ccNegUnicodeProp:
+      return ClassLeadBytes
+
 proc classLeadBytes(node: Node, flags: RegexFlags): set[uint8] =
   ## Lead bytes a character class can start with — always a superset of the
   ## truth, so the scan never skips a position the class could match.  ``{}``
@@ -2399,11 +2469,11 @@ proc classLeadBytes(node: Node, flags: RegexFlags): set[uint8] =
     # class matches.  When no atom reaches U+0080 at all -- ``[[a-c][x-z]]``,
     # ``[a-z&&[^aeiou]]`` -- the ASCII set is the whole truth, and adding the
     # lead bytes would leave a hint that refuses nothing on a UTF-8 subject.
-    var high: set[uint8]
-    if classCrossesAsciiBoundary(node):
-      high = NonAsciiBytes
-    elif atomsReachNonAscii(node.atoms):
-      high = ClassLeadBytes
+    let high =
+      if classCrossesAsciiBoundary(node):
+        NonAsciiBytes
+      else:
+        highLeadBytes(node.atoms)
     return node.asciiSet + high
   if node.negated:
     # ``matched`` is exact below U+0080 and case folding only ever adds to
@@ -2428,14 +2498,21 @@ proc classLeadBytes(node: Node, flags: RegexFlags): set[uint8] =
     # fold with nothing below (``leafgate``'s static check).
     return ascii + ClassLeadBytes
   if nonAscii:
-    ascii = ascii + ClassLeadBytes
+    ascii = ascii + highLeadBytes(node.atoms)
   # Every member is ASCII, and only a one-byte character is looked up against
   # them (``codeIsClassifiable``), so the ASCII set is the whole hint.
   ascii
 
 proc classFirstChar(node: Node, flags: RegexFlags): FirstCharInfo =
-  ## [classLeadBytes] as the first-byte scan reads it.
-  byteSetInfo(classLeadBytes(node, flags))
+  ## [classLeadBytes] as the first-byte scan reads it, marked ``classLeads``
+  ## where its lead bytes are narrowed to its members', and then a set even
+  ## of one.
+  let bs = classLeadBytes(node, flags)
+  result = byteSetInfo(bs)
+  if narrowedLeads(bs):
+    if result.kind == fcByte:
+      result = byteSetHint(bs)
+    result.classLeads = true
 
 proc leafLeadBytes*(node: Node, flags: RegexFlags): set[uint8] =
   ## The bytes a character the class or type ``node`` matches can begin with,
@@ -2561,7 +2638,11 @@ proc meetFirstChar(seen, info: FirstCharInfo): FirstCharInfo =
   let both = seen.toByteSet * all
   if both == {} or both == all:
     return info
-  byteSetInfo(both)
+  if (seen.hasClassLeads or info.hasClassLeads) and both * ClassLeadBytes != {}:
+    result = byteSetHint(both)
+    result.classLeads = true
+  else:
+    result = byteSetInfo(both)
 
 proc extractFirstCharUncached(
     node: Node, flags: RegexFlags, cache: FirstCharCache, ahead: bool
@@ -2675,6 +2756,7 @@ proc extractFirstCharUncached(
     # a libgcc call, twice a branch, and a keyword list has hundreds.
     var bytes = first.toByteSet
     var single = first.kind == fcByte
+    var leads = first.hasClassLeads
     for i in 1 ..< node.alternatives.len:
       let h = sub(node.alternatives[i], flags)
       case h.kind
@@ -2684,12 +2766,15 @@ proc extractFirstCharUncached(
       of fcByteSet:
         single = false
         bytes = bytes + h.bytes
+        leads = leads or h.classLeads
       else:
         return FirstCharInfo(kind: fcNone)
     if single:
       first
     else:
-      byteSetHint(bytes)
+      var joined = byteSetHint(bytes)
+      joined.classLeads = leads
+      joined
   of nkAtomicGroup:
     sub(node.atomicBody, flags)
   of nkCharType:
