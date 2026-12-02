@@ -1,5 +1,5 @@
 import std/[algorithm, tables, sets, unicode]
-from std/bitops import countTrailingZeroBits
+from std/bitops import countSetBits, countTrailingZeroBits
 
 import
   types, unicode_utils, parser, leafgate, lookbehind_tune, repeat_copies, stackguard,
@@ -3730,14 +3730,17 @@ const OneWaySlack = 3.0
   ## (1.82x) 84 / 79, 48 / 43; ``(?i)license`` (2.17x) 192 / 176, 62 / 55.
   ## An alternation takes a tie only: ``(?i)todo|fixme`` (1.88x) took 52 ms
   ## in line mode by the runs of its branches, and 245 by buckets, which then
-  ## picked its lines ([prefixPicksLines], [lineRun]).  So does one past
+  ## picked its lines ([prefixPicksLines], [lineRun]).  (Its lead bytes past
+  ## ASCII now take a bucket each, which wins without the slack; [lineRun]
+  ## keeps its branches' runs over such a prefix.)  So does one past
   ## [MaxPrefixAlts] ways, where they are one ([branched]):
   ## ``[0-9](?:9[0-9]|a0|…|f9)`` (70 ways) took 142 / 99 ms by buckets and
   ## 102 / 86 by sets, its matches many.
 
 proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap = Inf): PrefixScan =
   ## ``p`` laid out for the bucket scan, a branch of its alternations to a
-  ## bucket, or nil where that leaves no fewer positions than ``share``
+  ## bucket (and a way's bytes past ASCII a bucket each where buckets are to
+  ## spare), or nil where that leaves no fewer positions than ``share``
   ## asks, or more than ``cap`` of them: what it is weighed against.  Both
   ## are weighed before anything is laid out.  Past [MaxBuckets] ways,
   ## neighbours once sorted share one: ``grault|garply`` begin alike.
@@ -3765,6 +3768,9 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap = Inf): Prefi
     if p.alts.len > MaxBuckets or t notin ways:
       ways.add t
 
+  var highAt: array[MaxBuckets, (int, int)]
+    ## The ways past ASCII a bucket each could take: where, which way.
+  var highs = 0
   for w in 0 ..< max(p.alts.len, 1):
     var t: array[MaxPrefixLen, set[uint8]]
     for k in 0 ..< p.len:
@@ -3782,13 +3788,82 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap = Inf): Prefi
         if p.early:
           for j in k + 1 ..< p.len:
             h[j] = AllBytes
+        let at = ways.len
         offer(h)
+        if ways.len > at and at < MaxBuckets:
+          # By where, the earliest first: it rules out the most.
+          var j = highs
+          while j > 0 and highAt[j - 1][0] > k:
+            highAt[j] = highAt[j - 1]
+            dec j
+          highAt[j] = (k, at)
+          inc highs
         t[k] = t[k] - HighBytes
         if t[k] == {}:
           whole = false
           break
     if whole:
       offer(t)
+  if ways.len < MaxBuckets:
+    # Buckets to spare: a way's bytes past ASCII each to a bucket of its own,
+    # the earliest first, whose nibbles then take no byte besides it.
+    # ``(?i)select``'s ``[\xC5\xE0\xF0]`` (``ſ`` and the overlong ``s``)
+    # takes six bytes by its nibbles, which outweighs ``[Ss]``.  A way whose
+    # nibbles take its bytes alone already keeps its bucket, so that the
+    # buckets go to a split that gains.
+    var covered = false
+    for (k, i) in highAt.toOpenArray(0, highs - 1):
+      var high: array[MaxBuckets, uint8] ## The way's bytes, up to [MaxBuckets].
+      var n = 0
+      when cpuEndian == littleEndian:
+        # The bytes past ASCII are the last two words.
+        let words = cast[array[4, uint64]](ways[i][k])
+        for wi in 2 .. 3:
+          var bits = words[wi]
+          while bits != 0 and n < MaxBuckets:
+            high[n] = uint8(wi * 64 + countTrailingZeroBits(bits))
+            bits = bits and (bits - 1)
+            inc n
+          if bits != 0:
+            n = MaxBuckets + 1 # More than fit.
+      else:
+        for x in ways[i][k]:
+          if n < MaxBuckets:
+            high[n] = x
+          inc n
+      if n < 2 or n > MaxBuckets:
+        continue
+      let (lo, hi) = nibbleMasks(ways[i][k])
+      if countSetBits(lo) * countSetBits(hi) == n:
+        continue # Its nibbles take its bytes alone already.
+      # A byte another split already gave a way of its own is not one again:
+      # ``(?i)s`` in two branches at one position.
+      let h = ways[i]
+      var fresh = 0
+      for j in 0 ..< n:
+        var one = h
+        one[k] = {high[j]}
+        if one notin ways:
+          high[fresh] = high[j]
+          inc fresh
+      if ways.len + fresh - 1 > MaxBuckets:
+        continue
+      if fresh == 0:
+        ways[i][k] = {high[0]} # Every byte has its way: a copy, dropped below.
+        covered = true
+      for j in 0 ..< fresh:
+        var one = h
+        one[k] = {high[j]}
+        if j == 0:
+          ways[i] = one
+        else:
+          ways.add one
+    if covered:
+      var kept = newSeqOfCap[array[MaxPrefixLen, set[uint8]]](ways.len)
+      for t in ways:
+        if t notin kept:
+          kept.add t
+      ways = move kept
   if ways.len > MaxBuckets:
     # By the least byte at each position, the first the most significant;
     # then by the whole sets, so that equal ways end up side by side.
@@ -4120,22 +4195,26 @@ proc lineRun(
         # ``(?i)picker`` took 79 ms over the GREP corpus by its prefix of two
         # and 91 by a run with ``early``, which costs a test a position.
         return nil
-      # The branches' runs, a way to a bucket ([offer]).  Not over an
+      # The branches' runs, a way to a bucket ([offer]).  Over an
       # alternation's bucket prefix that picks the lines, which reads ways too
-      # and finds the starts themselves: ``(?i)todo|fixme|hack|xxx`` took
-      # 104 ms over the GREP corpus by its prefix and 197 by runs, ``hack``'s
-      # cut to ``ck`` (``h`` and ``a`` fold to ``ẖ`` and ``ẚ``).  One way's
-      # reads none.
+      # and finds the starts themselves, only runs of [MaxPrefixLen]:
+      # ``(?i)todo|fixme|hack|xxx`` took 110 ms over the GREP corpus by its
+      # prefix and 208 by runs, ``hack``'s cut to ``ck`` (``h`` and ``a`` fold
+      # to ``ẖ`` and ``ẚ``), where ``(?i)todo|fixme`` took 52 by runs and 245
+      # by the prefix, ``(?i)license|copyright`` 84 and 169,
+      # ``(?i)select|insert|update|delete`` 182 and 319.  Their ``share`` is
+      # the prefix's, so a run is to leave [PrefixGain] times fewer.  One
+      # way's prefix keeps none from the walk.  The walk keeps the rarest
+      # branch run only, so a shorter one that is rarer hides any of three
+      # bytes: ``(?i)todo|fixme|hack|xxx`` would take ``odo``/``xme`` if
+      # ``ck`` were not rarer.  Left out (GREP §3.19).
       let width = shuffleWidth()
-      var w = RunWalk(
-        early: early,
-        ways:
-          width != 0 and not (prefixLines and prefix.shuffle != 0 and prefixBranched),
-      )
+      let overWays = prefixLines and prefix.shuffle != 0 and prefixBranched
+      var w = RunWalk(early: early, ways: width != 0)
       w.runWalk(ast, flags)
       w.close()
       result = layOut(w.best, share)
-      if w.wayBest.len > 0:
+      if w.wayBest.len > 0 and not (overWays and w.wayBest.len < MaxPrefixLen):
         let cap =
           if result == nil:
             Inf
@@ -4149,14 +4228,16 @@ proc lineRun(
         # One way, as [matchPrefix] takes it: a run, or the union of an
         # alternation's whose branches' buckets gave nothing.  Over a bucket
         # prefix that picks the lines too, what the buckets replace is then a
-        # run by sets, not the prefix; over an alternation's, where the walk
-        # keeps no ways, every alternation's run comes here as its union.
+        # run by sets, not the prefix; over an alternation's, an
+        # alternation's run comes here as its union where its branches' runs
+        # are shorter than [MaxPrefixLen] or their buckets give nothing.
         # Over the GREP corpus, ``(?i)assert``, ``(?i)password`` and
         # ``(?i)license`` took 73, 50 and 55 ms by buckets, 160, 129 and 155
         # by sets and 72, 44 and 67 by the prefix alone.  Unions:
         # ``(?i)select|insert|update|delete`` 280 by buckets and 348 by sets,
         # ``(?i)using\s+(?:namespace|module)\s+\w+`` 95 and 158 (its branches'
-        # buckets leave more than the union's sets), and where there is no run
+        # buckets leave more than the union's sets; timed before its prefix
+        # took a bucket a lead byte, which now picks its lines alone), and where there is no run
         # otherwise ``(?i)final|abstract|public|private|protected|static``
         # 2.98 s and 3.78, ``(?i:\s*\b(Empty|False|Nothing|Null|True)\b)``
         # 22.8 and 34.0.
