@@ -485,6 +485,59 @@ suite "searches over the block scan":
         ),
       ]:
         check search(s, re(pat)).matchSpan.a == at
+      # A first letter that folds past ASCII leads a way with each of those
+      # lead bytes in a bucket of its own, where buckets are to spare: the
+      # nibbles of [\xC5\xE0\xF0] (ſ and an overlong s) take six bytes,
+      # which outweighs [Ss].
+      for pat in ["(?i)select", "(?i)string", "(?i)filter", "(?i)fixme"]:
+        let ps = re(pat).prefixScan
+        check ps != nil and ps.shuffle > 0 and ps.early and ps.len == 3
+      check bucketCount(re("(?i)select").prefixScan) == 6
+      for (pat, s, at) in [
+        ("(?i)select", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxſELECT", 47),
+        ("(?i)string", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxﬆring", 47),
+        ("(?i)fixme", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxﬁxme", 47),
+        ("(?i)fixme", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxﬀﬁxme", 50),
+      ]:
+        check search(s, re(pat)).matchSpan.a == at
+      # The ways of the overlong forms' lead bytes send the search where a
+      # search without the prefix goes.
+      for s in [
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\xE0\x81\xB3elect",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\xF0\x80\x81\xB3elect",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxſ\xC5select",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\xC5\xBF\xC5\xBFelect",
+      ]:
+        let r = re("(?i)select")
+        check search(s, r).matchSpan == search(s, byteAtATime(r)).matchSpan
+      # Branches whose letters fold past ASCII at one position share the
+      # bytes' buckets: ``n``'s and ``t``'s ``\xE0``/``\xF0`` one each, so
+      # ``\xE1`` and ``\xEF`` get theirs too.  Without the sharing, the
+      # buckets ran out and ``(?i:WIREFRAME|SOLID)`` read three sets.
+      let tag = re("(?i)<(?:noscript|title)").prefixScan
+      check tag != nil and tag.shuffle > 0 and bucketCount(tag) == 8
+      let wire = re("(?i:WIREFRAME|SOLID)").prefixScan
+      check wire != nil and wire.shuffle > 0 and bucketCount(wire) == 8
+      for (pat, s) in [
+        (
+          "(?i)<(?:noscript|title)",
+          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx<ﬅitle",
+        ),
+        (
+          "(?i)<(?:noscript|title)",
+          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx<ẗ<NOSCRIPT",
+        ),
+        (
+          "(?i:WIREFRAME|SOLID)",
+          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxſoliwireframe",
+        ),
+        (
+          "(?i:WIREFRAME|SOLID)",
+          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxSOſolid",
+        ),
+      ]:
+        let r = re(pat)
+        check search(s, r).matchSpan == search(s, byteAtATime(r)).matchSpan
       # The way past ASCII holds here; the match does not.
       check not search(
         "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxpİcker", re("(?i)picker")
@@ -493,12 +546,15 @@ suite "searches over the block scan":
       # sets do: the nibbles of [0-9a-f] take ` and g-i too.
       let hex = re("[0-9][0-9a-f]{3}").prefixScan
       check hex != nil and hex.shuffle > 0
-      # An alternation takes a tie only, which keeps line mode on the runs of
-      # its branches.
+      # An alternation takes a tie only.  (?i)todo|fixme's ﬀ-ﬆ and overlong
+      # ``f`` lead with \xEF and \xF0, a bucket each, so its buckets win
+      # anyway; line mode still picks its lines by the runs of its branches
+      # (``odo``, ``xme``), three bytes each.
       let tf = re("(?i)todo|fixme").prefixScan
-      check tf == nil or tf.shuffle == 0
+      check tf != nil and tf.shuffle > 0
       let tfLines = re("(?i)todo|fixme", {rfLineMode}).lineRun
-      check tfLines != nil and tfLines.shuffle > 0
+      check tfLines != nil and tfLines.shuffle > 0 and tfLines.len == 3 and
+        bucketCount(tfLines) == 2
       # So does one past 64 ways, kept as their union: the nibbles of
       # ``[9a-f]`` take ``1``-``6`` and ``i`` too.
       var wide = "[0-9](?:"
@@ -728,12 +784,20 @@ suite "searches over the block scan":
       check spans(hexLines, hex) == spans(hexLines, byteAtATime(hex))
       # Where their buckets give nothing, their union takes one, as over an
       # alternation's prefix.
+      let setRe = re("(?i)set\\s+(?:namespace|module)\\s+\\w+", {rfLineMode})
+      check setRe.prefixScan != nil and setRe.prefixScan.shuffle > 0 and
+        setRe.prefixLines
+      check setRe.lineRun != nil and setRe.lineRun.shuffle > 0
+      const setLines =
+        "set module x\nSET  NAMESPACE y\nset modules\nſet ſpace\nset moduſe\n"
+      check spans(setLines, setRe) == spans(setLines, byteAtATime(setRe))
+      # ``(?i)using``'s prefix, its ``s`` past ASCII a bucket a lead byte,
+      # leaves too few lines for a run, so the prefix picks them alone.
       let usingRe = re("(?i)using\\s+(?:namespace|module)\\s+\\w+", {rfLineMode})
       check usingRe.prefixScan != nil and usingRe.prefixScan.shuffle > 0 and
-        usingRe.prefixLines
-      check usingRe.lineRun != nil and usingRe.lineRun.shuffle > 0
+        usingRe.prefixLines and usingRe.lineRun == nil
       const usingLines =
-        "using module x\nUSING  NAMESPACE y\nusing modules\nusing ſpace\n"
+        "using module x\nUSING  NAMESPACE y\nusing modules\nuſing ſpace\nusing moduſe\n"
       check spans(usingLines, usingRe) == spans(usingLines, byteAtATime(usingRe))
       # And with no prefix, where there would be no run otherwise.
       let mods = re("(?i)final|abstract|public|private|protected|static", {rfLineMode})
@@ -743,13 +807,26 @@ suite "searches over the block scan":
     # Branches the bucket scan refuses leave the run the union walk picks:
     # ``he`` (early), not nil or the union ``[ACac..][BDbd]``.  The walk does
     # offer ``ab|cd`` as ways, so this is the fallback and not a pattern the
-    # bucket path never sees.
+    # bucket path never sees.  Laid out by sets, or by buckets where the
+    # CPU has the scan: a byte past ASCII each (``ẖ``'s ``\xE1``, the
+    # overlong ``h``'s ``\xF0``).
     when BlockScan:
-      for (pattern, len) in {
-        "(?i)^\\s*the\\w*(?:ab|cd)": 2, "(?i)^\\s*ate\\w*(?:ab|cd)": 3
-      }:
+      for (pattern, len, buckets) in [
+        ("(?i)^\\s*the\\w*(?:ab|cd)", 2, 3), ("(?i)^\\s*ate\\w*(?:ab|cd)", 3, 6)
+      ]:
         let r = re(pattern, {rfLineMode})
-        check r.lineRun != nil and r.lineRun.len == len and r.lineRun.shuffle == 0
+        check r.lineRun != nil and r.lineRun.len == len
+        check r.lineRun.sets[len - 1] == {uint8('E'), uint8('e')}
+        if shuffleWidth() == 0:
+          check r.lineRun.shuffle == 0
+        else:
+          # ``he``: ``[Hh][Ee]``, and ``h``'s ``\xE1`` and ``\xF0`` a bucket
+          # each; ``ate``: ``[Aa][Tt][Ee]``, ``a``'s two, ``t``'s three
+          # (``ẗ``, ``ﬅ``, the overlong ``t``).
+          check r.lineRun.shuffle > 0 and bucketCount(r.lineRun) == buckets
+        const lines =
+          "theab\nTHEcd\n  ẖecd\nh\u0331ecd\nateab\naẗecd\n ATEXcd\nate cd\n"
+        check spans(lines, r) == spans(lines, byteAtATime(r))
         if shuffleWidth() > 0:
           var w = RunWalk(early: true, ways: true)
           w.runWalk(r.ast, {rfLineMode, rfIgnoreCase})

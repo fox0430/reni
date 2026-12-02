@@ -106,7 +106,8 @@ type PrefixScan* = ref object
     ## ``scans`` instead.  Under ``early`` a bucket holds every byte at the
     ## positions after one past ASCII.
   nibLo*, nibHi*: array[MaxPrefixLen, array[16, uint8]]
-    ## Up to eight buckets, a bit each: an alternation's branches.  Under
+    ## Up to eight buckets, a bit each: an alternation's branches, and a way's
+    ## bytes past ASCII a bucket each where buckets are to spare.  Under
     ## ``Regex.prefixScan`` a bucket holds the starts a branch's match may
     ## have; under ``Regex.lineRun`` it holds a branch's run, which lies
     ## anywhere in a matching line, so a hit there is no start.  Position
