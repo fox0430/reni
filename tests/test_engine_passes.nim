@@ -349,6 +349,89 @@ suite "leadRun scan skip":
     check not skips("c(?:b[ab]+c){2,}")
     check all("xcbbcbabc", "c(?:b[ab]+c){2,}") == @["cbbcbabc"]
 
+  test "a flag group is read through with its flags":
+    # The parser wraps what follows an isolated ``(?i)`` in a flag group.
+    check skips("(?i)\\s+todo")
+    check skips("(?i:\\s+todo)")
+    # Leads, but the greedy path over a ``(?i)`` class records no run end
+    # yet (the multi-way ``startGreedy``), so nothing is skipped there.
+    check skips("(?i)[a-z]*=")
+    check all("aaa bbb=", "(?i)\\w+=") == @["bbb="]
+    # The flags reach the leaves: folding still refuses a leading leaf.
+    check not skips("(?i)[a-z][a-z]*=")
+    check not skips("(?i:[a-z][a-z]*=)")
+    check all("ab cd=", "(?i)[A-Z][a-z]*=") == @["cd="]
+    # A grapheme mode or ``(?L)`` is not read through.
+    check not skips("(?y{g})\\s+d")
+    check not skips("(?y{g}:\\s+d)")
+    check not skips("(?L:\\w+=)")
+    # A run over a multi-character fold ends where its start puts it, greedy
+    # or possessive, so it does not lead.
+    check all("zsss1", "(?i)ß+\\d") == @["ss1"]
+    check all("zsss1", "ß+\\d", {rfIgnoreCase}) == @["ss1"]
+    check all("sss1", "(?i)ß++\\d") == @["ss1"]
+    check all("sss1", "ß++\\d", {rfIgnoreCase}) == @["ss1"]
+    check all("sss", "(?i)ß++$") == @["ss"]
+    check all("sss", "ß++$", {rfIgnoreCase}) == @["ss"]
+    check all("afffx", "(?i)ﬀ++x") == @["ffx"]
+    check all("asss", "\\B(?i)ß++$") == @["ss"]
+    check not skips("(?i)ß++\\d")
+    check not skips("(?i)ß+\\d")
+    check not skips("ß+\\d", {rfIgnoreCase})
+    # A class with a fold source leads if it holds the expansion's first
+    # character: it eats "ss" one at a time.  ``[ßx]`` eats it in pairs.
+    check skips("(?i)[a-zß]++\\d")
+    check skips("[\\w]++=", {rfIgnoreCase})
+    check not skips("(?i)[ßx]++\\d")
+    check not skips("(?i)[ßx]+\\d")
+    check all("-sss1", "(?i)[a-zß]++\\d") == @["sss1"]
+    check all("zsss1", "(?i)[ßx]++\\d") == @["ss1"]
+    check all("zsss1", "(?i)[ßx]+\\d") == @["ss1"]
+    # Members without one share the run's end under folding.
+    check skips("(?i)[a-z]++=")
+    check skips("[a-z]++=", {rfIgnoreCase})
+    check skips("a++b", {rfIgnoreCase})
+
+  test "a position anchor at the head is stepped over":
+    for p in [
+      "^\\s*the", "\\A\\s*the", "\\b\\w+x", "\\B\\w+x", "$\\s*x", "\\y\\s+x",
+      "^(?i)\\s*the", "(?i)^\\s*the",
+    ]:
+      check skips(p)
+    # ``\G`` reads the search start, ``\K`` moves the reported one.
+    check not skips("\\G\\w+=")
+    check not skips("\\K\\w+=")
+    # Only line starts inside the run are skipped: "the" at line 2 is found.
+    check all("\n\n  the\n", "^\\s*the") == @["\n\n  the"]
+    check all("ab\nthe", "^\\s*the") == @["the"]
+    check all("aaa bbbx", "\\b\\w+x") == @["bbbx"]
+
+  test "a long run before a failing continuation stays within the limit":
+    # Every line start in the blank run used to re-run ``\s*`` to its end:
+    # quadratic, so the search budget gave up (``RegexLimitError``).
+    let blank = "\n".repeat(20_000) & "thx the"
+    check not search(blank, re("^\\s*the")).found
+    check not search(blank, re("(?i)^\\s*the\\w*(?:ab|cd)")).found
+    let lone = "d" & "\n".repeat(20_000)
+    check not search(lone, re("(?i)\\s+todo")).found
+    # A possessive run under folding is skipped unless its body can fold to
+    # more than one character.
+    let run = "a".repeat(50_000) & " =b"
+    for (p, f) in [
+      ("[a-z]++=", {rfIgnoreCase}),
+      ("a++b", {rfIgnoreCase}),
+      ("[0-9]++x", {rfIgnoreCase}),
+      ("[a-z]++=", {rfSmartCase}),
+      ("(?i)[a-z]++=", {}),
+      ("[\\w]++=", {rfIgnoreCase}),
+      ("[[:alpha:]]++=", {rfIgnoreCase}),
+      ("[\\w]++=", {rfSmartCase}),
+      ("[\\p{L}]++=", {rfIgnoreCase}),
+    ]:
+      check not search(run, re(p, f)).found
+    let tail = "\n".repeat(20_000) & "Nul"
+    check not search(tail, re("(?i:\\s*\\b(Empty|False|Nothing|Null|True)\\b)")).found
+
 suite "auto-possessification":
   # A wrong rewrite drops matches silently, so each shape is pinned twice:
   # the kind the compiler left on the quantifier, and, where a wrong rewrite
