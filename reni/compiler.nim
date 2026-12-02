@@ -5223,8 +5223,37 @@ proc annotateRepeats(
     calls.collect = false
   discard annotateContinuations(ast, flags, UnknownReq, false, true, calls)
 
+const PositionAnchors = {
+  akLineBegin, akLineEnd, akStringBegin, akStringEnd, akStringEndOrNewline,
+  akWordBoundary, akNotWordBoundary, akGraphemeBoundary, akNotGraphemeBoundary,
+  akWordBegin, akWordEnd,
+}
+  ## Anchors [leadSimpleRepeat] steps over: each holds or not by the position
+  ## alone.  ``\G`` reads the search start and ``\K`` moves the reported one.
+
+func flagGroupRunSafe(node: Node): bool =
+  ## Whether [leadSimpleRepeat] may read through flag group ``node``: a
+  ## grapheme mode changes what one character is, and ``(?L)`` fails every
+  ## start on purpose.
+  node.graphemeMode == gmNone and rfFindLongest notin node.flagsOn
+
+proc runEndShared(body: Node, flags: RegexFlags): bool =
+  ## Whether a run of leaf ``body`` under ``flags`` ends in one place from
+  ## every start inside it.  A literal with a multi-character fold does not:
+  ## ``(?i)ß++\d`` eats "ss" in pairs.  A class does not when it holds a
+  ## fold source but not the first character of its expansion
+  ## ([classExpansionHeadless]): ``[ßx]`` eats "ss" in pairs.
+  case body.kind
+  of nkLiteral, nkEscapedLiteral:
+    singleWayLeaf(body, flags)
+  of nkCharClass:
+    not classExpansionHeadless(body, flags)
+  else:
+    true
+
 proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
-  ## Unbounded greedy or possessive repeat over a one-way leaf every match
+  ## Unbounded greedy or possessive repeat over a leaf whose run ends in one
+  ## place from every start inside it ([runEndShared]), which every match
   ## must start inside, or nil. The run must be unbounded: a bounded one
   ## reaches further from the next start. Zero-width wrappers are peeled, as
   ## is a repeat with ``min >= 1``, greedy/lazy, and non-inverted bounds,
@@ -5233,21 +5262,34 @@ proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
   ## Possessive qualifies too, and more simply: it has one end, the run's,
   ## from every start inside it. Fixed-width prefix leaves are allowed only
   ## as a subset of the repeat body, so skipped starts share the same run end.
+  ## Leading anchors that test the position alone ([PositionAnchors]) are
+  ## stepped over, and a flag group is read through with its flags added.
   if node == nil:
     return nil
   case node.kind
   of nkConcat:
-    if node.children.len == 0:
+    # Zero-width heads are stepped over.  An anchor that tests the position
+    # alone only drops starts, so a start inside the run that it lets through
+    # is refuted as before: ``^\s*the`` over a long run of blank lines tried
+    # every line start across the whole run.  An isolated ``(?imx)`` is no
+    # head here: the parser wraps what follows it, and the nkFlagGroup case
+    # below reads its flags.
+    var first = 0
+    while first < node.children.len:
+      let child = node.children[first]
+      if child.kind != nkAnchor or child.anchor notin PositionAnchors:
+        break
+      inc first
+    if first >= node.children.len:
       return nil
-    let head = leadSimpleRepeat(node.children[0], flags)
+    let head = leadSimpleRepeat(node.children[first], flags)
     if head != nil:
       return head
-    # Case folding widens ASCII leaves; an inline ``(?i)`` needs no test
-    # since the parser wraps it in a flag group, which is no leaf.
+    # Case folding widens ASCII leaves.
     if (flags * {rfIgnoreCase, rfIgnoreCaseAscii}).card > 0:
       return nil
     var prefix: set[uint8]
-    for child in node.children.view:
+    for child in node.children.toOpenArray(first, node.children.high):
       var leaf: set[uint8]
       if exactAsciiLeaf(child, leaf):
         prefix = prefix + leaf
@@ -5264,6 +5306,14 @@ proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
     leadSimpleRepeat(node.namedCaptureBody, flags)
   of nkGroup:
     leadSimpleRepeat(node.groupBody, flags)
+  of nkFlagGroup:
+    # ``(?i)\s+todo``: the parser wraps the pattern after an isolated flag
+    # group in one with a body.  Its flags reach the leaves, so ``(?i)`` turns
+    # the leading-leaf form off here just as the compile option does.  The
+    # nil test covers a group built bodiless, such as a lone ``(?y{g})``.
+    if node.flagBody == nil or not flagGroupRunSafe(node):
+      return nil
+    leadSimpleRepeat(node.flagBody, flags + node.flagsOn - node.flagsOff)
   of nkQuantifier:
     let body = node.quantBody
     if body == nil:
@@ -5271,6 +5321,12 @@ proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
     if node.quantKind in {qkGreedy, qkPossessive} and node.quantMax < 0:
       case body.kind
       of nkLiteral, nkEscapedLiteral, nkCharClass:
+        # A body with a multi-character fold can eat ``ß`` as "ss", two
+        # characters at a time, so the run's end depends on where it started:
+        # ``(?i)ß+\d`` from 1 on "zsss1" ends at 3, from 2 at 4.  Greedy or
+        # possessive alike: a start inside the run need not share its end.
+        if not runEndShared(body, flags):
+          return nil
         return node
       of nkCharType:
         # ``\R`` and ``\X`` have variable-width runs.

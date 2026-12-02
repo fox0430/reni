@@ -1250,8 +1250,12 @@ type
       ## starts one nest level deep, as Oniguruma's ``make_call_zero_body``
       ## wraps it in a called group.
     leadRun: Node
-      ## Leading greedy unbounded repeat over a one-way leaf, or nil. A failed
-      ## run rules out starts inside it, so the scan jumps to its end.
+      ## Leading greedy or possessive unbounded repeat over a leaf whose run
+      ## ends in one place from every start inside it (``runEndShared``; not
+      ## always single-way: ``(?i)[a-zß]++``), or nil; leading position
+      ## anchors and flag groups are looked through
+      ## (``^\s*the``, ``(?i)\s+todo``).  A failed run rules out starts
+      ## inside it, so the scan jumps to its end.  See ``leadSimpleRepeat``.
     leadLeaf: Node
       ## Leaf every match starts with, or nil. Tested before entering the
       ## matcher, so a refusal costs one character test, not a full attempt.

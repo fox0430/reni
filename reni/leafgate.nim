@@ -108,6 +108,31 @@ proc foldSourceMask(node: Node, flags: RegexFlags): uint32 =
         result = result or (1'u32 shl i)
         break
 
+proc classExpansionHeadless*(node: Node, flags: RegexFlags): bool =
+  ## Whether class ``node`` holds a source ``MultiCharFolds[i]`` (by
+  ## [foldSourceMask]) but not, as one character, the first character of its
+  ## expansion.  Only such a class has a run whose end depends on where it
+  ## started.  Otherwise its plain one-char run covers every character a
+  ## fold way could start at: possessive tries the one-char way first and
+  ## never needs an expansion, and greedy reaches every position inside the
+  ## plain run from the run's first start, so a later start's expansions are
+  ## a subset of the first one's.  ``[ßx]`` eats "ss" only in pairs;
+  ## ``[a-zß]`` and ``[\w]`` hold ``s``.
+  let mask = foldSourceMask(node, flags)
+  if mask == 0:
+    return false
+  for i, f in MultiCharFolds:
+    if (mask and (1'u32 shl i)) == 0:
+      continue
+    var held = false
+    for atom in node.atoms:
+      if matchCcAtomWithFold(Rune(f.expansion[0]), atom, flags):
+        held = true
+        break
+    if not held:
+      return true
+  false
+
 proc classHoldsFoldSource*(node: Node, flags: RegexFlags): bool =
   ## Whether class ``node`` holds a character with a multi-character fold
   ## under ``flags``: any of [AllMultiCharFoldSources], not only those the
