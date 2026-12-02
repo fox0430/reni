@@ -1986,3 +1986,88 @@ suite "(?i) class table":
       echo d
     # Every scope but the last reads the class under ``(?i)``.
     check tabled == classes.len * shapes.len * (scopes.len - 1)
+
+suite "repeat copies":
+  # Oniguruma writes a small repeat out as copies of its body, with no empty
+  # check, where the copies fit in ten operations (``copiesOf``); a
+  # repeat keeps the check on every iteration where the length bound does not
+  # settle it.  Each count below is libonig 6.9.10's form, read off its
+  # compiled length.
+  proc copies(pattern: string, flags: RegexFlags = {}): seq[int] =
+    ## Every quantifier's ``quantCopies``, outermost first.
+    proc walk(node: Node, into: var seq[int]) =
+      if node == nil:
+        return
+      if node.kind == nkQuantifier:
+        into.add node.quantCopies.int
+      for child in node.childNodes:
+        walk(child, into)
+
+    walk(re(pattern, flags).ast, result)
+
+  test "an infinite repeat copies its required iterations while they fit":
+    # ``^.*`` is two operations: ``tlen * lower <= 10``.
+    check copies("(?:^.*)+") == @[1, 0]
+    check copies("(?:^.*){2,}") == @[2, 0]
+    check copies("(?:^.*){5,}") == @[5, 0]
+    check copies("(?:^.*){6,}") == @[0, 0]
+    check copies("(?:^.*){2,}?") == @[2, 0]
+    check copies("(?:^.*)*") == @[0, 0]
+
+  test "a bounded greedy repeat copies every iteration while they fit":
+    # ``(tlen + 1) * upper <= 10``; a lazy one loops.
+    check copies("(?:^.*){2}") == @[2, 0]
+    check copies("(?:^.*){3}") == @[3, 0]
+    check copies("(?:^.*){4}") == @[0, 0]
+    check copies("(?:^.*){0,3}") == @[3, 0]
+    check copies("(?:^.*){0,4}") == @[0, 0]
+    check copies("(?:^.*){1,2}?") == @[0, 0]
+    # Eight operations: ``^``, three ``X?`` of two, ``.*``.
+    check copies("(?:^x?y?z?.*){2}") == @[0, 0, 0, 0, 0]
+    # ``a|^`` is four: two branches and a push and a jump.  A look-ahead
+    # costs a mark and a cut.
+    check copies("(?i:a|^){2}") == @[2]
+    check copies("(?i:a|(?=a)){2}") == @[0]
+
+  test "a conditional gives a repeat before it no head literal":
+    # libonig sizes ``x*(?(y)a|)`` at 10: ``x*`` stays unwrapped, so the
+    # body copies once.
+    check copies("(?:x*(?(y)a|))+") == @[1, 0]
+    check copies("(?:x*y?)+") == @[1, 0, 0]
+
+  test "a body that always consumes needs no count":
+    check copies("(?:a|bc){2}") == @[0]
+    check copies("(?:a|b?c){3}") == @[0, 0]
+
+  test "where the bound does not settle it, every iteration is checked":
+    # A fold pair expands into alternatives; a call makes its group longer.
+    check copies("(?i:ss|^){2}") == @[0]
+    check copies("(?m:st|^){2}", {rfIgnoreCase}) == @[0]
+    check copies("(a)(?:\\g<1>|b?){2}") == @[0, 0]
+
+  test "a folded string its case fold splits is no strict real node":
+    # ``(?i)bc`` is a list of classes in Oniguruma, so ``(?:bc)*+`` compiles
+    # to mark, loop and cut: six operations, two copies past the limit.
+    check copies("(?:(?:bc)*+){2,}") == @[2, 0]
+    check copies("(?i:(?:(?:bc)*+){2,})") == @[0, 0]
+    check copies("(?i:(?:(?:b1)*+){2,})") == @[0, 0]
+    check copies("(?i:(?:(?:12)*+){2,})") == @[2, 0]
+    check copies("(?i:(?:(?>(?:bc)*)){2,})") == @[0, 0]
+
+  test "an inverted range copies as its greedy repeat":
+    # ``X{2,0}`` is Oniguruma's ``(?>X{0,2})``.
+    check copies("(?:^.*){2,0}") == @[2, 0]
+    check copies("(?:^.*){3,1}") == @[3, 0]
+    check copies("(?:^.*){4,1}") == @[0, 0]
+
+  test "a look-behind's repeats are sized as any":
+    check copies("(?<=(?:^.*){2})x") == @[2, 0]
+    check copies("(?<!(?i:a|^){2})x") == @[2]
+
+  test "a body is sized under the folding of its own scope":
+    # ``é`` folded may be unsized; outside the ``(?i:...)`` it is one string.
+    check copies("(?i:é|^){2}") == @[0]
+    check copies("(?i:z)|(?-i:é|^){2}") == @[2]
+    check copies("(?-i:é|^){2}", {rfIgnoreCase}) == @[2]
+    check copies("(?i:(?-i:é|^){2})") == @[2]
+    check copies("(?-i:(?i:é|^){2})", {rfIgnoreCase}) == @[0]

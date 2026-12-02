@@ -1,7 +1,9 @@
 import std/[algorithm, tables, sets, unicode]
 from std/bitops import countTrailingZeroBits
 
-import types, unicode_utils, parser, leafgate, lookbehind_tune, stackguard, byte_scan
+import
+  types, unicode_utils, parser, leafgate, lookbehind_tune, repeat_copies, stackguard,
+  byte_scan
 
 proc demoteUnnamedCaptures(node: Node, indexMap: Table[int, int]): Node =
   ## When named captures exist, convert unnamed nkCapture to nkGroup
@@ -1287,12 +1289,17 @@ proc settleCallModes(
   for child in node.childNodes:
     settleCallModes(child, modes, names, active)
 
-proc markQuantBodyPure(node: Node): bool =
+proc markQuantBodyPure(node: Node, copies: var Walk): bool =
   ## Records on every quantifier, lookaround and consuming conditional whether
   ## its body can write state that a rollback snapshot restores: captures,
   ## ``keepStart`` (``\K``), flags / grapheme mode or ``subjectEnd``.
   ## ``nkSubexpCall`` counts conservatively.  Returns that verdict for
   ## ``node``'s own subtree; the flag on the node is its negation.
+  ##
+  ## On the same walk, which every pattern pays for anyway, the iterations of
+  ## each repeat Oniguruma writes out as copies (``quantCopies``, see
+  ## [copiesOf]), where ``copies.on``, sized under the folding flags of the
+  ## scope each repeat stands in.
   if node == nil:
     return false
   result =
@@ -1308,17 +1315,50 @@ proc markQuantBodyPure(node: Node): bool =
   # the walk rather than from the OR below.
   let wantCond = node.kind == nkConditional
   var condImpure = false
+  # The parser wraps what an isolated ``(?i)`` reaches in a group with a
+  # body, so a body is all a scope covers.
+  let scoped = node.kind == nkFlagGroup and node.flagBody != nil
+  var saved: RegexFlags
+  if scoped:
+    saved = copies.enterFlags(node)
   for child in node.childNodes:
-    let childImpure = markQuantBodyPure(child)
+    let childImpure = markQuantBodyPure(child, copies)
     if wantCond and child == node.condBody:
       condImpure = childImpure
     if childImpure:
       result = true
+  if scoped:
+    copies.leaveFlags(saved)
   case node.kind
   of nkQuantifier:
     # ``result`` is the OR over the children, and the quantifier node itself
     # writes nothing, so it is exactly the body's verdict.
     node.quantBodyPure = not result
+    if copies.on and node.quantBody != nil and
+        node.quantBody.kind notin
+        {nkLiteral, nkEscapedLiteral, nkString, nkCharClass, nkCharType}:
+      # One leaf consumes, so only another body may match empty.
+      let n = copiesOf(node, copies)
+      if n > 0:
+        copies.any = true
+        if node.quantKind == qkPossessive:
+          # ``X++`` is Oniguruma's ``(?>X+)``, and an inverted range
+          # ``(?>X{lo,hi})`` (``normaliseInvertedRanges``), and so here: the
+          # greedy repeat carries the copies, which the possessive loop does
+          # not read.  Its one check site stays as it was, as the hot loop
+          # around it costs every pattern 0.3% for any change there.
+          let inner = Node(
+            kind: nkQuantifier,
+            quantMin: node.quantMin,
+            quantMax: node.quantMax,
+            quantKind: qkGreedy,
+            quantCopies: int8(n),
+            quantBody: node.quantBody,
+            quantBodyPure: node.quantBodyPure,
+          )
+          node[] = Node(kind: nkAtomicGroup, atomicBody: inner)[]
+        else:
+          node.quantCopies = int8(n)
   of nkLookaround:
     # Same reasoning: the only child is ``lookBody``.
     node.lookBodyPure = not result
@@ -5099,7 +5139,12 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # Must run on the final AST: ``mergeLiterals`` rebuilds nodes and would drop
   # the annotation.  Nodes default to ``quantBodyPure == false``, so a rewrite
   # added after this line stays safe (it just always snapshots).
-  discard markQuantBodyPure(ast)
+  # And the repeats Oniguruma writes out as copies with no empty check: on the
+  # tuned tree, and before ``annotateRepeats`` makes repeats possessive that
+  # Oniguruma leaves greedy.  Not with a call (see [copiesOf]); only where a
+  # repeat is of more than one leaf, which always consumes.
+  var copies = initWalk(p.sawCompoundRepeat and not p.sawCall, flags)
+  discard markQuantBodyPure(ast, copies)
   # Same rule: a node this pass never reaches keeps the flag save.
   discard markGroupBodyKeepsFlags(ast)
   # Same rule: a rebuilt capture would drop the mark.  Only a pattern holding
@@ -5251,3 +5296,11 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # skips it too when nothing reads a group.
   if p.sawGroupRead and captureCount > 0:
     result.markGroupReads(namedCaptures, captureCount)
+  # Same numbering: the frame names the repeat by its body.
+  if copies.any:
+    var byBody = newSeq[int8](result.nodes.len)
+    for node in result.nodes:
+      if node != nil and node.kind == nkQuantifier and node.quantCopies > 0 and
+          node.quantBody != nil:
+        byBody[node.quantBody.id.int] = node.quantCopies
+    result.setRepeatCopies(move byBody)

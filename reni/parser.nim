@@ -85,6 +85,10 @@ type Parser* = object
   sawCall*: bool
     ## True once a subexpression call has been parsed, so the compiler can
     ## skip ``checkNeverEndingRecursion`` when nothing calls a group.
+  sawCompoundRepeat*: bool
+    ## True once a repeat of anything but one literal, class or character
+    ## type has been parsed, so the compiler can skip sizing repeats for
+    ## Oniguruma's copies when no repeat could match empty.
   sawGraphemeMode*: bool
     ## True once a ``(?y{g})`` or ``(?y{w})`` has been parsed, so the compiler
     ## can skip ``settleCallModes`` when every group is ``gmNone``.
@@ -1478,9 +1482,13 @@ proc parseRepeats(
     if not p.repeatApplies(body, result == rtRefuses):
       break
     let posBefore = p.pos
+    let leafTarget =
+      body.kind in {nkLiteral, nkEscapedLiteral, nkString, nkCharClass, nkCharType}
     body = p.parseQuantifier(body, reach)
     if p.pos == posBefore:
       break # '{' was literal, not a quantifier
+    if not leafTarget:
+      p.sawCompoundRepeat = true
     # A ``{1}`` leaves what it repeats, as ``x{1,1} ==> x`` does in
     # Oniguruma's parser, and any other repeat a quantifier, which takes any.
     if not body.isOneRepeat:

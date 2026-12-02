@@ -1842,13 +1842,8 @@ proc progressedSince(ctx: MatchContext, snap: CapOff, groups: uint32): bool {.in
   ## found them; ``NoCapOff`` means a body that writes none.  No other change
   ## counts, as in Oniguruma's ``EMPTY_CHECK_END``.
   ##
-  ## Not modelled: Oniguruma writes a repeat's required iterations, and every
-  ## iteration of a small bounded greedy one, out as copies with no empty
-  ## check, when the copies fit in ``QUANTIFIER_EXPAND_LIMIT_SIZE`` (10)
-  ## opcodes.  So ``^(?:\1a|())+$`` matches "a" there and not here.  Which
-  ## form a body gets depends on its compiled length, which reni does not
-  ## reproduce; every iteration here is checked, as Oniguruma checks a body
-  ## too long to copy.
+  ## The iterations Oniguruma writes out as copies, which have no check at
+  ## all, never get here: see the callers and ``Node.quantCopies``.
   if groups == 0 or snap == NoCapOff:
     return false
   ctx.checkSlot snap
@@ -1873,15 +1868,20 @@ proc emptyPassProgressed(
     ctx: MatchContext, snap: CapOff, groups: uint32
 ): bool {.noinline.} =
   ## [progressedSince], out of line: the possessive repeat's empty check.
+  ## A possessive repeat with copies reaches the matcher as ``(?>X+)``, or
+  ## ``(?>X{lo,hi})`` for an inverted range (``markQuantBodyPure``), so every
+  ## iteration here is checked.
   progressedSince(ctx, snap, groups)
 
 proc emptyPassProgressed(ctx: MatchContext, cont: ContId): bool {.noinline.} =
   ## [progressedSince] for the iteration repeat frame ``cont`` closes.  Out
   ## of line, with the frame reads, so the rare path costs ``runMachine``
-  ## nothing it would spend on the common one.
-  progressedSince(
-    ctx, ctx.frames[cont].qSnap, ctx.regex[].emptyStatus(ctx.frames[cont].qBody)
-  )
+  ## nothing it would spend on the common one.  An iteration among the
+  ## copies Oniguruma writes out has no check, so it goes on.
+  let body = ctx.frames[cont].qBody
+  if ctx.frames[cont].qCount < ctx.regex[].repeatCopies(body):
+    return true
+  progressedSince(ctx, ctx.frames[cont].qSnap, ctx.regex[].emptyStatus(body))
 
 proc classBitmapAnswers*(node: Node, b: uint8, flags: RegexFlags): bool {.inline.} =
   ## Whether ``node``'s precomputed ASCII bitmap settles byte ``b`` on its own.

@@ -9,7 +9,8 @@ import ./helpers
 # What a pattern answers; the invariants behind it are in
 # ``test_engine_internals.nim`` and what the compiler's rewriting passes
 # leave behind is in ``test_engine_passes.nim``; subroutine calls and
-# recursion are in ``test_recursion.nim``.  Keep them apart: ``refc`` allows
+# recursion are in ``test_recursion.nim``; small repeats run as copies are in
+# ``test_repeat_copies.nim``.  Keep them apart: ``refc`` allows
 # 3500 module-level globals and a ``unittest`` body is module-level.
 
 suite "Step 1: Literal matching":
