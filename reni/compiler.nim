@@ -2786,6 +2786,60 @@ const FoldedLeadBytes = block:
     t[c] = foldedLeadBytes(int32(c))
   t
 
+type FoldFollow = object
+  ## The bytes after ``lead`` in the characters past ASCII that may stand
+  ## where an ASCII character stands under ``(?i)`` ([foldedLeadBytes]),
+  ## position by position, every byte past the last character's end.
+  lead: uint8
+  next: array[MaxPrefixLen - 1, set[uint8]]
+
+proc foldFollows(cp: int32): seq[FoldFollow] =
+  ## A [FoldFollow] for every byte past ASCII in [foldedLeadBytes] of
+  ## ``cp``.  [decodeAt] reads a continuation byte's low six bits only, so
+  ## each is the four bytes that hold those: ``K`` (``\xE2\x84\xAA``) is
+  ## ``\xE2`` then ``{x | x and 0x3F == 0x04}``, ``{x | x and 0x3F == 0x2A}``.
+  ## Taken from the same characters and leads, so every byte
+  ## [foldedLeadBytes] takes past ASCII has one.
+  var sources: seq[int32]
+  for v in caseFoldVariants(Rune(cp)):
+    if int32(v) >= 0x80:
+      sources.add int32(v)
+  for f in MultiCharFolds:
+    for j in 0 ..< f.len:
+      if caseInsensitiveMatch(Rune(f.expansion[j]), Rune(cp), {rfIgnoreCase}):
+        sources.add f.source
+  for src in sources:
+    for lead in readLeadBytes(src):
+      let n = encLen(lead)
+      var next: array[MaxPrefixLen - 1, set[uint8]]
+      for i in 0 ..< next.len:
+        if i + 1 < n:
+          let bits = int((src shr (6 * (n - 2 - i))) and 0x3F)
+          for x in 0 .. 255:
+            if (x and 0x3F) == bits:
+              next[i].incl uint8(x)
+        else:
+          next[i] = {0'u8 .. 0xFF'u8}
+      var found = false
+      for f in result.mitems:
+        if f.lead == lead:
+          for i in 0 ..< next.len:
+            f.next[i] = f.next[i] + next[i]
+          found = true
+      if not found:
+        result.add FoldFollow(lead: lead, next: next)
+
+const FoldFollows = block:
+  ## [foldFollows] for every ASCII character, worked out once.
+  var t: array[128, seq[FoldFollow]]
+  for c in 0 .. 127:
+    t[c] = foldFollows(int32(c))
+    var leads: set[uint8]
+    for f in t[c]:
+      leads.incl f.lead
+    doAssert leads == FoldedLeadBytes[c] * {0x80'u8 .. 0xFF'u8}
+  t
+
 const ByteWeight = block:
   ## Rough frequency of each byte in source text, for choosing what is
   ## least likely to be present.  Only the order matters.
@@ -3410,6 +3464,14 @@ const
   HighBytes = {0x80'u8 .. 0xFF'u8} ## The bytes past ASCII.
   AllBytes = {0'u8 .. 0xFF'u8} ## What a bucket holds where nothing is known.
 
+func hasHigh(bs: set[uint8]): bool {.inline.} =
+  ## Whether ``bs`` holds a byte past ASCII, by its last two words.
+  when cpuEndian == littleEndian:
+    let words = cast[array[4, uint64]](bs)
+    (words[2] or words[3]) != 0
+  else:
+    bs * HighBytes != {}
+
 type MatchPrefix = object
   ## The bytes a node's matches begin with, a set for each of the first
   ## ``len``.  ``whole`` when every match consumes exactly those, so what
@@ -3420,7 +3482,11 @@ type MatchPrefix = object
   whole: bool
   early: bool
   sets: array[MaxPrefixLen, set[uint8]]
-  ways: bool ## Whether [addPrefix] keeps ``alts``, for [shuffleLayOut].
+  bits: uint8
+    ## [ways] in [WaysBit], and the low [MaxPrefixLen] bits [unfolded]'s.
+    ## One field for both: a field of its own made gcc call
+    ## ``MatchPrefix``'s copy in [runWalk] rather than inline it, and line
+    ## mode compile the grammar patterns with 1.2% more instructions.
   alts: seq[array[MaxPrefixLen, set[uint8]]]
     ## ``sets`` way by way; their union by position is ``sets``.  For a
     ## prefix (kept under ``ways``), each way is the bytes of the matches one
@@ -3431,6 +3497,48 @@ type MatchPrefix = object
 
 const MaxPrefixAlts = 64
   ## Ways an alternation may leave before they are kept as their union.
+
+const WaysBit = 0x80'u8 ## [MatchPrefix.bits]'s bit for [ways].
+
+static:
+  # [unfolded]'s bits lie below [WaysBit].
+  doAssert MaxPrefixLen < 8
+
+template ways(p: MatchPrefix): bool =
+  ## Whether [addPrefix] keeps ``alts``, for [shuffleLayOut].
+  (p.bits and WaysBit) != 0
+
+template unfolded(p: MatchPrefix): uint8 =
+  ## Bit ``k`` where some byte past ASCII at ``k``, in some way, may lead a
+  ## character no ASCII one stands for under ``(?i)`` ([addRune]): a
+  ## class's, a literal's compared byte for byte.  Where it is clear, the
+  ## ASCII bytes there tell which character's folds they are
+  ## ([FoldFollows]).  Set where such bytes are put, and never cleared: a
+  ## position put again keeps it, which only loses what is known.  A
+  ## position's, not a way's: one branch's class there takes the
+  ## continuation bytes from every branch's folds there, so
+  ## ``(?i)(?:k|(?-i:℀))ind`` leaves every byte after ``k``'s ``\xE2`` too.
+  p.bits and not WaysBit
+
+template markUnfolded(p: var MatchPrefix, k: int) =
+  p.bits = p.bits or uint8(1 shl k)
+
+proc merge(
+    all: var MatchPrefix, unfolded: uint8, sets: array[MaxPrefixLen, set[uint8]]
+) {.inline.} =
+  ## A branch's ``sets`` joined to ``all``'s, up to ``all.len``, after its
+  ## ways are.  Where no ways are kept, a position whose sets differ may
+  ## hold two characters' folds, which its ASCII bytes do not tell apart
+  ## (both ``k`` and ``s`` fold to a character led by ``\xF0``), so it is
+  ## [MatchPrefix.unfolded].
+  var u = all.bits or unfolded
+  if all.alts.len == 0:
+    for k in 0 ..< all.len:
+      if all.sets[k] != sets[k]:
+        u = u or uint8(1 shl k)
+  for k in 0 ..< all.len:
+    all.sets[k] = all.sets[k] + sets[k]
+  all.bits = u
 
 func branched(p: MatchPrefix): bool =
   ## Whether [addPrefix], begun with ``ways``, went through an alternation of
@@ -3448,16 +3556,19 @@ proc put(p: var MatchPrefix, bs: set[uint8]) =
     a[p.len] = bs
   inc p.len
 
-proc add(p: var MatchPrefix, bs: set[uint8], goesOn: bool) =
+proc add(p: var MatchPrefix, bs: set[uint8], goesOn: bool, folded = false) =
   ## One more character, which begins with a byte of ``bs``.  Only a byte
   ## below 0x80 is known to be all of its character, and ``goesOn`` says
-  ## whether even that is.
+  ## whether even that is.  ``folded``: its bytes past ASCII are an ASCII
+  ## character's folds ([MatchPrefix.unfolded]).
   if bs == {}:
     p.whole = false
     return
+  let high = bs.hasHigh
+  if high and not folded:
+    p.markUnfolded(p.len)
   p.put(bs)
-  if p.len == MaxPrefixLen or not goesOn or
-      not p.early and bs * {0x80'u8 .. 0xFF'u8} != {}:
+  if p.len == MaxPrefixLen or not goesOn or not p.early and high:
     p.whole = false
 
 proc addRune(p: var MatchPrefix, cp: int32, flags: RegexFlags) =
@@ -3467,6 +3578,8 @@ proc addRune(p: var MatchPrefix, cp: int32, flags: RegexFlags) =
     var buf: array[4, char]
     for i in 0 ..< utf8Encode(cp, buf):
       if p.len < MaxPrefixLen:
+        if cp >= 0x80:
+          p.markUnfolded(p.len)
         p.put({uint8(buf[i])})
     if p.len == MaxPrefixLen:
       p.whole = false
@@ -3474,7 +3587,7 @@ proc addRune(p: var MatchPrefix, cp: int32, flags: RegexFlags) =
     p.whole = false
   else:
     # No run of ASCII characters stands for one ASCII character.
-    p.add(FoldedLeadBytes[cp], true)
+    p.add(FoldedLeadBytes[cp], true, folded = true)
 
 proc addPrefix(p: var MatchPrefix, node: Node, flags: RegexFlags) =
   ## Append what ``node`` consumes first to ``p``, which is ``whole``.
@@ -3546,7 +3659,7 @@ proc addPrefix(p: var MatchPrefix, node: Node, flags: RegexFlags) =
           if all.alts.len == 0:
             all.alts = @[all.sets]
           if all.alts.len + max(b.alts.len, 1) > MaxPrefixAlts:
-            all.ways = false
+            all.bits = all.bits and not WaysBit
             all.alts = @[]
           elif b.alts.len == 0:
             all.alts.add b.sets
@@ -3554,8 +3667,7 @@ proc addPrefix(p: var MatchPrefix, node: Node, flags: RegexFlags) =
             all.alts.add b.alts
         all.whole = all.whole and b.whole and all.len == b.len
         all.len = min(all.len, b.len)
-        for k in 0 ..< all.len:
-          all.sets[k] = all.sets[k] + b.sets[k]
+        all.merge(b.unfolded, b.sets)
       if all.len == p.len and not all.whole:
         # No branch can make it longer again.
         break
@@ -3737,7 +3849,96 @@ const OneWaySlack = 3.0
   ## ``[0-9](?:9[0-9]|a0|…|f9)`` (70 ways) took 142 / 99 ms by buckets and
   ## 102 / 86 by sets, its matches many.
 
-proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap = Inf): PrefixScan =
+proc foldedAt(p: MatchPrefix, k: int, bs: set[uint8]): int =
+  ## The ASCII character whose folds are ``bs``'s bytes past ASCII, a way's
+  ## set at ``k``, or -1 where that is not known: ``bs``'s ASCII bytes are
+  ## one character's and its folds' ([FoldedLeadBytes]).  A class's bytes
+  ## past ASCII may lead other characters (``(?i)[k\u2100]``), and set
+  ## [MatchPrefix.unfolded].
+  if (p.unfolded and uint8(1 shl k)) != 0:
+    return -1
+  let ascii = bs * {0'u8 .. 0x7F'u8}
+  var c = leastByte(ascii)
+  if c > 0x7F:
+    return -1
+  if c in ord('A') .. ord('Z'):
+    c += ord('a') - ord('A')
+  let all = FoldedLeadBytes[c]
+  if ascii <= all and bs * HighBytes <= all: c else: -1
+
+proc follow(
+    h: var array[MaxPrefixLen, set[uint8]], k: int, leads: set[uint8], c, len: int
+) =
+  ## Under ``early``, what follows ``leads`` at ``k`` in ``h``: the
+  ## continuation bytes of the folds of ``c`` ([FoldFollows]) where it is
+  ## known, else every byte.
+  for j in k + 1 ..< len:
+    h[j] =
+      if c < 0:
+        AllBytes
+      else:
+        {}
+  if c < 0:
+    return
+  for f in FoldFollows[c]:
+    if f.lead in leads:
+      for j in k + 1 ..< len:
+        h[j] = h[j] + f.next[j - k - 1]
+
+proc addWays(
+    p: MatchPrefix,
+    w: int,
+    follows: bool,
+    ways: var seq[array[MaxPrefixLen, set[uint8]]],
+    highAt: var array[MaxBuckets, (int, int, int)],
+    highs: var int,
+    followed: var bool,
+) =
+  ## [shuffleLayOut]'s ways for ``p``'s way ``w``: its bytes past ASCII,
+  ## position by position, a way each, then its ASCII bytes.  ``follows``:
+  ## whether a way past ASCII is followed by its folds' continuation bytes
+  ## where they are known ([follow]); ``followed`` is set where some were.
+  template offer(t: array[MaxPrefixLen, set[uint8]]) =
+    # Past a few, alike ways are found next to each other once sorted.
+    if p.alts.len > MaxBuckets or t notin ways:
+      ways.add t
+
+  var t: array[MaxPrefixLen, set[uint8]]
+  for k in 0 ..< p.len:
+    t[k] =
+      if p.alts.len == 0:
+        p.sets[k]
+      else:
+        p.alts[w][k]
+  for k in 0 ..< p.len:
+    let high = t[k] * HighBytes
+    if high != {} and (p.early or high != t[k]):
+      var h = t
+      h[k] = high
+      let c =
+        if follows:
+          p.foldedAt(k, t[k])
+        else:
+          -1
+      followed = followed or c >= 0
+      if p.early:
+        h.follow(k, high, c, p.len)
+      let at = ways.len
+      offer(h)
+      if ways.len > at and at < MaxBuckets:
+        # By where, the earliest first: it rules out the most.
+        var j = highs
+        while j > 0 and highAt[j - 1][0] > k:
+          highAt[j] = highAt[j - 1]
+          dec j
+        highAt[j] = (k, at, c)
+        inc highs
+      t[k] = t[k] - HighBytes
+      if t[k] == {}:
+        return
+  offer(t)
+
+proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap: float): PrefixScan =
   ## ``p`` laid out for the bucket scan, a branch of its alternations to a
   ## bucket (and a way's bytes past ASCII a bucket each where buckets are to
   ## spare), or nil where that leaves no fewer positions than ``share``
@@ -3753,57 +3954,53 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap = Inf): Prefi
   ## set ``[Ss\xC3\xC5\xE0-\xE1\xEF-\xF0]`` is ``[Ss]`` and the lead bytes.
   ## Under ``early`` one also ends what is known of its way, so every byte
   ## follows it: ``(?i)bar`` is ``[Bb][Aa][Rr]`` and ``[Bb][\xE1\xF0]..``
-  ## (``ẚ`` folds to ``aʾ``).  Without it the way keeps the sets after its
-  ## own, as every match consumes a byte of each there: one way's set past
-  ## ASCII is its last, but a union of branches whose characters differ in
-  ## width ([lineRun]) holds both kinds anywhere.
+  ## (``ẚ`` folds to ``aʾ``).  Where the bytes are an ASCII character's
+  ## folds, their continuation bytes follow instead ([follow]): ``(?i)kind``
+  ## is ``[\xE2][\x04D\x84\xC4][*j\xAA\xEA]`` for ``K``, where every byte
+  ## after ``\xE2`` left more than ``[Kk]`` and the prefix was not laid out
+  ## (line mode, 299 ms over the GREP corpus, 67 with it).  Without
+  ## ``early`` the way keeps the sets after its own, as every match consumes
+  ## a byte of each there: one way's set past ASCII is its last, but a union
+  ## of branches whose characters differ in width ([lineRun]) holds both
+  ## kinds anywhere.
   for k in 0 ..< p.len:
     if p.sets[k] == {}:
       return nil
   if 0'u8 in p.sets[0] and 0xFF'u8 in p.sets[0] and initByteSetScan(p.sets[0]).runs == 0:
     return nil
   var ways = newSeqOfCap[array[MaxPrefixLen, set[uint8]]](max(p.alts.len, 1))
-  template offer(t: array[MaxPrefixLen, set[uint8]]) =
-    # Past a few, alike ways are found next to each other once sorted.
-    if p.alts.len > MaxBuckets or t notin ways:
-      ways.add t
-
-  var highAt: array[MaxBuckets, (int, int)]
-    ## The ways past ASCII a bucket each could take: where, which way.
+  var highAt: array[MaxBuckets, (int, int, int)]
+    ## The ways past ASCII a bucket each could take: where, which way, and
+    ## the ASCII character whose folds they are ([foldedAt]), or -1.
   var highs = 0
-  for w in 0 ..< max(p.alts.len, 1):
-    var t: array[MaxPrefixLen, set[uint8]]
-    for k in 0 ..< p.len:
-      t[k] =
-        if p.alts.len == 0:
-          p.sets[k]
-        else:
-          p.alts[w][k]
-    var whole = true
-    for k in 0 ..< p.len:
-      let high = t[k] * HighBytes
-      if high != {} and (p.early or high != t[k]):
-        var h = t
-        h[k] = high
-        if p.early:
-          for j in k + 1 ..< p.len:
-            h[j] = AllBytes
-        let at = ways.len
-        offer(h)
-        if ways.len > at and at < MaxBuckets:
-          # By where, the earliest first: it rules out the most.
-          var j = highs
-          while j > 0 and highAt[j - 1][0] > k:
-            highAt[j] = highAt[j - 1]
-            dec j
-          highAt[j] = (k, at)
-          inc highs
-        t[k] = t[k] - HighBytes
-        if t[k] == {}:
-          whole = false
-          break
-    if whole:
-      offer(t)
+  var used = false
+  template build(on: bool) =
+    ways.setLen 0
+    highs = 0
+    used = false
+    for w in 0 ..< max(p.alts.len, 1):
+      p.addWays(w, on, ways, highAt, highs, used)
+
+  # A way past ASCII is followed by its folds' continuation bytes ([follow]),
+  # but not where that leaves more ways than buckets and every byte after
+  # the lead would not: the ways that differ only there would share buckets
+  # with others.  ``(?i)todo|fixme|hack|xxx`` took 108 ms over the GREP
+  # corpus by eight ways and 130 by eleven, ``fixme``'s ``f`` then sharing a
+  # bucket with ``d`` and ``o`` after it.  Where neither fits, the
+  # continuation bytes leave fewer: line mode took
+  # ``(?i)final|abstract|public|private|protected|static`` 3,315 ms without
+  # them (no prefix) and 570 with them.
+  build(p.early)
+  if used and ways.len > MaxBuckets:
+    var kept = move ways
+    let keptAt = highAt
+    let keptHighs = highs
+    build(false)
+    if ways.len > MaxBuckets:
+      ways = move kept
+      highAt = keptAt
+      highs = keptHighs
+      used = true
   if ways.len < MaxBuckets:
     # Buckets to spare: a way's bytes past ASCII each to a bucket of its own,
     # the earliest first, whose nibbles then take no byte besides it.
@@ -3812,7 +4009,7 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap = Inf): Prefi
     # nibbles take its bytes alone already keeps its bucket, so that the
     # buckets go to a split that gains.
     var covered = false
-    for (k, i) in highAt.toOpenArray(0, highs - 1):
+    for (k, i, c) in highAt.toOpenArray(0, highs - 1):
       var high: array[MaxBuckets, uint8] ## The way's bytes, up to [MaxBuckets].
       var n = 0
       when cpuEndian == littleEndian:
@@ -3843,17 +4040,25 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap = Inf): Prefi
       for j in 0 ..< n:
         var one = h
         one[k] = {high[j]}
+        if p.early:
+          one.follow(k, {high[j]}, c, p.len)
         if one notin ways:
           high[fresh] = high[j]
           inc fresh
       if ways.len + fresh - 1 > MaxBuckets:
         continue
       if fresh == 0:
-        ways[i][k] = {high[0]} # Every byte has its way: a copy, dropped below.
+        # Every byte has its way: a copy, dropped below.  Its continuation
+        # bytes are its byte's, as the copy's.
+        ways[i][k] = {high[0]}
+        if p.early:
+          ways[i].follow(k, {high[0]}, c, p.len)
         covered = true
       for j in 0 ..< fresh:
         var one = h
         one[k] = {high[j]}
+        if p.early:
+          one.follow(k, {high[j]}, c, p.len)
         if j == 0:
           ways[i] = one
         else:
@@ -3941,7 +4146,9 @@ proc matchPrefix(
         # ``early`` changes nothing where every set is ASCII, and reads no
         # further than a prefix that is whole without it.
         return
-      var p = MatchPrefix(whole: true, early: early, ways: width != 0)
+      var p = MatchPrefix(
+        whole: true, early: early, bits: (if width != 0: WaysBit else: 0'u8)
+      )
       p.addPrefix(ast, flags)
       if not early:
         plainLen = p.len
@@ -4101,8 +4308,6 @@ proc runWalk(w: var RunWalk, node: Node, flags: RegexFlags) =
           # The first branch is a way of its own, kept only now a second
           # one has a run: most alternations end up without one.
           all.alts = @[all.sets]
-        for k in 0 ..< all.len:
-          all.sets[k] = all.sets[k] + b.best.sets[k]
         if all.alts.len + max(b.best.alts.len, 1) > MaxPrefixAlts:
           all.alts = @[]
         elif all.alts.len > 0:
@@ -4110,6 +4315,7 @@ proc runWalk(w: var RunWalk, node: Node, flags: RegexFlags) =
             all.alts.add b.best.sets
           else:
             all.alts.add b.best.alts
+        all.merge(b.best.unfolded, b.best.sets)
       if all.len == 0:
         break
     if all.alts.len < 2:
@@ -4238,9 +4444,8 @@ proc lineRun(
         # ``(?i)using\s+(?:namespace|module)\s+\w+`` 95 and 158 (its branches'
         # buckets leave more than the union's sets; timed before its prefix
         # took a bucket a lead byte, which now picks its lines alone), and where there is no run
-        # otherwise ``(?i)final|abstract|public|private|protected|static``
-        # 2.98 s and 3.78, ``(?i:\s*\b(Empty|False|Nothing|Null|True)\b)``
-        # 22.8 and 34.0.
+        # otherwise ``(?i:\s*\b(Empty|False|Nothing|Null|True)\b)`` 22.8 s
+        # and 34.0.
         let cap =
           if result == nil:
             Inf
@@ -5389,6 +5594,12 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     else:
       {}
   let prefixLines = prefix != nil and prefixPicksLines(prefix, lineLit, finalFlags)
+  # The run is weighed against the prefix's own rate, its continuation bytes
+  # counted.  Weighed with every byte after a lead byte instead, as runs were
+  # tuned, ``(?i)license`` kept its ``cen`` run (65 ms over the GREP corpus,
+  # 75 without it), but ``(?i)kick``, ``(?i)string``, ``(?i)filter`` and
+  # ``(?i)select`` kept runs that took 102, 176, 235 and 113 ms where the
+  # prefix takes 49, 129, 77 and 59.
   let lineRun = lineRun(ast, finalFlags, lineLit, prefix, prefixLines, prefixBranched)
   let leadAnchors = leadAnchorSet(ast, finalFlags)
   let semiEnd = semiEndAnchored(ast)

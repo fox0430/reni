@@ -95,8 +95,9 @@ type PrefixScan* = ref object
   ## where every byte is in its set.
   ##
   ## ``early``: and where the bytes up to one past ASCII are, whatever
-  ## follows.  Of a character that may be wider than a byte, what comes
-  ## after its first byte is not known, nor where the next one begins.
+  ## follows in ``sets``.  Of a character that may be wider than a byte, what
+  ## comes after its first byte is not known there, nor where the next one
+  ## begins; a bucket may know it (``shuffle``).
   len*: int
   early*: bool
   sets*: array[MaxPrefixLen, set[uint8]]
@@ -104,7 +105,10 @@ type PrefixScan* = ref object
   shuffle*: uint8
     ## [ShuffleWidth] of the bucket tables below, 0 where the scan reads
     ## ``scans`` instead.  Under ``early`` a bucket holds every byte at the
-    ## positions after one past ASCII.
+    ## positions after one past ASCII, or, where its byte past ASCII leads
+    ## only the folds of one ASCII letter, their continuation bytes there:
+    ## ``(?i)kind``'s ``\xE2`` bucket holds ``[\x04D\x84\xC4][*j\xAA\xEA]``
+    ## after it, the rest of ``K`` (``follow`` in the compiler).
   nibLo*, nibHi*: array[MaxPrefixLen, array[16, uint8]]
     ## Up to eight buckets, a bit each: an alternation's branches, and a way's
     ## bytes past ASCII a bucket each where buckets are to spare.  Under
