@@ -20,6 +20,18 @@ proc firstFrom(s: string, r: Regex, start: int): (bool, Span) =
   let m = search(s, r, start)
   (m.found, (if m.found: m.matchSpan else: Span()))
 
+proc spansOf(ctx: MatchContext, s: string, r: Regex): seq[Span] =
+  ## Every match ``scanNext`` hands back.
+  var sc = initMatchScanner(s)
+  var m: Match
+  while scanNext(sc, ctx, s, r, m):
+    result.add m.matchSpan
+
+proc ctxFrom(ctx: MatchContext, s: string, r: Regex, start: int): (bool, Span) =
+  var m: Match
+  let found = searchIntoCtx(ctx, s, r, m, start)
+  (found, (if found: m.matchSpan else: Span()))
+
 proc withRegion(r: Regex): Regex =
   ## ``r`` with the region and chain its byte allows, which the compiler
   ## drops under a prefix scan (the gate before ``initRegex`` in ``re``).
@@ -30,6 +42,14 @@ proc withRegion(r: Regex): Regex =
     r.ast, r.flags, extractRequiredByte(r.ast, r.flags), path, folded
   )
   result.regionChain = regionChainOf(r.ast, r.flags, result.requiredByte, path, true)
+
+proc withoutFoldRegion(r: Regex): Regex =
+  ## ``r`` without the region a caseless string starts ([Regex.regionFold]).
+  result = r
+  if r.regionFold.kind != rlNone:
+    result.regionFold = RequiredLiteral()
+    result.requiredByte.regionOk = false
+    result.requiredByte.prefix = {}
 
 proc naiveFind(s: string, start, size: int, bs: set[uint8]): int =
   for i in start ..< size:
@@ -1078,7 +1098,7 @@ suite "a required fold string":
   # alike) joins a required string compared with each such byte ORed with
   # 0x20 ([findFoldNeedle]); the same ``Regex`` without it tries every start.
   proc withoutString(r: Regex): Regex =
-    result = byteAtATime(r)
+    result = withoutFoldRegion(byteAtATime(r))
     result.requiredLit = RequiredLiteral()
     result.lineLit = RequiredLiteral()
 
@@ -1229,6 +1249,80 @@ suite "a required fold string":
         else:
           findFoldNeedle(bytesOf(s), start, s.len, needle, mask, i1, i2)
       check got == want
+
+suite "a region from a fold string":
+  # Without a required byte, the scan walks back from where the caseless
+  # string ([Regex.regionFold]) begins, over what every match consumes before
+  # it, as it does from the byte (``\s+error`` from its ``e``).
+  proc needle(pattern: string, flags: RegexFlags = {}): string =
+    let r = re(pattern, flags)
+    if r.regionFold.kind == rlFoldString:
+      check not r.requiredByte.valid
+      check r.requiredByte.regionOk
+      check r.regionChain == nil
+      r.regionFold.str
+    else:
+      "<none>"
+
+  test "the string every match begins past the walk-back":
+    check needle("(?i)\\s+error") == "error"
+    check needle("(?i)\\s+todo") == "todo"
+    check needle("\\s+[tT][oO][dD][oO]") == "todo"
+    check needle("(?i)^\\s*the\\w*(?:ab|cd)") == "the"
+    check needle("(?i)\\s+error", {rfLineMode}) == "error"
+    # The letters before it go into the walk-back set.
+    check needle("(?i)\\s+kind") == "ind"
+    check needle("(?i)\\s+fixme") == "xme"
+    let kind = re("(?i)\\s+kind").requiredByte.prefix
+    check {uint8('k'), uint8('K'), uint8(' '), 0xE2'u8} <= kind
+    check uint8('i') notin kind
+    let error = re("(?i)\\s+error").requiredByte.prefix
+    check uint8(' ') in error and uint8('\n') in error
+    check uint8('e') notin error and uint8('E') notin error
+    # Across groups and zero-width nodes, up to a repeat's end.
+    check needle("(?i)\\s+(err)or") == "error"
+    check needle("(?i)\\s+e(?=r)r\\Bror") == "error"
+    check needle("(?i)\\s+(?:err)+or") == "err"
+    check needle("(?i)\\s+(?:x|yy)*error") == "error"
+
+  test "none where a byte starts the region, or nothing is required":
+    check needle("(?i)\\s+todo:") == "<none>"
+    check re("(?i)\\s+todo:").requiredByte.valid
+    check needle("(?i)\\s+(error|xx)") == "<none>"
+    check needle("(?i)todo") == "<none>"
+    check needle("\\s+todo") == "<none>"
+    check needle("(?i)(\\s)+\\1error") == "<none>"
+    check needle("(?i)(?<n>\\s)+\\g<n>error") == "<none>"
+
+  test "agrees with every start tried":
+    const patterns = [
+      "(?i)\\s+error", "(?i)\\s+todo", "\\s+[tT][oO][dD][oO]", "(?i)\\s+kind",
+      "(?i)\\s+fixme", "(?i)^\\s*the\\w*(?:ab|cd)", "(?i)[ab]*\\.?todo",
+      "(?i)\\s+(?:err)+or", "(?i)\\s*(?:x|yy)*error\\b",
+    ]
+    const atoms = [
+      "t", "T", "o", "O", "d", "D", "e", "E", "r", "R", "k", "K", "i", "n", "the",
+      "THE", "ab", "cd", "x", "yy", "fi", "xme", "-", ".", " ", "  ", "\t", "\n", "a",
+      "b", "todo", "ToDo", "error", "ERROR", "kind", "ﬁ", "ﬆ", "ẗ", "K", "ſ",
+      " ", "\xC1\xA5", "\xE2", "\xC3",
+    ]
+    var r = initRand(20261204)
+    for pattern in patterns:
+      for flags in [RegexFlags({}), {rfLineMode}]:
+        let fast = re(pattern, flags)
+        check fast.regionFold.kind == rlFoldString
+        let slow = withoutFoldRegion(fast)
+        # One context for every subject, as a caller reusing it would have.
+        let fastCtx = newMatchContext()
+        let slowCtx = newMatchContext()
+        for round in 0 ..< 300:
+          var s = ""
+          for _ in 0 ..< r.rand(40):
+            s.add atoms[r.rand(atoms.high)]
+          for start in 0 .. s.len:
+            check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+            check ctxFrom(fastCtx, s, fast, start) == ctxFrom(slowCtx, s, slow, start)
+          check spansOf(fastCtx, s, fast) == spansOf(slowCtx, s, slow)
 
 suite "findNeedle":
   test "agrees with find, under sixteen starts and over":

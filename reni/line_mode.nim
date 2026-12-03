@@ -33,6 +33,10 @@ proc scanData(s: Subject): ptr UncheckedArray[char] {.inline.} =
   ## [scanData] over a view.
   s.data
 
+proc foldData(s: Subject): ptr UncheckedArray[char] {.inline.} =
+  ## [foldData] over a view.
+  s.data
+
 proc indexOfAnyByte(
     s: Subject, start: int, bs: set[uint8], sc: ByteSetScan
 ): int {.inline.} =
@@ -676,10 +680,12 @@ proc scanLine(
     findLongest: bool,
     rbValid: bool,
     rbByte: uint8,
+    fold: static bool,
 ) =
-  ## ``engine``'s scan over one line's view, from ``start``.  A match comes
-  ## back in the view's offsets.
-  searchScan()
+  ## ``engine``'s scan over one line's view, from ``start``; under ``fold``
+  ## its region starts from ``regex.regionFold``.  A match comes back in the
+  ## view's offsets.
+  searchScan(fold)
 
 proc scanLineBackward(
     ctx: MatchContext, subject: Subject, regex: Regex, m: var Match, start: int
@@ -820,6 +826,7 @@ proc scanStretches(
     opts: MatchOptions,
     findLongest: bool,
     found: var Span,
+    fold: static bool,
 ): bool {.noinline.} =
   ## Line mode: the forward scan of a line ``[ls, ce)`` that holds a
   ## malformed byte.  Since no match spans one, each stretch between them,
@@ -889,6 +896,7 @@ proc scanStretches(
         findLongest,
         regex.requiredByte.valid,
         regex.requiredByte.byte,
+        fold,
       )
       if m.found:
         shiftMatch(m, a)
@@ -973,6 +981,7 @@ proc searchLinesIn(
     sameSubject: bool,
     options: MatchOptions,
     crlf: static bool,
+    fold: static bool,
 ) =
   ## ``searchImplInto`` under ``rfLineMode``: each line, without its ``\n``,
   ## is a subject of its own.  The line holding ``start`` is searched from
@@ -1103,6 +1112,7 @@ proc searchLinesIn(
         lineOptions(options, ls, first),
         findLongest,
         stretch,
+        fold,
       ):
         noteLine(ctx, subject, ls, le, false, stretch.a, stretch.b)
         return
@@ -1133,6 +1143,7 @@ proc searchLinesIn(
       findLongest,
       regex.requiredByte.valid,
       regex.requiredByte.byte,
+      fold,
     )
     if not m.found and findLongest and ctx.flBestMatch.found:
       writeFoundCopy(
@@ -1165,15 +1176,23 @@ proc searchLinesInto*(
   ## +0.24% of the GREP corpus's); this call costs about 9 a search.  Both
   ## forms in line here cost 16 a search: gcc spills more in the merged
   ## loop.
+  ##
+  ## A ``regionFold`` is a form of its own too, as in ``api``, but for
+  ## ``rfCrlf``: a pattern with both is searched without the region.
   if rfCrlf in regex.flags:
     searchLinesIn(
       ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
-      true,
+      true, false,
+    )
+  elif regex.regionFold.kind != rlNone:
+    searchLinesIn(
+      ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
+      false, true,
     )
   else:
     searchLinesIn(
       ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
-      false,
+      false, false,
     )
 
 proc searchBackwardLinesIn(
