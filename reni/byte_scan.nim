@@ -1054,3 +1054,91 @@ proc chainRegion*(
       q = -1
       return floor
     q = cast[int](hit) -% cast[int](data)
+
+const MaxFoldNeedle* = 16
+  ## Longest needle [findFoldNeedle] takes: it compares a candidate whole,
+  ## with no ``memmem`` to give up to, so its length bounds the work per
+  ## start.
+
+# Off: the starts stay below ``starts``, so every read is within ``size``,
+# and ``mask`` is as long as ``needle``.
+{.push checks: off.}
+
+func foldEqual(
+    data: ptr UncheckedArray[char], c: int, needle, mask: string
+): bool {.inline.} =
+  ## Whether each byte of ``data`` from ``c``, ORed with ``mask``'s, is
+  ## ``needle``'s.
+  for i in 0 ..< needle.len:
+    if (uint8(data[c + i]) or uint8(mask[i])) != uint8(needle[i]):
+      return false
+  true
+
+proc foldNeedleAt*(
+    data: ptr UncheckedArray[char], size, p: int, needle, mask: string
+): bool {.noinline, raises: [].} =
+  ## Whether [findFoldNeedle] would find ``needle`` at ``p``.  Out of line,
+  ## as [findFoldNeedle] is: in ``engine`` the compare moved gcc's inlining
+  ## of ``pushChoice`` into ``runMachine`` (bench items +0.4% Ir).
+  p >= 0 and p + needle.len <= size and foldEqual(data, p, needle, mask)
+
+proc findFoldNeedle*(
+    data: ptr UncheckedArray[char], start, size: int, needle, mask: string, i1, i2: int
+): int {.noinline, raises: [].} =
+  ## Index of the first place in ``data[start ..< size]`` whose bytes, each
+  ## ORed with ``mask``'s, are ``needle``'s, or -1: a string an ASCII letter
+  ## of which stands for both its cases (``mask`` 0x20 there, ``needle`` the
+  ## lower case), the rest for their own byte (``mask`` 0).  The bytes at
+  ## ``i1`` and ``i2`` are compared at sixteen starts at once, as [findPair]
+  ## does, and the whole at each start where both are there.  Needs
+  ## ``2 <= needle.len <= MaxFoldNeedle`` and ``i1 != i2``.
+  let n = needle.len
+  when not defined(release):
+    doAssert n >= 2 and n <= MaxFoldNeedle and mask.len == n
+    doAssert i1 != i2 and i1 in 0 ..< n and i2 in 0 ..< n
+  let starts = size - n + 1
+  var i = max(start, 0)
+  if starts <= i:
+    return -1
+  when BlockScan:
+    if starts - i >= 16:
+      let v1 = mmSet1(cast[int8](needle[i1]))
+      let v2 = mmSet1(cast[int8](needle[i2]))
+      let m1 = mmSet1(cast[int8](mask[i1]))
+      let m2 = mmSet1(cast[int8](mask[i2]))
+      template maskAt(q: int): uint32 =
+        let a = mmOr(mmLoadu(cast[ptr M128i](addr data[q + i1])), m1)
+        let b = mmOr(mmLoadu(cast[ptr M128i](addr data[q + i2])), m2)
+        cast[uint32](mmMoveMask(mmAnd(mmCmpEq(a, v1), mmCmpEq(b, v2))))
+
+      template confirm(q: int, bits: uint32) =
+        var m = bits
+        while m != 0:
+          let c = q + countTrailingZeroBits(m)
+          if foldEqual(data, c, needle, mask):
+            return c
+          m = m and (m - 1)
+
+      while i + 32 <= starts:
+        let m = maskAt(i) or (maskAt(i + 16) shl 16)
+        if m != 0:
+          confirm(i, m)
+        i += 32
+      if i + 16 <= starts:
+        let m = maskAt(i)
+        if m != 0:
+          confirm(i, m)
+        i += 16
+      if i < starts:
+        let q = starts - 16
+        let m = maskAt(q) and not ((1'u32 shl (i - q)) - 1)
+        if m != 0:
+          confirm(q, m)
+      return -1
+  while i < starts:
+    if foldEqual(data, i, needle, mask):
+      return i
+    inc i
+  -1
+
+{.pop.}

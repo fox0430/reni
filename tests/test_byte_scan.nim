@@ -1073,6 +1073,163 @@ suite "a required string over the pair scan":
       for start in [0, 1, 15, 16, 17, max(0, next - 1), next, s.len - 22, s.len - 21]:
         check firstFrom(s, fast, start) == firstFrom(s, slow, start)
 
+suite "a required fold string":
+  # Under ``(?i)`` a letter that only its other case stands for (``[tT]``
+  # alike) joins a required string compared with each such byte ORed with
+  # 0x20 ([findFoldNeedle]); the same ``Regex`` without it tries every start.
+  proc withoutString(r: Regex): Regex =
+    result = byteAtATime(r)
+    result.requiredLit = RequiredLiteral()
+    result.lineLit = RequiredLiteral()
+
+  proc fold(pattern: string): string =
+    let lit = re(pattern).requiredLit
+    if lit.kind == rlFoldString:
+      lit.str
+    else:
+      "<" & $lit.kind & ">"
+
+  test "takes the letters no other character stands for":
+    check fold("(?i)\\s+todo") == "todo"
+    check fold("\\s+[tT][oO][dD][oO]") == "todo"
+    check fold("(?i)\\s+t-do") == "t-do"
+    check re("(?i)\\s+todo").requiredLit.mask == "\x20\x20\x20\x20"
+    check re("(?i)\\s+t-do").requiredLit.mask == "\x20\0\x20\x20"
+    # ``k`` and ``s`` have a character past ASCII of their own (K, ſ).
+    check fold("(?i)\\s+kind") == "ind"
+    check fold("(?i)\\s+st") == "<rlSet>"
+    # At the match start the first-byte scan looks for it already.
+    check re("(?i)todo").requiredLit.kind != rlFoldString
+    # Nor where the prefix scan finds it next to every start: `(?i)RESULT`'s
+    # `ul`.  Without the block scan there is no prefix scan, and `{r, R}`
+    # alone leaves enough starts for it.
+    when BlockScan:
+      check re("(?i)RESULT").requiredLit.kind != rlFoldString
+    check re("todo").requiredLit.kind != rlFoldString
+    # A look-ahead after a leading letter goes on from the match's own fold
+    # run, which stays with the scan, as ``e(?=num\\b)\\w+``'s run does.
+    check fold("(?i)e(?=num)") == "<rlSet>"
+    check fold("(?i)e(?=num\\b)\\w+") == "<rlSet>"
+    # A lead string the scan looks for whole ([Regex.leadLit]) leaves too few
+    # starts: ``ab``, not ``a``, is what it is weighed by.
+    check re("ab\\s+(?i:todo)").leadLit.str == "ab"
+    check fold("ab\\s+(?i:todo)") != "todo"
+    check fold("the\\s+(?i:todo)") != "todo"
+
+  test "an exact string many times likelier gives way":
+    # Flushed where the fold run began: ``--`` alone would stop at every
+    # ``--`` in the subject.
+    check fold("(?i)\\s+--todo") == "--todo"
+    check fold("(?i)\\s+(?-i:ab)todo") == "abtodo"
+    check fold("\\s+ab[tT][oO][dD][oO]") == "abtodo"
+    check fold("(?y{g})\\s+[tT]xy") == "txy"
+    check re("(?i)\\s+--").requiredLit.str == "--"
+
+  test "(?I) alone compares byte for byte":
+    check re("(?I)\\s+todo").requiredLit.kind == rlString
+    check re("(?I)\\s+todo").requiredLit.str == "todo"
+    check re("(?I)\\s+(?:to)do").requiredLit.str == "todo"
+    check fold("(?iI)\\s+todo") == "todo"
+    check not search(" TODO", re("(?I)\\s+todo")).found
+
+  test "a long fold run keeps its rarest window":
+    check fold("(?i)\\s+eeeeeeeeeeeeeeeeeeeeqqzz") == "eeeeeeeeeeeeqqzz"
+    # Weighed whole: the 45-letter run is the longer, as the exact runs are.
+    check fold("(?i)\\s+" & repeat('e', 45) & "\\s+" & repeat("qqzz", 4) & "q") ==
+      repeat('e', MaxFoldNeedle)
+
+  test "casePairOf takes a letter's two cases and nothing else":
+    check casePairOf({uint8('t'), uint8('T')}) == ord('t')
+    check casePairOf({uint8('a'), uint8('A')}) == ord('a')
+    check casePairOf({uint8('z'), uint8('Z')}) == ord('z')
+    check casePairOf({uint8('t'), uint8('U')}) == -1
+    check casePairOf({uint8('t')}) == -1
+    check casePairOf({uint8('@'), uint8('`')}) == -1
+    check casePairOf({uint8('['), uint8('{')}) == -1
+    check casePairOf({uint8('t'), uint8('T'), 0xE2'u8}) == -1
+    check casePairOf({}) == -1
+
+  test "a letter a multi-character fold may hold is left out where it is spelled":
+    # ﬁ for ``fi``, ﬆ for ``st`` (across a group, as [stringAdvance] reads
+    # it), ẗ for ``t`` + U+0308; past the string's end nothing is known.
+    check fold("(?i)\\s+fixme") == "xme"
+    check fold("(?i)\\s+(?:s)todo") == "odo"
+    check fold("(?i)\\st\\x{308}o") == "<rlSet>"
+    check fold("(?i)\\s+import") == "impor"
+    check fold("(?i)\\s+ʼnono") == "ono"
+    check fold("(?i)\\s+zyﬀlqjw") == "lqj" # ``w`` past the end may spell ẘ
+    for (pattern, subject) in [
+      ("(?i)\\s+fixme", " ﬁxme"),
+      ("(?i)\\s+(?:s)todo", " ﬆodo"),
+      ("(?i)\\st\\x{308}o", " ẗo"),
+      ("(?i)\\s+importer", " imporẗ\u0308er"),
+      ("(?i)\\s+ʼnono", " ŉono"),
+      ("(?i)\\s+todo", " ToDo"),
+      # A letter after a character whose full fold is several (``ﬀ``) starts
+      # a fold run: no subject character folds across ``ﬀl`` (``ﬄ``) today.
+      # Should one come to, this string turns that match away.
+      ("(?i)\\s+zyﬀlqjw", " zyﬄqjw"),
+      ("(?i)\\s+zyﬀlqjw", " zyfflqjw"),
+    ]:
+      check firstFrom(subject, re(pattern), 0) ==
+        firstFrom(subject, withoutString(re(pattern)), 0)
+
+  test "agrees with every start tried":
+    const patterns = [
+      "(?i)\\s+todo", "\\s+[tT][oO][dD][oO]", "(?i)\\w*\\(do-re\\)", "(?i)x?bee",
+      "(?i)[a-c]+qu?ux", "(?i:\\d+mode)", "(?i)\\s+--todo",
+    ]
+    const atoms = [
+      "t", "T", "o", "O", "d", "D", "-", "(", ")", " ", "\n", "x", "q", "Q", "u", "U",
+      "b", "e", "E", "m", "1", "todo", "ToDo", "do-RE", "BEE", "Mode", "ﬆ", "ẗ",
+      "\xC1\xB4", "\xE2",
+    ]
+    var r = initRand(20261203)
+    for pattern in patterns:
+      let fast = re(pattern)
+      check fast.requiredLit.kind == rlFoldString
+      let slow = withoutString(fast)
+      for round in 0 ..< 400:
+        var s = ""
+        for _ in 0 ..< r.rand(40):
+          s.add atoms[r.rand(atoms.high)]
+        for start in 0 .. s.len:
+          check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+
+  test "findFoldNeedle agrees with a compare at every start":
+    var r = initRand(20261205)
+    for round in 0 ..< 4000:
+      let n = 2 + r.rand(MaxFoldNeedle - 2)
+      var needle, mask = newString(n)
+      for j in 0 ..< n:
+        if r.rand(1) == 0:
+          needle[j] = char(ord('a') + r.rand(2))
+          mask[j] = '\x20'
+        else:
+          needle[j] = "-ab"[r.rand(2)]
+          mask[j] = '\0'
+      var s = newString(r.rand(80))
+      for j in 0 ..< s.len:
+        s[j] = "abcABC-"[r.rand(6)]
+      let start = r.rand(s.len)
+      var want = -1
+      for c in start .. s.len - n:
+        var ok = true
+        for j in 0 ..< n:
+          if (uint8(s[c + j]) or uint8(mask[j])) != uint8(needle[j]):
+            ok = false
+            break
+        if ok:
+          want = c
+          break
+      let (i1, i2) = foldRareBytes(needle, mask)
+      let got =
+        if s.len == 0:
+          -1
+        else:
+          findFoldNeedle(bytesOf(s), start, s.len, needle, mask, i1, i2)
+      check got == want
+
 suite "findNeedle":
   test "agrees with find, under sixteen starts and over":
     var r = initRand(20261202)

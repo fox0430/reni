@@ -3100,6 +3100,144 @@ const FoldedWeight = block:
     t[c] = setWeight(FoldedLeadBytes[c])
   t
 
+const TotalWeight = block:
+  var t = 0
+  for w in ByteWeight:
+    t += w
+  t
+
+func weightShare(bs: set[uint8]): float =
+  ## The share of bytes expected to be in ``bs``.
+  setWeight(bs).float / TotalWeight.float
+
+const CasePair = block:
+  ## An ASCII letter's two cases, as a set; ``{}`` for the rest.
+  var t: array[128, set[uint8]]
+  for c in 'a' .. 'z':
+    t[ord(c)] = {uint8(c), uint8(c) - 0x20}
+    t[ord(c) - 0x20] = t[ord(c)]
+  t
+
+const PairOrSpelled = block:
+  ## Whether an ASCII letter's simple fold variants are its two cases alone,
+  ## so that only a multi-character fold brings another character
+  ## ([spelledAround]): every letter but ``k`` and ``s``.
+  var t: array[128, bool]
+  for c in 'a' .. 'z':
+    var only = true
+    for v in caseFoldVariants(Rune(ord(c))):
+      if int32(v) >= 0x80:
+        only = false
+    t[ord(c)] = only
+    t[ord(c) - 0x20] = only
+  t
+
+func casePairOf(bs: set[uint8]): int =
+  ## The lower case of the ASCII letter whose two cases ``bs`` is, or -1.
+  ## By words: a set read member by member tests every byte up to its first.
+  when cpuEndian == littleEndian:
+    let words = cast[array[4, uint64]](bs)
+    let w = words[1] # 0x40 .. 0x7F
+    if (words[0] or words[2] or words[3]) != 0 or w == 0:
+      return -1
+    let upper = countTrailingZeroBits(w) # 'A' is bit 1
+    if upper in 1 .. 26 and w == ((1'u64 shl upper) or (1'u64 shl (upper + 32))):
+      int(0x60 + upper)
+    else:
+      -1
+  else:
+    for b in bs:
+      let lower = b or 0x20
+      if lower in uint8('a') .. uint8('z') and bs == CasePair[lower]:
+        return int(lower)
+      return -1
+    -1
+
+const
+  PrefixRarity = 50
+    ## A prefix is to leave at most one start in this many ([matchPrefix]).
+  FoldGain = 4
+    ## How many times rarer than the start scan's a fold string is to be
+    ## ([requiredLiteral]), as [PrefixGain] has it for a prefix.
+  FoldStartRate = 1.0 / PrefixRarity
+    ## The fewest starts the scan may leave for a fold string to be taken
+    ## at all: [PrefixRarity]'s.  Under it (a word's bucket prefix), its rate
+    ## overlaps the prefix's and tells nothing; over the GREP corpus, plain /
+    ## line ms, main → with it: ``(?i)filter`` 64 → 97 / 88 → 110,
+    ## ``(?i)string`` 111 → 120, ``(?i)select`` 58 → 64, where
+    ## ``(?i)static`` 85 → 75 / 112 → 86 and ``(?i)status`` 88 → 83.
+
+func foldRate(str, mask: string): float =
+  ## The share of positions an ``rlFoldString`` of ``str`` and ``mask`` is
+  ## expected to stand at, its bytes taken apart.
+  result = 1.0
+  for i in 0 ..< str.len:
+    let b = uint8(str[i])
+    result *=
+      weightShare(
+        if mask[i] == '\0':
+          {b}
+        else:
+          CasePair[b]
+      )
+
+func exactRate(str: string): float =
+  ## [foldRate] for a string compared byte for byte.
+  result = 1.0
+  for c in str:
+    result *= weightShare({uint8(c)})
+
+func rarestWindow(str, mask: string): int =
+  ## Where the [MaxFoldNeedle] bytes of ``str`` that [foldRate] finds least
+  ## likely begin.
+  var best = Inf
+  for at in 0 .. str.len - MaxFoldNeedle:
+    let r = foldRate(str[at ..< at + MaxFoldNeedle], mask[at ..< at + MaxFoldNeedle])
+    if r < best:
+      best = r
+      result = at
+
+proc scanRate(p: PrefixScan): float {.gcsafe.}
+
+proc startRate(fc: FirstCharInfo, prefix: PrefixScan, lead: RequiredLiteral): float =
+  ## The share of positions the search's scan for a start leaves: under a
+  ## ``lead`` string ([leadLiteral]) its own, which the scan looks for whole.
+  ## Under ``prefix`` that scan may read a rare pair's ``memchr`` cursors
+  ## instead ([leadSetScan]); either rate is then under [FoldStartRate]
+  ## (``RarePairWeight / TotalWeight`` is 6/518), which refuses the same.
+  if lead.kind == rlString:
+    exactRate(lead.str)
+  elif prefix != nil:
+    scanRate(prefix)
+  elif fc.kind in {fcByte, fcByteSet}:
+    hintWeight(fc).float / TotalWeight.float
+  else:
+    1.0
+
+func foldRareBytes(str, mask: string): tuple[at, at2: int] =
+  ## [rareBytes] for an ``rlFoldString``: a letter weighs as both its cases,
+  ## the only bytes [findFoldNeedle] compares it with (as in [foldRate]).
+  template weight(i: int): int =
+    let b = uint8(str[i])
+    if mask[i] == '\0':
+      ByteWeight[b]
+    else:
+      ByteWeight[b] + ByteWeight[b xor 0x20]
+
+  for i in 1 ..< str.len:
+    if weight(i) < weight(result.at):
+      result.at = i
+  template weight2(i: int): int =
+    if str[i] == str[result.at]:
+      ByteWeight[uint8(' ')] + 1
+    else:
+      weight(i)
+
+  result.at2 = -1
+  for i in 0 ..< str.len:
+    if i != result.at and (result.at2 < 0 or weight2(i) < weight2(result.at2)):
+      result.at2 = i
+
 const LeadScanWeight = 120
   ## The heaviest lead set ([setWeight]) the scan looks for a block at a
   ## time.  A heavier one, such as ``[a-z]`` (192) or ``\w``'s, is met within
@@ -3162,6 +3300,26 @@ type
     skipByte: int ## The byte ``requiredByte`` tests, or -1.
     str: string ## Longest required string of two or more bytes.
     set: ReqSet
+    foldRun: string
+      ## ``run``'s bytes and, under ``(?i)``, the letters it breaks at that
+      ## stand for both their cases only (no other character folds to them
+      ## one for one, and none whose multi-character fold holds them may
+      ## stand here: [spelledAround]), lower case, back to back: what
+      ## [RequiredLiteral]'s ``rlFoldString`` looks for.  Kept only from the
+      ## first such letter on (``foldOn``); till then it is ``run`` itself,
+      ## which costs the patterns without one nothing.
+    foldMask: string ## 0x20 for such a letter in ``foldRun``, else 0.
+    foldRunAtStart: bool
+    foldOn: bool
+    foldStr, foldStrMask: string
+      ## Longest ``foldRun`` of two bytes or more holding such a letter,
+      ## uncut.
+    noFold: bool ## Keep no fold run: no one reads ``foldStr`` ([lineLiteral]).
+    hist: array[2, int32]
+      ## The last two literals since the last node that is none, latest
+      ## first, for [spelledAround]: no multi-character fold is longer than
+      ## three.  ``histLen`` of them are known.
+    histLen: int
 
 proc offer(s: var ReqSet, bs: set[uint8], weight: int, classLeads = false) =
   if s.weight < 0 or weight < s.weight:
@@ -3178,7 +3336,41 @@ proc offerSet(
     return
   w.set.offer(bs, weight, classLeads)
 
-proc flushRun(w: var ReqWalk) =
+proc flushFold(w: var ReqWalk) =
+  if not w.foldOn:
+    return
+  w.foldOn = false
+  if w.foldRun.len >= 2 and w.foldRun.len > w.foldStr.len and
+      not (w.foldRunAtStart and w.skipStart):
+    # Whole: [requiredLiteral] cuts it to its rarest [MaxFoldNeedle] bytes.
+    w.foldStr = w.foldRun
+    w.foldStrMask = w.foldMask
+
+proc addFold(w: var ReqWalk, b: char) {.inline.} =
+  ## A byte compared as itself, after ``run``'s.
+  if w.foldOn:
+    w.foldRun.add b
+    w.foldMask.add '\0'
+
+proc addFoldLetter(w: var ReqWalk, lower: char) =
+  ## A letter that stands for both its cases.  Before ``run`` is flushed:
+  ## the fold run begins with it, where it has not begun yet.
+  if w.noFold:
+    return
+  if not w.foldOn:
+    w.foldOn = true
+    w.foldRun = w.run
+    w.foldMask = newString(w.run.len) # zeroed
+    w.foldRunAtStart = if w.run.len > 0: w.runAtStart else: w.atStart
+  w.foldRun.add lower
+  w.foldMask.add '\x20'
+
+proc histAdd(w: var ReqWalk, cp: int32) {.inline.} =
+  w.hist[1] = w.hist[0]
+  w.hist[0] = cp
+  w.histLen = min(w.histLen + 1, 2)
+
+proc flushExact(w: var ReqWalk) =
   if w.run.len == 0:
     return
   if w.run.len == 1:
@@ -3188,32 +3380,88 @@ proc flushRun(w: var ReqWalk) =
     w.str = w.run
   w.run.setLen(0)
 
+proc flushRun(w: var ReqWalk) =
+  w.flushExact()
+  w.flushFold()
+
 proc reqBreak(w: var ReqWalk) =
   ## A node that may consume, but whose bytes are not known: what follows is
-  ## neither next to the run nor at the match start.
+  ## neither next to the run nor at the match start, nor folds with the
+  ## literals before it.
   w.flushRun()
+  w.histLen = 0
   w.atStart = false
 
-proc reqRune(w: var ReqWalk, cp: int32, flags: RegexFlags) =
-  ## A literal character the match consumes here.
+const MultiAt = block:
+  ## For each ASCII character, the [MultiCharFolds] expansions that hold it,
+  ## with where: what [spelledAround] reads.
+  var t: array[128, seq[tuple[exp: array[3, int32], len, at: int]]]
+  for c in 0 .. 127:
+    for f in MultiCharFolds:
+      for j in 0 ..< f.len:
+        if caseInsensitiveMatch(Rune(f.expansion[j]), Rune(c), {rfIgnoreCase}):
+          t[c].add (f.expansion, f.len, j)
+  t
+
+proc spelledAround(w: ReqWalk, cp: int32, next: openArray[Rune]): bool =
+  ## Whether the literals around ``cp`` may spell a multi-character fold
+  ## that holds it (``st`` around a ``t``, for ``ﬆ``), so that a subject
+  ## character with no byte of ``cp``'s may stand there.  ``w.hist`` holds
+  ## the literals before it back to the last node that is none, which no fold
+  ## reaches across ([stringAdvance] folds within a run of literals); what
+  ## lies past ``next`` is not known, and may spell one.
+  for (exp, n, at) in MultiAt[cp]:
+    var spelled = true
+    for k in 0 ..< n:
+      let d = k - at
+      if d < 0:
+        if -d > w.histLen or
+            not caseInsensitiveMatch(Rune(exp[k]), Rune(w.hist[-d - 1]), {rfIgnoreCase}):
+          spelled = false
+          break
+      elif d > 0 and d <= next.len and
+          not caseInsensitiveMatch(Rune(exp[k]), next[d - 1], {rfIgnoreCase}):
+        spelled = false
+        break
+    if spelled:
+      return true
+  false
+
+proc reqRune(w: var ReqWalk, cp: int32, flags: RegexFlags, next: openArray[Rune] = []) =
+  ## A literal character the match consumes here; ``next`` the literals of
+  ## its string after it.
   if w.run.len == 0:
     w.runAtStart = w.atStart
-  if not flags.folds:
-    # Compared byte for byte ([matchBytes]).
+  if not flags.regionFolds:
+    # Compared byte for byte ([matchBytes]), ``(?I)`` alone too.
     var buf: array[4, char]
     let n = utf8Encode(cp, buf)
     for i in 0 ..< n:
       w.run.add buf[i]
+      w.addFold(buf[i])
   elif cp >= 0x80:
-    # A fold reaches other encodings; nothing is stated.
-    w.reqBreak()
+    # A fold reaches other encodings; nothing is stated.  It may still spell
+    # a fold with the letters around it (``ʼn``), so ``hist`` keeps it.
+    w.flushRun()
+    w.atStart = false
+    w.histAdd cp
     return
   elif FoldedLeadBytes[cp] == {uint8(cp)}:
     # No other character folds to it: still its own byte, next to the run.
     w.run.add char(cp)
+    w.addFold(char(cp))
+  elif FoldedLeadBytes[cp] == CasePair[cp] or
+      (PairOrSpelled[cp] and not w.noFold and not w.spelledAround(cp, next)):
+    # Its other case alone folds to it, one byte too, and no character
+    # whose multi-character fold holds it may stand here ([foldedLeadBytes]
+    # counts every one): the fold run goes on.
+    w.addFoldLetter(char(uint8(cp) or 0x20))
+    w.flushExact()
+    w.offerSet(FoldedLeadBytes[cp], FoldedWeight[cp], w.atStart)
   else:
     w.flushRun()
     w.offerSet(FoldedLeadBytes[cp], FoldedWeight[cp], w.atStart)
+  w.histAdd cp
   w.atStart = false
 
 proc reqClassBytes(node: Node, flags: RegexFlags): set[uint8] =
@@ -3327,6 +3575,48 @@ proc reqUnion(node: Node, flags: RegexFlags): ReqPair =
     if result.plain.weight < result.wide.weight:
       result.wide = result.plain
 
+proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) {.gcsafe.}
+
+proc reqLookAhead(w: var ReqWalk, body: Node, flags: RegexFlags) =
+  ## [reqWalk] of a look-ahead's ``body``, from the run and back to it.  Its
+  ## own proc: the state it saves are strings, whose destructors in
+  ## [reqWalk] cost every call (grammar compile +0.06% Ir).
+  # ``var``, so a copy: under refc a ``let`` shares the buffer the body
+  # goes on to append to.
+  var run = w.run
+  # Copied only where kept ([addFoldLetter]).
+  var foldRun, foldMask: string
+  if w.foldOn:
+    foldRun = w.foldRun
+    foldMask = w.foldMask
+  let hist = w.hist
+  let histLen = w.histLen
+  let foldOn = w.foldOn
+  let foldRunAtStart = w.foldRunAtStart
+  let runAtStart = w.runAtStart
+  let atStart = w.atStart
+  # What it reads at the start stays even where the match consumes the
+  # scan's byte: ``(?=enum\b)\w+`` scans for ``e``, and one ``memmem``
+  # for ``enum`` turns away the lines where every ``e`` would be tried.
+  # A run it goes on from is the match's own (``a(?=bc)``), and stays
+  # with the scan.
+  # So is a fold run, whose last letter flushed ``run`` (``(?i)e(?=num)``).
+  let skipStart = w.skipStart
+  if w.run.len == 0 and not w.foldOn:
+    w.skipStart = false
+  w.reqWalk(body, flags)
+  w.flushRun()
+  w.skipStart = skipStart
+  w.run = run
+  w.runAtStart = runAtStart
+  w.foldRun = foldRun
+  w.foldMask = foldMask
+  w.hist = hist
+  w.histLen = histLen
+  w.foldOn = foldOn
+  w.foldRunAtStart = foldRunAtStart
+  w.atStart = atStart
+
 proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) =
   if node == nil:
     return
@@ -3336,15 +3626,21 @@ proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) =
   of nkEscapedLiteral:
     w.reqRune(int32(node.escapedRune), flags)
   of nkString:
-    if not flags.folds:
-      # [stringAdvance] compares ``bytes``.
+    if not flags.regionFolds:
+      # [stringAdvance] compares ``bytes``, ``(?I)`` alone too.
       if w.run.len == 0:
         w.runAtStart = w.atStart
       w.run.add node.bytes
+      if w.foldOn:
+        for b in node.bytes:
+          w.addFold(b)
+      # Only the last two are kept.
+      for i in max(0, node.runes.len - 2) ..< node.runes.len:
+        w.histAdd int32(node.runes[i])
       w.atStart = false
     else:
-      for r in node.runes:
-        w.reqRune(int32(r), flags)
+      for i, r in node.runes:
+        w.reqRune(int32(r), flags, node.runes.toOpenArray(i + 1, node.runes.high))
   of nkConcat:
     var cur = flags
     for child in node.children.view:
@@ -3371,25 +3667,7 @@ proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) =
     # A look-behind reads before the search start, and a negative form
     # needs nothing.
     if node.lookKind == lkAhead:
-      # ``var``, so a copy: under refc a ``let`` shares the buffer the body
-      # goes on to append to.
-      var run = w.run
-      let runAtStart = w.runAtStart
-      let atStart = w.atStart
-      # What it reads at the start stays even where the match consumes the
-      # scan's byte: ``(?=enum\b)\w+`` scans for ``e``, and one ``memmem``
-      # for ``enum`` turns away the lines where every ``e`` would be tried.
-      # A run it goes on from is the match's own (``a(?=bc)``), and stays
-      # with the scan.
-      let skipStart = w.skipStart
-      if w.run.len == 0:
-        w.skipStart = false
-      w.reqWalk(node.lookBody, flags)
-      w.flushRun()
-      w.skipStart = skipStart
-      w.run = run
-      w.runAtStart = runAtStart
-      w.atStart = atStart
+      w.reqLookAhead(node.lookBody, flags)
   of nkQuantifier:
     # The first iteration is mandatory and follows the run; what comes after
     # it is neither.
@@ -3408,14 +3686,27 @@ proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) =
     # One character whose bytes are not known, only those it begins with:
     # a set, as for an alternation.  ``[a-zA-Z_]`` turns away a line of
     # ``/****/``, which Oniguruma's map refuses too.
+    # [offerSet] would leave it to the scan too, and so would [flushFold] a
+    # fold run there; testing first saves the weighing.
+    let bs =
+      if w.atStart and w.skipStart:
+        {}
+      else:
+        reqClassBytes(node, flags)
+    let pair = casePairOf(bs)
+    if pair >= 0:
+      # A letter's two cases and nothing else (``[tT]``), each one byte: the
+      # fold run goes on, as for a letter under ``(?i)``.
+      w.addFoldLetter(char(pair))
+      w.flushExact()
+      w.offerSet(bs, setWeight(bs), w.atStart)
+      w.histLen = 0
+      w.atStart = false
+      return
     w.flushRun()
-    # [offerSet] would leave it to the scan too; testing first saves the
-    # weighing.
-    if not (w.atStart and w.skipStart):
-      let bs = reqClassBytes(node, flags)
-      if bs != {}:
-        let leads = narrowedLeads(bs)
-        w.offerSet(bs, setWeight(weighedLeads(bs, leads)), w.atStart, leads)
+    if bs != {}:
+      let leads = narrowedLeads(bs)
+      w.offerSet(bs, setWeight(weighedLeads(bs, leads)), w.atStart, leads)
     w.reqBreak()
   else:
     # References, calls, conditions and absent operators state no byte here.
@@ -3513,10 +3804,13 @@ proc requiredLiteral(
     rb: RequiredByteInfo,
     leadAnchors: set[AnchorKind],
     semiEnd: bool,
+    prefix: PrefixScan,
+    lead: RequiredLiteral,
 ): RequiredLiteral =
   ## What every match holds at or after the search start, for the search to
-  ## test before it tries a position: the longest byte string, or else the
-  ## byte set least likely to occur.  What the match consumes first is left
+  ## test before it tries a position: the longest byte string, a caseless
+  ## string where that is many times rarer ([FoldGain]), or else the byte set
+  ## least likely to occur.  What the match consumes first is left
   ## out while ``fc`` scans for its first byte anyway (``fcConsumed``: the
   ## match consumes that byte, not only a look-ahead reads it), and so is the
   ## byte ``rb`` already tests.  What a look-ahead reads at the start stays
@@ -3537,7 +3831,29 @@ proc requiredLiteral(
   )
   w.reqWalk(ast, flags)
   w.flushRun()
-  if w.str.len > 0:
+  var foldTaken = false
+  if w.foldStr.len > 0:
+    if w.foldStr.len > MaxFoldNeedle:
+      let at = rarestWindow(w.foldStr, w.foldStrMask)
+      w.foldStr = w.foldStr[at ..< at + MaxFoldNeedle]
+      w.foldStrMask = w.foldStrMask[at ..< at + MaxFoldNeedle]
+    let fold = foldRate(w.foldStr, w.foldStrMask)
+    let rate = startRate(fc, prefix, lead)
+    # Only where the scan for a start leaves many (``\s+todo``), and it is
+    # many times rarer: a fold string the prefix scan finds next to every
+    # start (``(?i)RESULT``'s ``ul``) is read a second time for nothing.
+    # Nor over an exact string that is not many times likelier, which
+    # ``memmem`` finds for less; one flushed where the fold run began
+    # (``(?i)\s+--todo``'s ``--``) is.
+    foldTaken =
+      rate > FoldStartRate and fold * FoldGain < rate and
+      (w.str.len == 0 or fold * FoldGain < exactRate(w.str))
+  if foldTaken:
+    result.kind = rlFoldString
+    result.str = w.foldStr
+    result.mask = w.foldStrMask
+    (result.at, result.at2) = foldRareBytes(w.foldStr, w.foldStrMask)
+  elif w.str.len > 0:
     result.kind = rlString
     result.str = w.str
     (result.at, result.at2) = rareBytes(w.str)
@@ -3563,7 +3879,7 @@ proc lineLiteral(ast: Node, flags: RegexFlags): RequiredLiteral =
   ## inside a line looks for again but cannot skip the lines between with.
   ## Nor is anything given up for ``\A`` or ``\Z``, which hold at every line's
   ## start and end.
-  var w = ReqWalk(atStart: true, skipByte: -1, set: ReqSet(weight: -1))
+  var w = ReqWalk(atStart: true, skipByte: -1, set: ReqSet(weight: -1), noFold: true)
   w.reqWalk(ast, flags)
   w.flushRun()
   if w.str.len > 0:
@@ -3796,17 +4112,10 @@ proc addPrefix(p: var MatchPrefix, node: Node, flags: RegexFlags) =
   else:
     p.whole = false
 
-const TotalWeight = block:
-  var t = 0
-  for w in ByteWeight:
-    t += w
-  t
-
 const
   PrefixGain = 4
     ## How many times fewer starts than the first byte alone the prefix is
     ## to leave, by weight.
-  PrefixRarity = 50 ## It is to leave at most one start in this many.
   PrefixMinWeight = 4
     ## A set no heavier than this ([setWeight]) is rare enough by itself for
     ## a set prefix: line mode took ``日本|中国`` (2) 85 ms over the GREP
@@ -3838,10 +4147,6 @@ const CommonLeads = {
   ## ``\n`` and ``\r`` are past it too but left out: no match in line mode
   ## begins with one, and they would take a bucket slot only for plain
   ## patterns led by a line break.
-
-func weightShare(bs: set[uint8]): float =
-  ## The share of bytes expected to be in ``bs``.
-  setWeight(bs).float / TotalWeight.float
 
 proc prefixRate(p: MatchPrefix | PrefixScan): float =
   ## The share of positions ``p`` is expected to leave.  A set the prefix has
@@ -5805,6 +6110,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   let leadAnchors = leadAnchorSet(ast, finalFlags)
   let semiEnd = semiEndAnchored(ast)
   let literalScan = hasLiteralPrefix(ast, finalFlags)
+  let leadLit = leadLiteral(ast, finalFlags, firstChar, literalScan)
   when not defined(release):
     # The tree is final here: the matcher reads these marks as they stand.
     if folds:
@@ -5822,7 +6128,8 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     literalScan = literalScan,
     requiredByte = requiredByte,
     requiredLit = requiredLiteral(
-      ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEnd
+      ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEnd,
+      prefix, leadLit,
     ),
     lineLit = lineLit,
     semiEndAnchored = semiEnd,
@@ -5850,7 +6157,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     prefixLines = prefixLines,
     lineTail = lineTail,
     lineRun = lineRun,
-    leadLit = leadLiteral(ast, finalFlags, firstChar, literalScan),
+    leadLit = leadLit,
     # Under the conditions [searchScan] turns its region off on, no chain.
     regionChain = regionChainOf(
       ast,

@@ -1122,6 +1122,13 @@ type
     rlNone
     rlString ## ``str`` occurs.
     rlSet ## One of the bytes in ``set`` occurs.
+    rlFoldString
+      ## ``str`` occurs with each byte ORed with ``mask``'s: an ASCII letter
+      ## under ``(?i)`` whose only one-character fold is its other case, and
+      ## where no multi-character fold that holds it can be spelled around it
+      ## (``fixme``'s ``f`` and ``i`` are left out, for ``ﬁ``), or a class of
+      ## a letter's two cases (``[tT]``), stands for both its cases (``mask``
+      ## 0x20, ``str`` its lower case).
 
   RequiredLiteral* = object
     ## What every match holds at or after the position its search starts
@@ -1130,12 +1137,14 @@ type
     ## ``map`` with an unbounded ``dist_max``: the search tests that it occurs
     ## before it tries a position.
     kind*: RequiredLiteralKind
-    str*: string ## Under ``rlString``.
+    str*: string ## Under ``rlString`` and ``rlFoldString``.
+    mask*: string ## Under ``rlFoldString``: 0x20 or 0 for each byte of ``str``.
     at*: int
-      ## Under ``rlString``: where in ``str`` its least likely byte stands,
+      ## Under ``rlString`` and ``rlFoldString``: where in ``str`` its least likely byte stands,
       ## which the search looks for first, with ``at2``'s under [findPair].
     at2*: int
-      ## Under ``rlString`` of two bytes or more: where its next least likely
+      ## Under ``rlString`` and ``rlFoldString`` of two bytes or more (an
+      ## ``rlFoldString`` always has two): where its next least likely
       ## byte stands, never at ``at``.  The block scan compares the two
       ## together.  Under a one-byte ``str`` it means nothing and may equal
       ## ``at``: never hand it to [findPair] there.
