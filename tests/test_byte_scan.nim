@@ -16,6 +16,21 @@ privateAccess(RunWalk)
 privateAccess(MatchPrefix)
 privateAccess(FoldFollow)
 
+proc firstFrom(s: string, r: Regex, start: int): (bool, Span) =
+  let m = search(s, r, start)
+  (m.found, (if m.found: m.matchSpan else: Span()))
+
+proc withRegion(r: Regex): Regex =
+  ## ``r`` with the region and chain its byte allows, which the compiler
+  ## drops under a prefix scan (the gate before ``initRegex`` in ``re``).
+  result = r
+  var path: seq[int32]
+  var folded = false
+  result.requiredByte = requiredByteRegion(
+    r.ast, r.flags, extractRequiredByte(r.ast, r.flags), path, folded
+  )
+  result.regionChain = regionChainOf(r.ast, r.flags, result.requiredByte, path, true)
+
 proc naiveFind(s: string, start, size: int, bs: set[uint8]): int =
   for i in start ..< size:
     if uint8(s[i]) in bs:
@@ -1007,10 +1022,6 @@ suite "a required string over the pair scan":
     result.requiredLit = RequiredLiteral()
     result.lineLit = RequiredLiteral()
 
-  proc firstFrom(s: string, r: Regex, start: int): (bool, Span) =
-    let m = search(s, r, start)
-    (m.found, (if m.found: m.matchSpan else: Span()))
-
   const patterns = ["\\w+TODO", "\\w*: \\w", "\\d*abab", "\\w+ != nil", "x?\\t\\t "]
 
   test "each pattern reads a string":
@@ -1109,10 +1120,6 @@ suite "a leading string over the pair scan":
     result = r
     result.leadLit = RequiredLiteral()
 
-  proc firstFrom(s: string, r: Regex, start: int): (bool, Span) =
-    let m = search(s, r, start)
-    (m.found, (if m.found: m.matchSpan else: Span()))
-
   test "which patterns read a leading string":
     check re("todo:").leadLit.str == "todo:"
     check re("\\bproc\\b").leadLit.str == "proc"
@@ -1155,12 +1162,8 @@ suite "a required byte's chain":
     result = r
     result.regionChain = nil
 
-  proc firstFrom(s: string, r: Regex, start: int): (bool, Span) =
-    let m = search(s, r, start)
-    (m.found, (if m.found: m.matchSpan else: Span()))
-
   proc shape(pattern: string): string =
-    let ch = re(pattern).regionChain
+    let ch = withRegion(re(pattern)).regionChain
     if ch == nil:
       "nil"
     else:
@@ -1180,7 +1183,17 @@ suite "a required byte's chain":
     check shape("\\w+_\\w+\\(") == "nil" # _ is in \w, before the byte too
     check shape("\\w+(?=\\()") == "nil" # the byte is in a look-ahead
     check shape("[A-Za-z_][A-Za-z0-9_]*\\s*=") == "nil" # only parts that may be empty
-    check shape("(?i)ab=") == "nil"
+    # Under (?i) a leaf reads as its case closure, and a character past ASCII
+    # (ſ, K) ends the chain's reading at its floor (notes/GREP_WORKLOAD.md
+    # §3.24).
+    check shape("(?i)ab=") == "2 complete"
+    check shape("(?i)[a-z_]\\(") == "1 complete"
+    check shape("(?i:\\w+)\\s*=") == "2 complete"
+    check shape("(?i)foo\\(") == "3 complete" # letters of the string before (
+    check shape("(?i)[a-zß]\\(") == "nil" # ß consumes "ss"
+    check shape("(?i)[[:alpha:]]+=") == "nil" # a predicate under (?i)
+    check shape("(?i)é\\(") == "nil" # no byte: é comes first
+    check shape("(?i)[^a]+=") == "nil" # = is in [^a], before the byte too
     check shape("proc ") == "nil" # nothing before the byte
     # An empty iteration ends the count: nested counts never multiply.
     check shape("(?:(?:(?:(?:)){1000}){1000}){1000}\\w=") == shape("\\w=")
@@ -1211,6 +1224,8 @@ suite "a required byte's chain":
     ]
     for pattern in patterns:
       for flags in [{}, {rfLineMode}]:
+        # As ``re`` builds it: none of these loses its chain to the prefix
+        # gate.
         let fast = re(pattern, flags)
         check fast.regionChain != nil
         let slow = withoutChain(fast)
@@ -1227,6 +1242,160 @@ suite "a required byte's chain":
             )
           for start in 0 .. s.len:
             check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+
+suite "a required byte under (?i)":
+  # A literal no other character folds to is still compared byte for byte
+  # under (?i), so it is a required byte with a region and a chain before it
+  # (notes/GREP_WORKLOAD.md §3.24); the same ``Regex`` without the byte is
+  # the reference.
+  proc withoutByte(r: Regex): Regex =
+    result = r
+    result.requiredByte = RequiredByteInfo(valid: false)
+    result.regionChain = nil
+
+  test "CaselessAscii is the ASCII no other character stands for":
+    for c in 0 .. 127:
+      check (uint8(c) in CaselessAscii) == (FoldedLeadBytes[c] == {uint8(c)})
+
+  test "which patterns take a byte and a region":
+    for pattern in ["(?i)[a-z_]\\(", "(?i:[a-z_])\\(", "(?i)\\w+\\s*="]:
+      let r = re(pattern)
+      check r.requiredByte.valid
+      check r.requiredByte.regionOk
+    # A region that reads no leaf under folding is never dropped, prefix or
+    # not, and a fold after the byte is not read.
+    for pattern in [
+      "[tT][oO][dD][oO]:",
+      "[ab]\\s+x?=",
+      "[jq]ux\\w*=",
+      "[kq]u\\w*\\(",
+      "[tT][oO][dD][oO]:(?i:z)",
+      "[tT][oO][dD][oO]:(?i:\\w)",
+      # (?I) alone folds nothing ([regionFolds]).
+      "(?I)[tT][oO][dD][oO]:",
+      "(?I)[ab]\\s+x?=",
+      "(?I)[jq]ux\\w*=",
+    ]:
+      let r = re(pattern)
+      check r.requiredByte.regionOk
+      check r.regionChain != nil
+    # One that does is dropped only where the scan reads a prefix (the block
+    # scan with runs) rarer than the byte.  On every build:
+    for pattern in [
+      "(?i)foo\\(", "(?i)import ", "(?i)todo:", "[tT][oO][dD][oO](?i::)",
+      "[ab](?i:\\s+)x?=", "[jq]ux(?i:[a-z])*=",
+    ]:
+      let r = re(pattern)
+      check r.requiredByte.valid
+      check r.requiredByte.regionOk == withRegion(r).requiredByte.regionOk or
+        r.prefixScan != nil and r.leadScan.runs > 0
+      if not r.requiredByte.regionOk:
+        check r.regionChain == nil
+    when BlockScan:
+      # [matchPrefix] builds no prefix without the block scan.  The shapes
+      # below are the ones it builds where buckets are on.
+      if shuffleWidth() > 0:
+        # Under a prefix scan the region is dropped, the byte kept.
+        for pattern in ["(?i)foo\\(", "(?i)import ", "[tT][oO][dD][oO](?i::)"]:
+          let r = re(pattern)
+          check r.prefixScan != nil
+          check not r.requiredByte.regionOk
+          check withRegion(r).requiredByte.regionOk
+        # A prefix no rarer than the byte leaves the region and chain on: a
+        # common lead set and a space.
+        let common = re("[ab](?i:\\s+)x?=")
+        check common.prefixScan != nil
+        check common.leadScan.runs > 0
+        check common.requiredByte.regionOk
+        check common.regionChain != nil
+        # A prefix the scan does not read (a rare pair, no buckets: the pair
+        # cursors run) leaves the region on.
+        let unread = re("[jq]ux(?i:[a-z])*=")
+        check unread.prefixScan != nil
+        check unread.leadScan.runs == 0
+        check unread.requiredByte.regionOk
+    else:
+      check re("(?i)foo\\(").prefixScan == nil
+    # (?I) alone folds nothing: its leaves read as without it.
+    check withRegion(re("(?I)[a-z]+=")).requiredByte.regionOk
+    for pattern in ["[a-z]+=", "\\w+\\s*=", "x[a-z]=", "[a-z]é=", "é="]:
+      let r = withRegion(re("(?I)" & pattern))
+      let plain = withRegion(re(pattern))
+      check r.requiredByte.regionOk == plain.requiredByte.regionOk
+      check r.requiredByte.prefix == plain.requiredByte.prefix
+      check (r.regionChain != nil) == (plain.regionChain != nil)
+    # A letter, or a string that begins past ASCII, is no byte.
+    for pattern in ["(?i)ab", "(?i)ß\\(", "(?i)é=", "(?i)k"]:
+      check not re(pattern).requiredByte.valid
+    # A leaf that may consume ASCII past its case closure keeps the byte but
+    # gives no region.
+    for pattern in ["(?i)[a-zß]\\(", "(?i)ß?\\(", "(?i)[[:alpha:]]=", "(?i)\\p{L}="]:
+      let r = withRegion(re(pattern))
+      check r.requiredByte.valid
+      check not r.requiredByte.regionOk
+    # The fold equivalents and the overlong forms of the byte.
+    let r = re("(?i)[a-z_]+\\(")
+    check search("\xC5\xBF(", r).matchSpan == Span(a: 0, b: 3)
+    check search("x\xE2\x84\xAA(", r).matchSpan == Span(a: 0, b: 5)
+    check not search("ab\xC0\xA8", r).found
+    check search("ab\xC0\xA8a(", r).matchSpan == Span(a: 4, b: 6)
+    check search("\xC3\x9F(", re("(?i)ss\\(")).matchSpan == Span(a: 0, b: 3)
+
+  test "agree with the search without the byte":
+    var r = initRand(20261203)
+    # Each with a piece it matches, mixed in with the rest so that real
+    # matches stand next to the fold characters.
+    const patterns = [
+      ("(?i)[a-z_]\\(", "a("),
+      ("(?i)[a-z_]+\\(", "a("),
+      ("(?i)\\w+\\s*=", "a ="),
+      ("(?i)foo\\(", "foo("),
+      ("(?i)ss\\(", "ss("),
+      ("(?i)(\\w+\\s+){2}k\\(", "a b k("),
+      ("(?i:[a-z]+)_s", "a_s"),
+      ("(?iI)[a-z]+k=", "ak="),
+      ("(?i)[ab]\\s+x?=", "b ="),
+      ("(?i)[^a]+=", "x="),
+      ("(?i)\\bst=", " st="),
+      ("(?i)[sk]{2}\\(", "sk("),
+      ("(?i)x(?-i:[a-z]+)=", "xa="),
+      ("(?I)[a-z]+=", "a="),
+      ("(?I)x[a-z]=", "xa="),
+      ("(?i)import ", "import "),
+      ("(?i)todo:", "todo:"),
+      ("[tT][oO][dD][oO](?i::)", "todo:"),
+      ("[ab](?i:\\s+)x?=", "b ="),
+      ("[tT][oO][dD][oO]:(?i:z)", "todo:z"),
+    ]
+    for (pattern, hit) in patterns:
+      for flags in [{}, {rfLineMode}]:
+        # As ``re`` builds it, its region perhaps dropped, and with the region
+        # the byte allows.
+        let built = re(pattern, flags)
+        let fast = withRegion(built)
+        check fast.requiredByte.regionOk
+        let slow = withoutByte(fast)
+        var hits = 0
+        for round in 0 ..< 200:
+          var s = ""
+          let size = r.rand(60)
+          while s.len < size:
+            s.add sample(
+              r,
+              [
+                hit, "a", "fo", "S", "k", "K", "ss", " ", "\t", "=", "(", "_", "\n",
+                "x", "o", "t", "O", "oo", "todo", ":", "z", "\xC5\xBFt", "\xC5\xBF",
+                "\xE2\x84\xAA", "\xC3\x9F", "\xEF\xAC\x86", "\xC0\xA8", "\xC1\xA1",
+                "\xE0", "\xF0", "\x80",
+              ],
+            )
+          for start in 0 .. s.len:
+            let want = firstFrom(s, slow, start)
+            check firstFrom(s, fast, start) == want
+            check firstFrom(s, built, start) == want
+            if want[0]:
+              inc hits
+        check hits > 0
 
 suite "a class past ASCII":
   # A class leads with its members' lead bytes and those of their overlong

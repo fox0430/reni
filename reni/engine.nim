@@ -6437,9 +6437,10 @@ proc searchImplInto*(
     noteScratchUsage(ctx)
     return
   # Quick reject: if the pattern requires a specific byte, check its presence.
-  # ``extractRequiredByte`` only ever yields an ASCII byte of a case-sensitive
-  # literal, and such a literal is compared byte for byte, so the byte has to
-  # occur literally for any match to exist.
+  # ``extractRequiredByte`` only ever yields an ASCII byte of a literal
+  # compared byte for byte: a case-sensitive one, or under ``(?i)`` one no
+  # other character folds to.  So the byte has to occur literally for any
+  # match to exist.
   # Split scalars; the set is wide.
   let rbValid = regex.requiredByte.valid
   let rbByte = regex.requiredByte.byte
@@ -6508,9 +6509,10 @@ proc searchBackwardImplInto*(
     noteScratchUsage(ctx)
     return
   # Quick reject: if the pattern requires a specific byte, check its presence.
-  # ``extractRequiredByte`` only ever yields an ASCII byte of a case-sensitive
-  # literal, and such a literal is compared byte for byte, so the byte has to
-  # occur literally for any match to exist.
+  # ``extractRequiredByte`` only ever yields an ASCII byte of a literal
+  # compared byte for byte: a case-sensitive one, or under ``(?i)`` one no
+  # other character folds to.  So the byte has to occur literally for any
+  # match to exist.
   if regex.requiredByte.valid and indexOfByte(subject, 0, regex.requiredByte.byte) < 0:
     noteScratchUsage(ctx)
     return

@@ -2471,61 +2471,163 @@ type RegionStep = enum
   rsFound ## required byte found
   rsRefuse ## unstated leaf; region stays off
 
+func folds(flags: RegexFlags): bool {.inline.} =
+  (flags * {rfIgnoreCase, rfIgnoreCaseAscii}).card != 0
+
+func regionFolds(flags: RegexFlags): bool {.inline.} =
+  ## Whether the region and its chain read a leaf as folding: under
+  ## ``rfIgnoreCase``, as [requiredRune] does.  ``(?I)`` alone compares byte
+  ## for byte ([caseInsensitiveMatch]).
+  rfIgnoreCase in flags
+
+proc foldedLeadBytes(cp: int32): set[uint8] =
+  ## The lead bytes of every subject character that can stand where the
+  ## ASCII ``cp`` stands under ``(?i)``: its simple-fold variants (``ſ`` for
+  ## ``s``, ``K`` for ``k``), and every character whose multi-character fold
+  ## holds it (``ß`` for ``s``, ``ﬁ`` for ``i``), which [stringAdvance]
+  ## matches against a run of pattern characters at once.  A non-ASCII one
+  ## counts in its overlong forms too ([readLeadBytes]), which the decode
+  ## reads as it.  Taken from the tables the matcher reads, so it cannot
+  ## drift from them.
+  for v in caseFoldVariants(Rune(cp)):
+    if int32(v) < 0x80:
+      result.incl uint8(v)
+    else:
+      result.incl readLeadBytes(int32(v))
+  result.incl uint8(cp)
+  for f in MultiCharFolds:
+    for j in 0 ..< f.len:
+      if caseInsensitiveMatch(Rune(f.expansion[j]), Rune(cp), {rfIgnoreCase}):
+        result.incl readLeadBytes(f.source)
+
+const FoldedLeadBytes = block:
+  ## [foldedLeadBytes] for every ASCII character, worked out once.
+  var t: array[128, set[uint8]]
+  for c in 0 .. 127:
+    t[c] = foldedLeadBytes(int32(c))
+  t
+
+proc regionAccept(node: Node, flags: RegexFlags, s: var AcceptSet): bool =
+  ## [leafAccept] for the required-byte region and its chain, which read
+  ## ``ascii`` as every one-byte character the leaf may consume and
+  ## ``nonAscii`` only as whether it may consume more: under case folding
+  ## too.  There ``ascii`` widens to the case closure (a superset, which
+  ## moves the region left and rules out less), and a character past ASCII
+  ## (ſ, K, ß for ``ss``) to every high byte, at which the chain answers its
+  ## floor.  What may consume ASCII past its own closure refuses: a literal
+  ## past ASCII (ß consumes ``ss``), and a class [leafLeadBytes] gives up on
+  ## (a member past ASCII, a predicate).  Callers pass literals, classes and
+  ## types: a string's letters are read through [stringRequiredAt].
+  if not flags.regionFolds:
+    # [leafAccept] refuses ``(?I)`` too, which alone folds nothing.
+    return leafAccept(node, flags - {rfIgnoreCaseAscii}, s)
+  case node.kind
+  of nkCharType:
+    # A type reads no fold.
+    leafAccept(node, flags - {rfIgnoreCase, rfIgnoreCaseAscii}, s)
+  of nkLiteral, nkEscapedLiteral:
+    let cp =
+      if node.kind == nkLiteral:
+        int32(node.rune)
+      else:
+        int32(node.escapedRune)
+    if cp >= 0x80:
+      return false
+    let bs = FoldedLeadBytes[cp]
+    s = AcceptSet(ascii: bs * AllAsciiBytes)
+    if bs - AllAsciiBytes != {}:
+      s.nonAscii = {naOther}
+    true
+  of nkCharClass:
+    let bs = leafLeadBytes(node, flags)
+    if bs == {}:
+      return false
+    s = AcceptSet(ascii: bs * AllAsciiBytes)
+    if bs - AllAsciiBytes != {}:
+      s.nonAscii = {naOther}
+    true
+  else:
+    false
+
 proc addAccept(s: var set[uint8], a: AcceptSet) =
   s = s + a.ascii
   if a.nonAscii != {}:
     # Over-approximation only moves the region left.
     s = s + {0x80'u8 .. 0xFF'u8}
 
-proc addRune(s: var set[uint8], cp: int32) =
-  if cp < 128:
+proc addRune(s: var set[uint8], cp: int32, flags: RegexFlags): bool =
+  ## Add the bytes a literal ``cp`` may consume; false where they cannot be
+  ## stated ([regionAccept]).
+  if flags.regionFolds:
+    if cp >= 0x80:
+      return false
+    let bs = FoldedLeadBytes[cp]
+    s = s + bs * AllAsciiBytes
+    if bs - AllAsciiBytes != {}:
+      s = s + {0x80'u8 .. 0xFF'u8}
+  elif cp < 128:
     s.incl uint8(cp)
   else:
     s = s + {0x80'u8 .. 0xFF'u8}
+  true
 
-proc consumable(node: Node, flags: RegexFlags, s: var set[uint8]): bool =
-  ## Every byte ``node`` can consume; false where a leaf cannot be stated exactly.
+proc consumable(
+    node: Node, flags: RegexFlags, s: var set[uint8], folded: var bool
+): bool =
+  ## A superset of the bytes ``node`` can consume, exact but for case folding
+  ## ([regionAccept]); false where a leaf cannot be stated.  ``folded`` is
+  ## set where a leaf is read as folding ([regionFolds]: not under ``(?I)``
+  ## alone).
   if node == nil:
     return false
   case node.kind
   of nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp:
     true # zero-width
   of nkLiteral:
-    addRune(s, int32(node.rune))
-    true
+    folded = folded or flags.regionFolds
+    addRune(s, int32(node.rune), flags)
   of nkEscapedLiteral:
-    addRune(s, int32(node.escapedRune))
-    true
+    folded = folded or flags.regionFolds
+    addRune(s, int32(node.escapedRune), flags)
   of nkString:
+    folded = folded or flags.regionFolds
     for r in node.runes:
-      addRune(s, int32(r))
+      if not addRune(s, int32(r), flags):
+        return false
     true
   of nkCharClass, nkCharType:
+    folded = folded or flags.regionFolds
     var a: AcceptSet
-    if not leafAccept(node, flags, a):
+    if not regionAccept(node, flags, a):
       return false
     addAccept(s, a)
     true
+  of nkFlagGroup:
+    # One without a body sets the flags for the rest of its concatenation,
+    # which this walk does not carry: refuse.  The parser gives every one a
+    # body today.
+    node.flagBody != nil and
+      consumable(node.flagBody, flags + node.flagsOn - node.flagsOff, s, folded)
   of nkConcat:
     for child in node.children.view:
-      if not consumable(child, flags, s):
+      if not consumable(child, flags, s, folded):
         return false
     true
   of nkAlternation:
     for alt in node.alternatives.view:
-      if not consumable(alt, flags, s):
+      if not consumable(alt, flags, s, folded):
         return false
     true
   of nkGroup:
-    consumable(node.groupBody, flags, s)
+    consumable(node.groupBody, flags, s, folded)
   of nkCapture:
-    consumable(node.captureBody, flags, s)
+    consumable(node.captureBody, flags, s, folded)
   of nkNamedCapture:
-    consumable(node.namedCaptureBody, flags, s)
+    consumable(node.namedCaptureBody, flags, s, folded)
   of nkAtomicGroup:
-    consumable(node.atomicBody, flags, s)
+    consumable(node.atomicBody, flags, s, folded)
   of nkQuantifier:
-    node.quantMax == 0 or consumable(node.quantBody, flags, s)
+    node.quantMax == 0 or consumable(node.quantBody, flags, s, folded)
   else:
     # Anything else states no byte set.
     false
@@ -2536,10 +2638,13 @@ proc regionWalk(
     prefix: var set[uint8],
     found: var uint8,
     path: var seq[int32],
+    folded: var bool,
 ): RegionStep =
   ## Collect bytes before the required byte into ``prefix``; byte in ``found``.
   ## On ``rsFound``, ``path`` holds the index of the child taken at each
   ## concatenation on the way down, innermost first ([chainPath] reads it).
+  ## ``folded`` is set where a leaf, the byte's own included, is read as
+  ## folding ([consumable]).
   if node == nil:
     return rsRefuse
   case node.kind
@@ -2548,7 +2653,7 @@ proc regionWalk(
   of nkLookaround:
     # Positive look-ahead only; its body precedes the byte.
     if node.lookKind == lkAhead and extractRequiredByte(node.lookBody, flags).valid:
-      if regionWalk(node.lookBody, flags, prefix, found, path) == rsFound:
+      if regionWalk(node.lookBody, flags, prefix, found, path, folded) == rsFound:
         rsFound
       else:
         rsRefuse
@@ -2556,20 +2661,37 @@ proc regionWalk(
       rsNone
   of nkLiteral, nkEscapedLiteral, nkString:
     # Extraction source.
+    folded = folded or flags.regionFolds
     let rb = extractRequiredByte(node, flags)
     if not rb.valid:
+      # Under folding a letter is no source, and [extractRequiredByte] looks
+      # past it, as here.
+      if flags.regionFolds and consumable(node, flags, prefix, folded):
+        return rsNone
       return rsRefuse
+    if node.kind == nkString:
+      # Under folding the byte may follow letters of the string.
+      for i in 0 ..< stringRequiredAt(node, flags):
+        discard addRune(prefix, int32(node.runes[i]), flags)
     found = rb.byte
     rsFound
   of nkCharClass, nkCharType:
+    folded = folded or flags.regionFolds
     var a: AcceptSet
-    if not leafAccept(node, flags, a):
+    if not regionAccept(node, flags, a):
       return rsRefuse
     addAccept(prefix, a)
     rsNone
+  of nkFlagGroup:
+    if node.flagBody == nil:
+      rsRefuse # flags for the rest of the concatenation ([consumable])
+    else:
+      regionWalk(
+        node.flagBody, flags + node.flagsOn - node.flagsOff, prefix, found, path, folded
+      )
   of nkConcat:
     for i, child in node.children.view:
-      case regionWalk(child, flags, prefix, found, path)
+      case regionWalk(child, flags, prefix, found, path, folded)
       of rsFound:
         path.add int32(i)
         return rsFound
@@ -2579,49 +2701,56 @@ proc regionWalk(
         discard
     rsNone
   of nkGroup:
-    regionWalk(node.groupBody, flags, prefix, found, path)
+    regionWalk(node.groupBody, flags, prefix, found, path, folded)
   of nkCapture:
-    regionWalk(node.captureBody, flags, prefix, found, path)
+    regionWalk(node.captureBody, flags, prefix, found, path, folded)
   of nkNamedCapture:
-    regionWalk(node.namedCaptureBody, flags, prefix, found, path)
+    regionWalk(node.namedCaptureBody, flags, prefix, found, path, folded)
   of nkAtomicGroup:
-    regionWalk(node.atomicBody, flags, prefix, found, path)
+    regionWalk(node.atomicBody, flags, prefix, found, path, folded)
   of nkQuantifier:
     if node.quantMax != 0 and node.quantMin >= 1:
       # Mandatory: a byte inside is in the first iteration.
-      let step = regionWalk(node.quantBody, flags, prefix, found, path)
+      let step = regionWalk(node.quantBody, flags, prefix, found, path, folded)
       if step != rsNone:
         return step
-      if not consumable(node.quantBody, flags, prefix):
+      if not consumable(node.quantBody, flags, prefix, folded):
         return rsRefuse
       rsNone
     else:
       # Optional: all may precede the byte.
-      if not consumable(node.quantBody, flags, prefix):
+      if not consumable(node.quantBody, flags, prefix, folded):
         return rsRefuse
       rsNone
   of nkAlternation:
     # Never the source; all of it is walk-back.
-    if not consumable(node, flags, prefix):
+    if not consumable(node, flags, prefix, folded):
       return rsRefuse
     rsNone
   else:
     rsRefuse
 
 proc requiredByteRegion(
-    ast: Node, flags: RegexFlags, rb: RequiredByteInfo, path: var seq[int32]
+    ast: Node,
+    flags: RegexFlags,
+    rb: RequiredByteInfo,
+    path: var seq[int32],
+    folded: var bool,
 ): RequiredByteInfo =
-  ## Attach the walk-back set; off under folding or ``\g<...>``.  ``path``:
-  ## [regionWalk]'s, for [regionChainOf].
+  ## Attach the walk-back set; off under ``\g<...>``.  ``path``:
+  ## [regionWalk]'s, for [regionChainOf]; ``folded``: whether the walk read a
+  ## leaf as folding.  [re] drops the region where it did, the scan
+  ## reads a prefix (``leadScan`` has runs), and the prefix is rarer than the
+  ## byte ([RequiredByteInfo.regionOk]).
   result = rb
   if not rb.valid:
     return
-  if (flags * {rfIgnoreCase, rfIgnoreCaseAscii}).card != 0 or hasSubexpCall(ast):
+  if hasSubexpCall(ast):
     return
   var prefix: set[uint8]
   var found = 0'u8
   # Both walks must agree on the byte.
-  if regionWalk(ast, flags, prefix, found, path) == rsFound and found == rb.byte:
+  if regionWalk(ast, flags, prefix, found, path, folded) == rsFound and found == rb.byte:
     result.regionOk = true
     result.prefix = prefix
 
@@ -2652,10 +2781,11 @@ proc chainLeft(node: Node, flags: RegexFlags, ch: RegionChain): bool =
     return false
   case node.kind
   of nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType:
-    # A literal only under a repeat that may skip it: the first one a match
-    # must consume is where the required byte comes from.
+    # A literal only under a repeat that may skip it, or under folding a
+    # letter, which is never the source: the first one a match must consume
+    # otherwise is where the required byte comes from.
     var a: AcceptSet
-    if not leafAccept(node, flags, a):
+    if not regionAccept(node, flags, a):
       return false
     chainPush(ch, a.ascii, 1, 1)
   of nkConcat:
@@ -2671,13 +2801,16 @@ proc chainLeft(node: Node, flags: RegexFlags, ch: RegionChain): bool =
     chainLeft(node.namedCaptureBody, flags, ch)
   of nkAtomicGroup:
     chainLeft(node.atomicBody, flags, ch)
+  of nkFlagGroup:
+    node.flagBody == nil or
+      chainLeft(node.flagBody, flags + node.flagsOn - node.flagsOff, ch)
   of nkQuantifier:
     let body = node.quantBody
     if body == nil:
       return false
     if body.kind in {nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}:
       var a: AcceptSet
-      if not leafAccept(body, flags, a):
+      if not regionAccept(body, flags, a):
         return false
       return chainPush(ch, a.ascii, node.quantMin, node.quantMax)
     if node.quantMin < 1:
@@ -2703,8 +2836,18 @@ proc chainPath(
   ## what stands before it on the way out.  ``going``: the chain may still
   ## grow leftwards.
   case node.kind
-  of nkLiteral, nkEscapedLiteral, nkString:
+  of nkLiteral, nkEscapedLiteral:
     (true, true)
+  of nkString:
+    # Under folding the byte may follow letters of the string, each one
+    # byte of its case closure or a character past ASCII ([regionAccept]).
+    var going = true
+    var i = stringRequiredAt(node, flags) - 1
+    while going and i >= 0:
+      let bs = FoldedLeadBytes[int32(node.runes[i])] * AllAsciiBytes
+      going = chainPush(ch, bs, 1, 1)
+      dec i
+    (true, going)
   of nkConcat:
     # Read from the end: the walk added the outermost index last.
     let k = path.len - 1 - depth
@@ -2727,6 +2870,12 @@ proc chainPath(
     chainPath(node.namedCaptureBody, flags, ch, path, depth)
   of nkAtomicGroup:
     chainPath(node.atomicBody, flags, ch, path, depth)
+  of nkFlagGroup:
+    if node.flagBody == nil:
+      # Never on the path: [regionWalk] refuses one without a body.
+      (false, false)
+    else:
+      chainPath(node.flagBody, flags + node.flagsOn - node.flagsOff, ch, path, depth)
   of nkQuantifier:
     # The byte is in the first iteration: nothing of the repeat before it.
     if node.quantMin >= 1 and node.quantMax != 0:
@@ -2758,33 +2907,6 @@ proc regionChainOf(
   if not found or ch.len == 0:
     return nil
   ch
-
-proc foldedLeadBytes(cp: int32): set[uint8] =
-  ## The lead bytes of every subject character that can stand where the
-  ## ASCII ``cp`` stands under ``(?i)``: its simple-fold variants (``ſ`` for
-  ## ``s``, ``K`` for ``k``), and every character whose multi-character fold
-  ## holds it (``ß`` for ``s``, ``ﬁ`` for ``i``), which [stringAdvance]
-  ## matches against a run of pattern characters at once.  A non-ASCII one
-  ## counts in its overlong forms too ([readLeadBytes]), which the decode
-  ## reads as it.  Taken from the tables the matcher reads, so it cannot
-  ## drift from them.
-  for v in caseFoldVariants(Rune(cp)):
-    if int32(v) < 0x80:
-      result.incl uint8(v)
-    else:
-      result.incl readLeadBytes(int32(v))
-  result.incl uint8(cp)
-  for f in MultiCharFolds:
-    for j in 0 ..< f.len:
-      if caseInsensitiveMatch(Rune(f.expansion[j]), Rune(cp), {rfIgnoreCase}):
-        result.incl readLeadBytes(f.source)
-
-const FoldedLeadBytes = block:
-  ## [foldedLeadBytes] for every ASCII character, worked out once.
-  var t: array[128, set[uint8]]
-  for c in 0 .. 127:
-    t[c] = foldedLeadBytes(int32(c))
-  t
 
 type FoldFollow = object
   ## The bytes after ``lead`` in the characters past ASCII that may stand
@@ -3018,9 +3140,6 @@ proc leadSetScan(fc: FirstCharInfo, prefix: PrefixScan): ByteSetScan =
           doAssert result.runs != 0
   elif fc.kind == fcByteSet and not fc.pairOk and hintWeight(fc) <= LeadScanWeight:
     result = initByteSetScan(fc.bytes)
-
-func folds(flags: RegexFlags): bool {.inline.} =
-  (flags * {rfIgnoreCase, rfIgnoreCaseAscii}).card != 0
 
 type
   ReqSet = object
@@ -5620,8 +5739,9 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # bytes are then some of these.
   let firstConsumed = consumedFirst.kind in {fcByte, fcByteSet}
   var regionPath: seq[int32]
-  let requiredByte = requiredByteRegion(
-    ast, finalFlags, extractRequiredByte(ast, finalFlags), regionPath
+  var regionFolded = false
+  var requiredByte = requiredByteRegion(
+    ast, finalFlags, extractRequiredByte(ast, finalFlags), regionPath, regionFolded
   )
   var prefixBranched = false
   var prefix = matchPrefix(ast, finalFlags, firstChar, prefixBranched)
@@ -5657,6 +5777,31 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # ``(?i)select`` kept runs that took 102, 176, 235 and 113 ms where the
   # prefix takes 49, 129, 77 and 59.
   let lineRun = lineRun(ast, finalFlags, lineLit, prefix, prefixLines, prefixBranched)
+  let leadScan = leadSetScan(firstChar, prefix)
+  if regionFolded and prefix != nil and leadScan.runs > 0 and requiredByte.regionOk and
+      scanRate(prefix) < weightShare({requiredByte.byte}):
+    # Three conditions.  The region read a leaf under a fold flag: the prefix
+    # scan reads a block at a time, where the region stops at every
+    # occurrence of its byte, which in source text is often common
+    # punctuation ``ByteWeight`` cannot tell from a rare byte.  Over the GREP
+    # corpus ``(?i)import `` took 499 ms by its space and 65 by the prefix,
+    # ``(?i)foo\(`` 114 and 55 (notes/GREP_WORKLOAD.md §3.24).  The byte
+    # still rules out a subject.  A region that reads no folding leaf is never
+    # dropped: so dropped, ``[tT][oO][dD][oO]:`` took 51 ms over the corpus
+    # against 93, but over ``todo `` repeated and one ``todo:`` at the end
+    # 12.5 ms against 0.015.  A fold only after the byte (``[tT][oO][dD][oO]:(?i:z)``) is not read.
+    #
+    # The scan reads the prefix: [searchScan] reads it only with
+    # ``leadScan.runs``; without, as for ``[jq]ux(?i:[a-z])*=`` (a rare pair,
+    # no buckets), the pair cursors run and the region keeps its skip.
+    #
+    # The prefix is rarer than the byte: otherwise the region and its chain
+    # stay, as for ``[ab](?i:\s+)x?=``.  Dropped by the first two alone,
+    # ``[ab]\s+x?=`` (prefix 0.0072, ``=`` 0.0019) took 110 ms over the corpus
+    # against 143, but over lines each with an ``=`` and many ``a``/``b``
+    # words 16 ms against 0.22.
+    requiredByte.regionOk = false
+    requiredByte.prefix = {}
   let leadAnchors = leadAnchorSet(ast, finalFlags)
   let semiEnd = semiEndAnchored(ast)
   let literalScan = hasLiteralPrefix(ast, finalFlags)
@@ -5700,7 +5845,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     leadAnchors = leadAnchors,
     leadRepeat = leadRepeat,
     leadBehind = leadBehindLiteral(ast, finalFlags),
-    leadScan = leadSetScan(firstChar, prefix),
+    leadScan = leadScan,
     prefixScan = prefix,
     prefixLines = prefixLines,
     lineTail = lineTail,

@@ -1110,6 +1110,10 @@ type
     byte*: uint8
     regionOk*: bool
       ## Whether ``prefix`` may bound the scan by an occurrence of ``byte``.
+      ## Off where the compiler cannot state ``prefix``, and where ``re``
+      ## gates it: the walk read a leaf under a fold flag, the scan reads a
+      ## prefix (``leadScan`` has runs), and that prefix is rarer than
+      ## ``byte``.
     prefix*: set[uint8]
       ## Bytes consumable before ``byte``; a superset moves the bound left,
       ## a missing byte is unsound.
@@ -2861,30 +2865,54 @@ proc hasLiteralPrefix*(node: Node, flags: RegexFlags): bool =
   else:
     false
 
+const CaselessAscii =
+  {0'u8 .. 0x7F'u8} - {uint8('A') .. uint8('Z')} - {uint8('a') .. uint8('z')}
+  ## The ASCII characters no other character folds to, nor any
+  ## multi-character fold holds: under ``(?i)`` such a literal is still
+  ## compared byte for byte, its overlong forms matching it no more than
+  ## without the flag.  ``test_byte_scan`` holds it to the fold tables.
+
+proc requiredRune(cp: int32, flags: RegexFlags): bool {.inline.} =
+  ## Whether a literal ``cp`` under ``flags`` stands for its own byte only.
+  cp < 128 and (rfIgnoreCase notin flags or uint8(cp) in CaselessAscii)
+
+proc stringRequiredAt*(node: Node, flags: RegexFlags): int =
+  ## Where in the string ``node`` the byte [extractRequiredByte] takes stands,
+  ## or -1.  Its first character, unless folding makes that a letter; then
+  ## the first one [requiredRune] takes, where every character before it is
+  ## ASCII ([regionWalk] and [chainPath] read those as its prefix).
+  for i, r in node.runes:
+    let cp = int32(r)
+    if requiredRune(cp, flags):
+      return i
+    if rfIgnoreCase notin flags or cp >= 128:
+      return -1
+  -1
+
 proc extractRequiredByte*(node: Node, flags: RegexFlags): RequiredByteInfo =
   ## Extract a byte that must appear somewhere in any successful match.
-  ## Used to quickly reject subjects that cannot possibly match.
+  ## Used to quickly reject subjects that cannot possibly match.  Under
+  ## ``(?i)`` only a literal no other character folds to ([CaselessAscii]).
   ## Runs after ``normaliseInvertedRanges``, so ``quantMin`` reads as written.
   if node == nil:
     return RequiredByteInfo(valid: false)
   case node.kind
   of nkLiteral:
     let cp = int32(node.rune)
-    if cp < 128 and rfIgnoreCase notin flags:
+    if requiredRune(cp, flags):
       RequiredByteInfo(valid: true, byte: uint8(cp))
     else:
       RequiredByteInfo(valid: false)
   of nkEscapedLiteral:
     let cp = int32(node.escapedRune)
-    if cp < 128 and rfIgnoreCase notin flags:
+    if requiredRune(cp, flags):
       RequiredByteInfo(valid: true, byte: uint8(cp))
     else:
       RequiredByteInfo(valid: false)
   of nkString:
-    if node.runes.len > 0 and rfIgnoreCase notin flags:
-      let cp = int32(node.runes[0])
-      if cp < 128:
-        return RequiredByteInfo(valid: true, byte: uint8(cp))
+    let i = stringRequiredAt(node, flags)
+    if i >= 0:
+      return RequiredByteInfo(valid: true, byte: uint8(int32(node.runes[i])))
     RequiredByteInfo(valid: false)
   of nkConcat:
     # A look-ahead's byte sits where the search already stands; keep it as fallback.
