@@ -984,9 +984,18 @@ suite "required-byte region":
     check all("b=c", "[^a]+=") == @["b="]
     check all("ab=c a\xC3\xA9==", "[^a]+=") == @["b=", "\xC3\xA9=="]
 
-  test "case folding takes the byte itself off, region and all":
-    check not region("(?i)\\w+=").valid
-    check not region("\\w+=", {rfIgnoreCase}).valid
+  test "under case folding a byte no other character folds to stays":
+    # Compared byte for byte still, so the byte and its region stand; a
+    # letter is no byte (notes/GREP_WORKLOAD.md §3.24).
+    for (p, flags) in [("(?i)\\w+=", RegexFlags({})), ("\\w+=", {rfIgnoreCase})]:
+      let r = re(p, flags).requiredByte
+      check r.valid and r.regionOk
+      check r.byte == uint8('=')
+    check all("a=b K= \xE2\x84\xAA=", "(?i)[a-z]+=") == @["a=", "K=", "\xE2\x84\xAA="]
+    check not region("(?i)\\w+k").valid
+    check not region("\\w+k", {rfIgnoreCase}).valid
+    # A leaf that may consume ASCII past its case closure gives no region.
+    check not region("(?i)[\\w\xC3\x9F]+=").regionOk
 
   test "a zero-width node between the start and the byte is walked past":
     check region("\\w+\\K=").regionOk
