@@ -689,16 +689,32 @@ proc findRequired(
 ): int {.inline.} =
   ## Index of the first occurrence of ``lit`` at or after ``start``, or -1.
   ## ``scan`` is ``lit.set`` laid out ([Regex.requiredScan]).
-  if lit.kind == rlString:
+  case lit.kind
+  of rlString:
     findString(s, lit, start)
+  of rlFoldString:
+    findFoldNeedle(
+      cast[ptr UncheckedArray[char]](unsafeAddr s[0]),
+      start,
+      s.len,
+      lit.str,
+      lit.mask,
+      lit.at,
+      lit.at2,
+    )
   else:
     indexOfAnyByte(s, start, lit.set, scan)
 
 proc requiredAt(s: string, lit: RequiredLiteral, p: int): bool {.inline.} =
   ## Whether ``lit`` occurs at ``p``.
-  if lit.kind == rlString:
+  case lit.kind
+  of rlString:
     p + lit.str.len <= s.len and
       equalMem(unsafeAddr s[p], unsafeAddr lit.str[0], lit.str.len)
+  of rlFoldString:
+    foldNeedleAt(
+      cast[ptr UncheckedArray[char]](unsafeAddr s[0]), s.len, p, lit.str, lit.mask
+    )
   else:
     p < s.len and uint8(s[p]) in lit.set
 

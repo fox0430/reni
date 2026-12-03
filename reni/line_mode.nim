@@ -778,7 +778,8 @@ proc stretchCandidate(s: string, regex: Regex, p, last: int, hitA, hitB: var int
         -1
       else:
         indexOfAnyByte(view, p, regex.lineLit.set, regex.lineScan)
-  of rlNone:
+  of rlNone, rlFoldString:
+    # [lineLiteral] never takes a fold string.
     discard
   if regex.requiredByte.valid:
     return indexOfByte(view, p, regex.requiredByte.byte)
