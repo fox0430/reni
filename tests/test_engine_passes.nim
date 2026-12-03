@@ -353,8 +353,8 @@ suite "leadRun scan skip":
     # The parser wraps what follows an isolated ``(?i)`` in a flag group.
     check skips("(?i)\\s+todo")
     check skips("(?i:\\s+todo)")
-    # Leads, but the greedy path over a ``(?i)`` class records no run end
-    # yet (the multi-way ``startGreedy``), so nothing is skipped there.
+    # Leads; the multi-way greedy path records its run end when the deepest
+    # choice comes back (long runs below).
     check skips("(?i)[a-z]*=")
     check all("aaa bbb=", "(?i)\\w+=") == @["bbb="]
     # The flags reach the leaves: folding still refuses a leading leaf.
@@ -414,10 +414,19 @@ suite "leadRun scan skip":
     check not search(blank, re("(?i)^\\s*the\\w*(?:ab|cd)")).found
     let lone = "d" & "\n".repeat(20_000)
     check not search(lone, re("(?i)\\s+todo")).found
-    # A possessive run under folding is skipped unless its body can fold to
-    # more than one character.
+    # A run under folding, possessive or greedy, is skipped, including a
+    # class holding a multi-character fold source with its expansion's first
+    # character (``\w`` holds ß and s).  A class lacking that character
+    # (``[ßx]``, [classExpansionHeadless]) or a multi-character literal fold
+    # (``(?i)ß+``) is not.  A greedy ``(?i)`` class runs through the
+    # multi-way greedy path.
     let run = "a".repeat(50_000) & " =b"
     for (p, f) in [
+      ("(?i)[a-z]+=", {}),
+      ("[a-z]+=", {rfIgnoreCase}),
+      ("[a-z]+=", {rfSmartCase}),
+      ("[\\w]+=", {rfIgnoreCase}),
+      ("(?i)(?:[a-z]+\\s+){2,}=", {}),
       ("[a-z]++=", {rfIgnoreCase}),
       ("a++b", {rfIgnoreCase}),
       ("[0-9]++x", {rfIgnoreCase}),
@@ -429,6 +438,18 @@ suite "leadRun scan skip":
       ("[\\p{L}]++=", {rfIgnoreCase}),
     ]:
       check not search(run, re(p, f)).found
+    let digits = "1".repeat(50_000) & " xb"
+    check not search(digits, re("[0-9]+x", {rfIgnoreCase})).found
+    let hit = "a".repeat(50_000) & " b="
+    check search(hit, re("(?i)[a-z]+=")).boundaries[0] == Span(a: 50_001, b: 50_003)
+    check search(hit, re("(?i)[a-z]*=")).boundaries[0] == Span(a: 50_001, b: 50_003)
+    # The lead repeat visited again by an outer one: the run end is the
+    # first visit's.
+    let words = "ab " & "a".repeat(50_000) & "= ef gh ="
+    check search(words, re("(?i)(?:[a-z]+\\s+){2,}=")).boundaries[0] ==
+      Span(a: 50_005, b: 50_012)
+    # ``*`` may be empty: the lone ``=`` matches.
+    check search(run, re("(?i)[a-z]*=")).boundaries[0] == Span(a: 50_001, b: 50_002)
     let tail = "\n".repeat(20_000) & "Nul"
     check not search(tail, re("(?i:\\s*\\b(Empty|False|Nothing|Null|True)\\b)")).found
 

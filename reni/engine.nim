@@ -387,6 +387,11 @@ type
       ## ``\b``, ``\B``, ``\<`` and ``\>`` at offset 0.  See
       ## ``line_mode.readCutPrev``.  Neither is read under ``(?W)`` or
       ## ``(?P)``, where rg looks at the byte before, a malformed one.
+    leadRunBody: NodeId
+      ## ``leadRun``'s body, or ``NoNodeId``.  A multi-way body (a bracket
+      ## class under ``(?i)``) runs through ``chQuantGreedy``, which knows its
+      ## body but not its repeat; a single-way one never reaches it.  Last,
+      ## so the hot fields keep their offsets.
 
   CapUndo = object
     ## One group's pre-image.  A nested machine leaves no ``chUndoCapture``
@@ -5413,6 +5418,17 @@ proc runMachine(
           mode = mFail
       of chQuantGreedy:
         rollBackQuant(top)
+        if ctx.choices[top].qcBody == ctx.leadRunBody and ctx.leadRunEnd < 0:
+          # The lead repeat's multi-way leaf body.  Its first visit reaches
+          # its continuation only through this pop.  Each iteration tries the
+          # one-character way first ([runEndShared] admits classes whose
+          # expansion ways take two, such as ``(?i)[a-zß]``), so the deepest
+          # choice of the first visit sits where the one-character walk
+          # ended, and nothing sits above it.  The first such pop is that
+          # visit's deepest, a later visit's never, and its position is the
+          # run end: a start the skip jumps reaches only what the first one
+          # reached.
+          ctx.leadRunEnd = ctx.pos
         ctx.framesLen = ctx.choices[top].qcFramesLen
         let count = ctx.choices[top].qcCount
         let minRep = ctx.choices[top].qcMinRep
@@ -5732,6 +5748,8 @@ proc resetForRegex(
     # Node ids name slots in this tree only; so does the cache keyed on one.
     ctx.seqCacheNode = NoNodeId
     ctx.leadRun = if regex[].leadRun == nil: NoNodeId else: regex[].leadRun.id
+    ctx.leadRunBody =
+      if regex[].leadRun == nil: NoNodeId else: regex[].leadRun.quantBody.id
     # Only single-way leaves qualify; pin the compile-time guarantee.
     assert regex[].leadLeaf == nil or isSingleWayLeaf(ctx, regex[].leadLeaf)
     ctx.leadLeaf = if regex[].leadLeaf == nil: NoNodeId else: regex[].leadLeaf.id
