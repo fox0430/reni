@@ -958,6 +958,10 @@ proc scanData(s: string): ptr UncheckedArray[char] {.inline.} =
   ## empty ``s``.
   cast[ptr UncheckedArray[char]](unsafeAddr s[0])
 
+proc foldData(s: string): ptr UncheckedArray[char] {.inline.} =
+  ## [scanData] for [findRegionFold], which reads nothing of an empty ``s``.
+  cast[ptr UncheckedArray[char]](cstring(s))
+
 proc regionStopHolds(s: string, l: int, prefix: set[uint8]): bool {.inline.} =
   ## Whether walk-back stop ``l`` holds. False inside a character or on a
   ## consumed multi-byte tail; always true on well-formed UTF-8.
@@ -5964,7 +5968,7 @@ template runAttempt(ctx: MatchContext, startPos, searchStart: int, attempt: unty
         if not stepLimitLagged(ctx, attemptSteps, startPos):
           raise
 
-template searchScan() {.dirty.} =
+template searchScan(foldRegion: static bool) {.dirty.} =
   ## The scan over start positions behind ``searchImplInto``, from ``start``
   ## over ``subject``: the whole string, or in line mode one line's view
   ## (``line_mode``).  A match is written into ``m``, in ``subject``'s
@@ -5977,6 +5981,13 @@ template searchScan() {.dirty.} =
   ## where it is expanded: this module's over a ``string``, ``line_mode``'s
   ## over a view.  Helpers made generic over both moved gcc's inlining in
   ## ``runMachine``, +0.46% of the grammars' instructions.
+  ##
+  ## ``foldRegion``: the region starts from ``regex.regionFold`` rather than
+  ## the required byte, which is not ``valid`` then.  A form of its own, so
+  ## that the byte's is the code it was: tested in the loop, the string
+  ## cost every bench item 0.55-1.1% more instructions, gcc's register use in
+  ## ``searchImplInto`` moved (``useRegion`` alone, a branch to -1, a call
+  ## for both, each tried).
   let fc = regex.firstCharInfo
   # A case-sensitive literal prefix is looked for as raw bytes, the way
   # Oniguruma's exact-string optimization does, so every byte offset is a
@@ -5995,10 +6006,14 @@ template searchScan() {.dirty.} =
     # ``onig_search`` resolves the anchors in one if/else chain, and ``\A``
     # wins over ``\Z``: an anchored pattern is only ever tried at ``start``.
     startPos = semiEndScanStart(subject, regex, start)
-  # Bound the loop by the next required byte; off when anchors or literal scan bound it.
+  # Bound the loop by the next required byte, or under ``foldRegion`` the
+  # next caseless string; off when anchors or literal scan bound it.
   let useRegion =
-    rbValid and regex.requiredByte.regionOk and fc.kind != fcAnchorStart and
-    not regex.semiEndAnchored and not byteScan
+    when foldRegion:
+      fc.kind != fcAnchorStart and not regex.semiEndAnchored and not byteScan
+    else:
+      rbValid and regex.requiredByte.regionOk and fc.kind != fcAnchorStart and
+        not regex.semiEndAnchored and not byteScan
   # Copy the set only when used.
   var regionPrefix: set[uint8]
   if useRegion:
@@ -6060,7 +6075,11 @@ template searchScan() {.dirty.} =
       exhausted = true
     if not exhausted and startPos > regionEnd:
       # Walk back over the union, floored at the scan position.
-      var q = indexOfByte(subject, startPos, rbByte)
+      var q =
+        when foldRegion:
+          findRegionFold(foldData(subject), startPos, subject.len, regex)
+        else:
+          indexOfByte(subject, startPos, rbByte)
       var l = q
       if q >= 0 and (when subject is string: regex.regionChain != nil
       else: hasChain):
@@ -6417,27 +6436,12 @@ template searchBackwardScan() {.dirty.} =
       else:
         prevCharHead(subject, startPos)
 
-proc searchImplInto*(
-    ctx: MatchContext,
-    subject: string,
-    regex: Regex,
-    m: var Match,
-    start: int = 0,
-    stepLimit: int = DefaultStepLimit,
-    maxRecursionDepth: int = DefaultMaxRecursionDepth,
-    sameSubject: bool = false,
-    options: MatchOptions = {},
-) =
-  ## In-place variant of ``searchImpl``: writes into ``m``, reusing
-  ## ``ctx``'s buffers and ``m.boundaries``' capacity across calls.
-  ## ``ctx`` must be caller-owned and single-threaded.  ``sameSubject`` is
-  ## for a scan whose next attempt runs over the same string; it is passed
-  ## on to ``resetForRegex``.
-  ##
-  ## The whole subject is one subject here: an ``rfLineMode`` pattern goes to
-  ## [searchLinesInto] instead, and the caller picks.  Routing it from here
-  ## would put a returning call at the top of this proc, which costs the
-  ## benchmark +0.45% of its instructions.
+template searchImplBody(foldRegion: static bool) {.dirty.} =
+  ## The body of [searchImplInto], and under ``foldRegion`` of
+  ## ``fold_scan``'s ``searchFoldInto``, whose region starts from
+  ## ``regex.regionFold`` ([searchScan]).  The callers pick: tested here, a
+  ## branch to a call out of line cost every bench item 0.6% more
+  ## instructions.
   when not defined(release):
     assert rfLineMode notin regex.flags, "searchLinesInto takes a line-mode pattern"
   defer:
@@ -6473,7 +6477,7 @@ proc searchImplInto*(
     ctx, subject, unsafeAddr regex, stepLimit, maxRecursionDepth, sameSubject
   )
   ctx.budgetOrigin = start
-  searchScan()
+  searchScan(foldRegion)
   if findLongest and ctx.flBestMatch.found:
     # ctx.flBestMatch lives on the reusable context.  Copy its
     # boundaries into ``m`` so the next call may overwrite the slot.
@@ -6481,6 +6485,31 @@ proc searchImplInto*(
       m, ctx.flBestMatch.boundaries, ctx.flBestMatch.boundaries.len,
       ctx.flBestMatch.startChar,
     )
+
+proc searchImplInto*(
+    ctx: MatchContext,
+    subject: string,
+    regex: Regex,
+    m: var Match,
+    start: int = 0,
+    stepLimit: int = DefaultStepLimit,
+    maxRecursionDepth: int = DefaultMaxRecursionDepth,
+    sameSubject: bool = false,
+    options: MatchOptions = {},
+) =
+  ## In-place variant of ``searchImpl``: writes into ``m``, reusing
+  ## ``ctx``'s buffers and ``m.boundaries``' capacity across calls.
+  ## ``ctx`` must be caller-owned and single-threaded.  ``sameSubject`` is
+  ## for a scan whose next attempt runs over the same string; it is passed
+  ## on to ``resetForRegex``.
+  ##
+  ## The whole subject is one subject here: an ``rfLineMode`` pattern goes to
+  ## [searchLinesInto] instead, and the caller picks.  Routing it from here
+  ## would put a returning call at the top of this proc, which costs the
+  ## benchmark +0.45% of its instructions.  So does a pattern with a
+  ## ``regionFold`` go to ``fold_scan``'s ``searchFoldInto``: searched here,
+  ## it has no region and tries every start the scan leaves.
+  searchImplBody(false)
 
 proc searchImpl*(
     subject: string,

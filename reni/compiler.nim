@@ -3871,6 +3871,219 @@ proc requiredLiteral(
       result.kind = rlSet
       result.set = w.set.bs
 
+type FoldRegion = object
+  ## [foldRegionWalk]'s state: what every match consumes before its first
+  ## caseless string, and the string, which [RequiredLiteral]'s
+  ## ``rlFoldString`` spells.
+  prefix: set[uint8]
+  needle, mask: string
+  open: bool ## The string may go on past the node read last.
+  w: ReqWalk ## Only ``hist`` and ``histLen``, for [spelledAround].
+
+proc needleByte(
+    f: FoldRegion, cp: int32, flags: RegexFlags, next: openArray[Rune]
+): tuple[ok: bool, b, m: char] =
+  ## What a literal ``cp`` stands for in the string, as [reqRune] has it: its
+  ## own byte, or under folding a letter's lower case with mask 0x20 where
+  ## only its other case stands for it.
+  if cp >= 0x80:
+    return
+  if not flags.regionFolds or FoldedLeadBytes[cp] == {uint8(cp)}:
+    return (true, char(cp), '\0')
+  if FoldedLeadBytes[cp] == CasePair[cp] or
+      (PairOrSpelled[cp] and not f.w.spelledAround(cp, next)):
+    return (true, char(uint8(cp) or 0x20), '\x20')
+
+proc needleAdd(f: var FoldRegion, b, m: char): bool =
+  ## Append a byte; false once the string is as long as [findFoldNeedle]
+  ## takes, which ends it.
+  if f.needle.len == MaxFoldNeedle:
+    f.open = false
+    return false
+  f.needle.add b
+  f.mask.add m
+  true
+
+proc needleRunes(f: var FoldRegion, runes: openArray[Rune], flags: RegexFlags): bool =
+  ## Go on with ``runes``; false where the string ends inside them.
+  for i in 0 ..< runes.len:
+    let cp = int32(runes[i])
+    let (ok, b, m) = f.needleByte(cp, flags, runes.toOpenArray(i + 1, runes.high))
+    if not ok or not f.needleAdd(b, m):
+      f.open = false
+      return false
+    f.w.histAdd cp
+  true
+
+proc needleExtend(f: var FoldRegion, node: Node, flags: RegexFlags): bool =
+  ## Go on with ``node``, which the match consumes right after the string:
+  ## false where the string ends inside it.
+  if node == nil:
+    f.open = false
+    return false
+  case node.kind
+  of nkLiteral:
+    f.needleRunes([node.rune], flags)
+  of nkEscapedLiteral:
+    f.needleRunes([node.escapedRune], flags)
+  of nkString:
+    f.needleRunes(node.runes, flags)
+  of nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp:
+    true # zero-width: the bytes go on
+  of nkConcat:
+    for child in node.children.view:
+      if not f.needleExtend(child, flags):
+        return false
+    true
+  of nkGroup:
+    f.needleExtend(node.groupBody, flags)
+  of nkCapture:
+    f.needleExtend(node.captureBody, flags)
+  of nkNamedCapture:
+    f.needleExtend(node.namedCaptureBody, flags)
+  of nkAtomicGroup:
+    f.needleExtend(node.atomicBody, flags)
+  of nkFlagGroup:
+    if node.flagBody == nil:
+      f.open = false
+      return false
+    f.needleExtend(node.flagBody, flags + node.flagsOn - node.flagsOff)
+  of nkCharClass:
+    let pair = casePairOf(reqClassBytes(node, flags))
+    if pair < 0 or not f.needleAdd(char(pair), '\x20'):
+      f.open = false
+      return false
+    f.w.histLen = 0
+    true
+  else:
+    f.open = false
+    false
+
+proc foldRegionWalk(f: var FoldRegion, node: Node, flags: RegexFlags): RegionStep =
+  ## [regionWalk] for a string rather than a byte: collect into ``prefix``
+  ## what the match consumes before the first literal that stands for one or
+  ## two bytes of its own ([needleByte]), and from there the string.  The
+  ## letters before it go into ``prefix`` as [regionWalk] takes them;
+  ## ``hist`` follows [reqWalk]'s, which [spelledAround] reads.
+  if node == nil:
+    return rsRefuse
+  var folded = false
+  case node.kind
+  of nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp:
+    rsNone # zero-width; a look-ahead's string is not the match's
+  of nkLiteral, nkEscapedLiteral, nkString:
+    let runes =
+      case node.kind
+      of nkLiteral:
+        @[node.rune]
+      of nkEscapedLiteral:
+        @[node.escapedRune]
+      else:
+        node.runes
+    for i in 0 ..< runes.len:
+      let cp = int32(runes[i])
+      let (ok, b, m) = f.needleByte(cp, flags, runes.toOpenArray(i + 1, runes.high))
+      if ok:
+        f.open = true
+        discard f.needleAdd(b, m)
+        f.w.histAdd cp
+        discard f.needleRunes(runes.toOpenArray(i + 1, runes.high), flags)
+        return rsFound
+      if not addRune(f.prefix, cp, flags):
+        return rsRefuse
+      f.w.histAdd cp
+    rsNone
+  of nkCharClass, nkCharType:
+    if node.kind == nkCharClass:
+      let pair = casePairOf(reqClassBytes(node, flags))
+      if pair >= 0:
+        f.open = true
+        discard f.needleAdd(char(pair), '\x20')
+        f.w.histLen = 0
+        return rsFound
+    var a: AcceptSet
+    if not regionAccept(node, flags, a):
+      return rsRefuse
+    addAccept(f.prefix, a)
+    f.w.histLen = 0
+    rsNone
+  of nkFlagGroup:
+    if node.flagBody == nil:
+      rsRefuse # flags for the rest of the concatenation ([consumable])
+    else:
+      f.foldRegionWalk(node.flagBody, flags + node.flagsOn - node.flagsOff)
+  of nkConcat:
+    for i, child in node.children.view:
+      case f.foldRegionWalk(child, flags)
+      of rsFound:
+        var j = i + 1
+        while f.open and j < node.children.len:
+          discard f.needleExtend(node.children[j], flags)
+          inc j
+        return rsFound
+      of rsRefuse:
+        return rsRefuse
+      of rsNone:
+        discard
+    rsNone
+  of nkGroup:
+    f.foldRegionWalk(node.groupBody, flags)
+  of nkCapture:
+    f.foldRegionWalk(node.captureBody, flags)
+  of nkNamedCapture:
+    f.foldRegionWalk(node.namedCaptureBody, flags)
+  of nkAtomicGroup:
+    f.foldRegionWalk(node.atomicBody, flags)
+  of nkQuantifier:
+    if node.quantMax != 0 and node.quantMin >= 1:
+      # Mandatory: a string inside begins in the first iteration, and goes
+      # on past it only where there is no other.
+      let step = f.foldRegionWalk(node.quantBody, flags)
+      if step == rsFound:
+        f.open = f.open and node.quantMax == 1
+      if step != rsNone:
+        return step
+    if not consumable(node.quantBody, flags, f.prefix, folded):
+      return rsRefuse
+    f.w.histLen = 0
+    rsNone
+  of nkAlternation:
+    # Never the source; all of it is walk-back.
+    if not consumable(node, flags, f.prefix, folded):
+      return rsRefuse
+    f.w.histLen = 0
+    rsNone
+  else:
+    rsRefuse
+
+proc foldRegion(
+    ast: Node,
+    flags: RegexFlags,
+    rb: RequiredByteInfo,
+    lit: RequiredLiteral,
+    fc: FirstCharInfo,
+    scan: PrefixScan,
+    lead: RequiredLiteral,
+    prefix: var set[uint8],
+): RequiredLiteral =
+  ## [Regex.regionFold]: the caseless string every match begins with past
+  ## what ``prefix`` holds, where there is no required byte to start a region
+  ## from and the search looks for a caseless string anyway (``lit``), and it
+  ## is as rare against the scan's rate ([startRate] of ``fc``, ``scan`` and
+  ## ``lead``) as [requiredLiteral] asks of that one.  ``rlNone`` otherwise.
+  if rb.valid or lit.kind != rlFoldString or hasSubexpCall(ast):
+    return
+  var f = FoldRegion(w: ReqWalk(set: ReqSet(weight: -1)))
+  if f.foldRegionWalk(ast, flags) != rsFound or f.needle.len < 2:
+    return
+  if foldRate(f.needle, f.mask) * FoldGain >= startRate(fc, scan, lead):
+    return
+  prefix = f.prefix
+  result.kind = rlFoldString
+  result.str = f.needle
+  result.mask = f.mask
+  (result.at, result.at2) = foldRareBytes(f.needle, f.mask)
+
 proc lineLiteral(ast: Node, flags: RegexFlags): RequiredLiteral =
   ## Under ``rfLineMode``: what every match holds in its line, for
   ## ``line_mode``'s pass over the whole subject that picks the lines worth
@@ -6111,6 +6324,19 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   let semiEnd = semiEndAnchored(ast)
   let literalScan = hasLiteralPrefix(ast, finalFlags)
   let leadLit = leadLiteral(ast, finalFlags, firstChar, literalScan)
+  let requiredLit = requiredLiteral(
+    ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEnd,
+    prefix, leadLit,
+  )
+  var foldPrefix: set[uint8]
+  let regionFold = foldRegion(
+    ast, finalFlags, requiredByte, requiredLit, firstChar, prefix, leadLit, foldPrefix
+  )
+  if regionFold.kind == rlFoldString:
+    # No byte to start from: the region starts from the string, and has no
+    # chain.
+    requiredByte.regionOk = true
+    requiredByte.prefix = foldPrefix
   when not defined(release):
     # The tree is final here: the matcher reads these marks as they stand.
     if folds:
@@ -6127,10 +6353,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     firstCharInfo = firstChar,
     literalScan = literalScan,
     requiredByte = requiredByte,
-    requiredLit = requiredLiteral(
-      ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEnd,
-      prefix, leadLit,
-    ),
+    requiredLit = requiredLit,
     lineLit = lineLit,
     semiEndAnchored = semiEnd,
     # [anchorDMax] parts from [maxByteLen] only over an absent operator.
@@ -6164,8 +6387,10 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       finalFlags,
       requiredByte,
       regionPath,
-      firstChar.kind != fcAnchorStart and not semiEnd and not literalScan,
+      firstChar.kind != fcAnchorStart and not semiEnd and not literalScan and
+        regionFold.kind == rlNone,
     ),
+    regionFold = regionFold,
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime

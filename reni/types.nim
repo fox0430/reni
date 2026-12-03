@@ -1113,7 +1113,8 @@ type
       ## Off where the compiler cannot state ``prefix``, and where ``re``
       ## gates it: the walk read a leaf under a fold flag, the scan reads a
       ## prefix (``leadScan`` has runs), and that prefix is rarer than
-      ## ``byte``.
+      ## ``byte``.  Without ``valid``, by an occurrence of
+      ## ``Regex.regionFold`` instead.
     prefix*: set[uint8]
       ## Bytes consumable before ``byte``; a superset moves the bound left,
       ## a missing byte is unsound.
@@ -1350,6 +1351,14 @@ type
       ## repeat's ``quantCopies``, read where an iteration matched empty.
       ## Empty when no repeat has copies.  After ``regionChain``, so no field the
       ## matcher reads moves.
+    regionFold: RequiredLiteral
+      ## ``rlFoldString`` where the region starts from a caseless string
+      ## rather than a byte: ``requiredByte`` is not ``valid``, its
+      ## ``regionOk`` holds and its ``prefix`` is what every match consumes
+      ## before the string, which every match holds after its start ([re]).
+      ## The scan looks for it as for ``requiredLit``'s ([findFoldNeedle]) and
+      ## walks back from where it begins.  ``rlNone`` otherwise.  Last, for
+      ## the reason ``repeatCopies`` gives.
 
   Span* = object
     ## Half-open byte range [a, b). `a` is the start (inclusive), `b` is
@@ -1609,6 +1618,22 @@ proc leadLit*(r: Regex): lent RequiredLiteral {.inline.} =
 proc regionChain*(r: Regex): lent RegionChain {.inline.} =
   ## Borrowed, like [prefixScan].
   r.regionChain
+
+proc regionFold*(r: Regex): lent RequiredLiteral {.inline.} =
+  ## Borrowed, like [requiredByte].
+  r.regionFold
+
+proc findRegionFold*(
+    data: ptr UncheckedArray[char], start, size: int, r: Regex
+): int {.noinline, raises: [].} =
+  ## Where ``r.regionFold`` first begins in ``data[start ..< size]``, or -1
+  ## ([findFoldNeedle]).  Out of line, for the scan's region step: the call
+  ## written out there with the literal's fields moved gcc's inlining of
+  ## ``pushChoice`` into ``runMachine``.
+  let lit = r.regionFold.addr
+  if start + lit.str.len > size:
+    return -1
+  findFoldNeedle(data, start, size, lit.str, lit.mask, lit.at, lit.at2)
 
 proc literalScan*(r: Regex): bool {.inline.} =
   r.literalScan
@@ -1876,6 +1901,7 @@ proc initRegex*(
     lineRun: PrefixScan = nil,
     leadLit: RequiredLiteral = RequiredLiteral(),
     regionChain: RegionChain = nil,
+    regionFold: RequiredLiteral = RequiredLiteral(),
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -1933,6 +1959,7 @@ proc initRegex*(
     lineRun: lineRun,
     leadLit: leadLit,
     regionChain: regionChain,
+    regionFold: regionFold,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =

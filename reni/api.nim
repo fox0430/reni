@@ -20,7 +20,7 @@
 
 import std/options
 
-import types, engine, line_mode
+import types, engine, line_mode, fold_scan
 
 export MatchContext, newMatchContext
 
@@ -44,6 +44,17 @@ proc searchIntoCtx*(
     raise newException(ValueError, "start index out of range: " & $start)
   if rfLineMode in regex.flags:
     searchLinesInto(
+      ctx,
+      subject,
+      regex,
+      m,
+      start = start,
+      stepLimit = stepLimit,
+      maxRecursionDepth = maxRecursionDepth,
+      options = options,
+    )
+  elif regex.regionFold.kind != rlNone:
+    searchFoldInto(
       ctx,
       subject,
       regex,
@@ -174,6 +185,17 @@ proc search*(
     raise newException(ValueError, "start index out of range: " & $start)
   if rfLineMode in regex.flags:
     searchLinesInto(
+      newMatchContext(regex.captureCount),
+      subject,
+      regex,
+      result,
+      start = start,
+      stepLimit = stepLimit,
+      maxRecursionDepth = maxRecursionDepth,
+      options = options,
+    )
+  elif regex.regionFold.kind != rlNone:
+    searchFoldInto(
       newMatchContext(regex.captureCount),
       subject,
       regex,
@@ -513,8 +535,10 @@ proc scanNextIn(
     regex: Regex,
     m: var Match,
     lineMode: static bool,
+    fold: static bool = false,
 ): bool {.inline.} =
-  ## [scanNext], with the search and the step fixed for ``rfLineMode`` or not.
+  ## [scanNext], with the search and the step fixed for ``rfLineMode`` or not,
+  ## and for a ``regionFold`` ([searchFoldInto]) or not.
   sc.checkSubject(subject)
   while not sc.finished and sc.scanPos <= subject.len:
     when lineMode:
@@ -527,6 +551,17 @@ proc scanNextIn(
         stepLimit = sc.stepLimit,
         maxRecursionDepth = sc.maxRecursionDepth,
         # Keep the region memo; the matcher still checks the buffer pointer.
+        sameSubject = sc.started,
+      )
+    elif fold:
+      searchFoldInto(
+        ctx,
+        subject,
+        regex,
+        m,
+        start = sc.scanPos,
+        stepLimit = sc.stepLimit,
+        maxRecursionDepth = sc.maxRecursionDepth,
         sameSubject = sc.started,
       )
     else:
@@ -576,6 +611,13 @@ proc scanNextLines(
     forgetLine(ctx)
   scanNextIn(sc, ctx, subject, regex, m, true)
 
+proc scanNextFold(
+    sc: var MatchScanner, ctx: MatchContext, subject: string, regex: Regex, m: var Match
+): bool {.noinline.} =
+  ## [scanNext] for a pattern with a ``regionFold``.
+  forgetLine(ctx)
+  scanNextIn(sc, ctx, subject, regex, m, false, fold = true)
+
 proc scanNext*(
     sc: var MatchScanner, ctx: MatchContext, subject: string, regex: Regex, m: var Match
 ): bool =
@@ -591,6 +633,8 @@ proc scanNext*(
   ## apart -- see ``MatchScanner``.
   if rfLineMode in regex.flags:
     return scanNextLines(sc, ctx, subject, regex, m)
+  if regex.regionFold.kind != rlNone:
+    return scanNextFold(sc, ctx, subject, regex, m)
   # No search here reads the line memo, so it is dropped on every call, which
   # costs a store; testing for the scan's first call cost the benchmark +0.15%
   # of its instructions.

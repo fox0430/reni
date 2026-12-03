@@ -1,0 +1,31 @@
+## The search of a pattern whose region starts from a caseless string
+## (``Regex.regionFold``): ``engine``'s ``searchImplInto`` with the region's
+## occurrences looked for by [findRegionFold] rather than ``memchr``.
+##
+## Its own module, out of ``engine``'s translation unit, as ``word_edge``
+## is: a second form of the scan in ``engine``, or a branch to it at the top
+## of ``searchImplInto``, cost every bench item 0.6-1.1% more instructions
+## (gcc's register use and inlining in ``searchImplInto``; 2026-12-04).
+## The callers in ``api`` pick it.
+
+import std/importutils
+import types, byte_scan
+import engine {.all.}
+
+privateAccess(MatchContext)
+
+proc searchFoldInto*(
+    ctx: MatchContext,
+    subject: string,
+    regex: Regex,
+    m: var Match,
+    start: int = 0,
+    stepLimit: int = DefaultStepLimit,
+    maxRecursionDepth: int = DefaultMaxRecursionDepth,
+    sameSubject: bool = false,
+    options: MatchOptions = {},
+) =
+  ## ``searchImplInto`` for a pattern with a ``regionFold``.
+  when not defined(release):
+    assert regex.regionFold.kind != rlNone
+  searchImplBody(true)
