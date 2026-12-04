@@ -1532,6 +1532,19 @@ suite "Absent operator":
     check m.found
     check m.boundaries[0] == 0 .. 0
 
+  test "abFunction ends where the lead bytes' declared lengths step":
+    # Oniguruma runs ``(?~X)`` as ``(?:(?!X)\O)*``, and ``\O`` steps the
+    # declared length: no end inside a sequence a stray lead declares, nor
+    # inside or past one the subject end truncates.  Each answer is libonig
+    # 6.9.10's.
+    check not search("x\xF0\x01a", re("(?~o)\\x01")).found
+    check not search(
+      "\xC3\xA9\xE9xox\xC3\xBF\xC3\xA9\xF0\x01a", re("(?>o)(?~o)a{0}\\x01")
+    ).found
+    check not search("\xE3abc", re("(?~z)a")).found
+    check search("\xE3abab", re("(?~z)b")).matchSpan == 0 .. 5
+    check search("x\xE3aaa", re("x(?~z)a")).matchSpan == 0 .. 5
+
   test "abFunction single char":
     let m = search("abc", re("(?~b)"))
     check m.found

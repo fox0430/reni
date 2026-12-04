@@ -402,6 +402,12 @@ type
     prevHead: PrevHead
       ## [onigPrevCode]'s memo over ``subject``, emptied wherever ``subject``
       ## is set.
+    scanLastStart: int
+      ## The last start ``fold_scan``'s ``searchFoldInto`` tries, which sets
+      ## it; read only in that form of [searchScan], over a whole string.
+      ## ``dist_scan``'s hand-over bounds its scan by it, short of a
+      ## malformed byte.  At the end so the fields before it keep their
+      ## offsets.
 
   CapUndo = object
     ## One group's pre-image.  A nested machine leaves no ``chUndoCapture``
@@ -564,7 +570,8 @@ type
       afCont: ContId
       afFramesLen: int32
       afStart: int
-      afTry: int ## Last tried end; next retry steps one back.
+      afTry: int ## Last tried end; a retry takes the chain end before it.
+      afClean: bool ## The chain can be walked back ([absentFuncPrevEnd]).
     of chUndoPos:
       upPos: int ## ``pos`` before a backreference advanced it.
     of chSubexpScope:
@@ -884,8 +891,9 @@ proc nextScanPos*(s: string, p: int): int {.inline.} =
   ## loop's own step ([searchScan]) breaks instead.  The clamp stays for
   ## [advanceChainTo]'s callers, which never try the end it lands on: each
   ## tests the byte at the landing position first, or (``fcLineStart``) needs
-  ## ``^``, which never holds at the end.  Exported so the first-byte-hint
-  ## test can sweep the positions the scan visits rather than restate the rule.
+  ## ``^``, which never holds at the end.  Exported for the tests that walk
+  ## the chain; one that sweeps the starts a search tries must break past a
+  ## truncated last character as [searchScan] does, not take the clamped end.
   if p >= s.len:
     return s.len
   min(p + encLen(s[p].uint8), s.len)
@@ -3361,6 +3369,62 @@ proc absentBodyMatches(ctx: MatchContext, absentBody: Node): bool {.inline.} =
   result = matchWithCont(ctx, absentBody, TrueCont)
   dec ctx.absentScan
 
+proc absentFuncEnd(
+    ctx: MatchContext, absentBody: Node, startPos: int, clean: var bool
+): int {.noinline.} =
+  ## Longest end for ``(?~absent)`` entered at ``startPos``: the first place
+  ## the absent pattern matches, else where the scan stops.  Oniguruma runs
+  ## the function as ``(?:(?!absent)\O)*`` (``make_absent_engine``), and
+  ## ``\O`` steps the lead byte's *declared* length, so the ends it can stop
+  ## at are that chain, and a sequence truncated by the subject end leaves no
+  ## end inside it, nor past it.  ``clean`` is set when every chain step is a
+  ## whole sequence the backward walk of [absentFuncPrevEnd] finds again.
+  clean = true
+  var checkPos = startPos
+  while checkPos < ctx.subjectEnd:
+    let saved = save(ctx)
+    ctx.pos = checkPos
+    let bodyMatch = ctx.absentBodyMatches(absentBody)
+    restore(ctx, saved)
+    if bodyMatch:
+      return checkPos
+    let b = ctx.subject[checkPos].uint8
+    let next = checkPos + encLen(b)
+    if next > ctx.subjectEnd:
+      return checkPos
+    if clean:
+      if checkPos > startPos and (b and 0xC0'u8) == 0x80'u8:
+        clean = false
+      else:
+        for q in checkPos + 1 ..< next:
+          if (ctx.subject[q].uint8 and 0xC0'u8) != 0x80'u8:
+            clean = false
+    checkPos = next
+  ctx.subjectEnd
+
+proc absentFuncPrevEnd(
+    ctx: MatchContext, startPos, tried: int, clean: bool
+): int {.noinline.} =
+  ## The chain end of [absentFuncEnd] just before ``tried``, or ``-1`` when
+  ## ``tried`` is ``startPos``.  On a ``clean`` chain that is the nearest
+  ## lead byte back; otherwise the chain is walked again from ``startPos``,
+  ## which only malformed subjects pay for.  The loop's ``chAbsentFunc``
+  ## retry spells this out: a returning call there cost the bench +0.29% Ir
+  ## with no absent pattern in it, ``{.inline.}`` or not.
+  if tried <= startPos:
+    return -1
+  if clean:
+    result = tried - 1
+    while result > startPos and (ctx.subject[result].uint8 and 0xC0'u8) == 0x80'u8:
+      dec result
+  else:
+    result = startPos
+    while true:
+      let next = result + encLen(ctx.subject[result].uint8)
+      if next >= tried:
+        break
+      result = next
+
 static:
   # [absentLoopStep] rests on this: no character folds both like a
   # multi-character fold's source and like its expansion's first character,
@@ -3470,35 +3534,13 @@ proc matchAbsent(ctx: MatchContext, node: Node, cont: ContId): bool =
     # (?~pattern) - match longest text not containing pattern (see
     # ``absentBodyMatches`` for what counts as containing).
     let startPos = ctx.pos
-    # Find first position where absent pattern matches
-    var firstAbsentPos = ctx.subjectEnd # default: no absent found -> match to end
-    var checkPos = startPos
-    while checkPos < ctx.subjectEnd:
-      let saved = save(ctx)
-      ctx.pos = checkPos
-      let bodyMatch = ctx.absentBodyMatches(node.absentBody)
-      if bodyMatch:
-        firstAbsentPos = checkPos
-        restore(ctx, saved)
-        break
-      restore(ctx, saved)
-      var r: Rune
-      nextCharAt(ctx.subject.oa, checkPos, r)
-    # Match from startPos to firstAbsentPos (longest text before absent)
-    ctx.pos = firstAbsentPos
-    if runCont(ctx, cont):
-      return true
-    # If continuation fails, try shorter matches
-    var tryPos = firstAbsentPos - 1
-    while tryPos >= startPos:
-      # Walk back to valid UTF-8 boundary
-      if tryPos > startPos and (ctx.subject[tryPos].ord and 0xC0) == 0x80:
-        dec tryPos
-        continue
+    var clean: bool
+    var tryPos = absentFuncEnd(ctx, node.absentBody, startPos, clean)
+    while tryPos >= 0:
       ctx.pos = tryPos
       if runCont(ctx, cont):
         return true
-      dec tryPos
+      tryPos = absentFuncPrevEnd(ctx, startPos, tryPos, clean)
     ctx.pos = startPos
     false
   of abExpression:
@@ -4999,25 +5041,15 @@ proc runMachine(
           # (?~pattern): longest non-containing text, then shorter. An empty
           # body match counts (see ``absentBodyMatches``).
           let startPos = ctx.pos
-          var firstAbsentPos = ctx.subjectEnd
-          var checkPos = startPos
-          while checkPos < ctx.subjectEnd:
-            let saved = save(ctx)
-            ctx.pos = checkPos
-            let bodyMatch = ctx.absentBodyMatches(node.absentBody)
-            if bodyMatch:
-              firstAbsentPos = checkPos
-              restore(ctx, saved)
-              break
-            restore(ctx, saved)
-            var r: Rune
-            nextCharAt(ctx.subject.oa, checkPos, r)
+          var clean: bool
+          let firstAbsentPos = absentFuncEnd(ctx, node.absentBody, startPos, clean)
           ctx.pushChoice Choice(
             kind: chAbsentFunc,
             afCont: cont,
             afFramesLen: ctx.framesLen.int32,
             afStart: startPos,
             afTry: firstAbsentPos,
+            afClean: clean,
           )
           ctx.pos = firstAbsentPos
           mode = mCont
@@ -5555,10 +5587,21 @@ proc runMachine(
         mode = mFail
       of chAbsentFunc:
         # Retry the continuation with the next shorter end position.
-        var tryPos = ctx.choices[top].afTry - 1
+        # The chain end before the last one: [absentFuncPrevEnd] spelled
+        # out, as a call here costs patterns with no absent function.
         let startPos = ctx.choices[top].afStart
-        while tryPos > startPos and (ctx.subject[tryPos].ord and 0xC0) == 0x80:
-          dec tryPos
+        let tried = ctx.choices[top].afTry
+        var tryPos = tried - 1
+        if ctx.choices[top].afClean:
+          while tryPos > startPos and (ctx.subject[tryPos].ord and 0xC0) == 0x80:
+            dec tryPos
+        elif tryPos >= startPos:
+          tryPos = startPos
+          while true:
+            let next = tryPos + encLen(ctx.subject[tryPos].uint8)
+            if next >= tried:
+              break
+            tryPos = next
         if tryPos < startPos:
           ctx.pos = startPos
           ctx.choicesLen = top
@@ -6010,6 +6053,23 @@ template searchScan(foldRegion: static bool) {.dirty.} =
     else:
       false
   var startPos = start
+  # The fold form over a whole string tries no start past
+  # ``ctx.scanLastStart`` (``fold_scan``'s ``lastStart``): its candidate
+  # walks stop there too, or ``dist_scan``'s hand-over, bounded short of a
+  # malformed byte, read on to the end for a candidate it then refused.
+  # Every other form reads ``subject.len`` as it did.
+  when foldRegion and subject is string:
+    let scanEnd =
+      if ctx.scanLastStart >= subject.len:
+        subject.len
+      else:
+        ctx.scanLastStart + 1
+  template scanOpen(): bool =
+    when foldRegion and subject is string:
+      startPos < scanEnd
+    else:
+      startPos < subject.len
+
   if regex.semiEndAnchored and subject.len > 0 and fc.kind != fcAnchorStart:
     # ``onig_search`` resolves the anchors in one if/else chain, and ``\A``
     # wins over ``\Z``: an anchored pattern is only ever tried at ``start``.
@@ -6161,7 +6221,7 @@ template searchScan(foldRegion: static bool) {.dirty.} =
         # position.
         var found = false
         template firstByteScan() =
-          while startPos < subject.len:
+          while scanOpen():
             let hit = indexOfByte(subject, startPos, fc.byte)
             if hit < 0:
               break
@@ -6183,7 +6243,7 @@ template searchScan(foldRegion: static bool) {.dirty.} =
           if regex.leadLit.kind != rlString:
             firstByteScan()
           else:
-            while startPos < subject.len:
+            while scanOpen():
               let hit =
                 when subject is string:
                   indexOfNeedle(subject, startPos, regex.leadLit)
@@ -6230,7 +6290,7 @@ template searchScan(foldRegion: static bool) {.dirty.} =
         if fc.pairOk and not leadBlocks:
           let a = fc.pair[0]
           let b = fc.pair[1]
-          while startPos < subject.len:
+          while scanOpen():
             if hitA < startPos:
               let q = indexOfByte(subject, startPos, a)
               hitA = if q < 0: NoLeadHit else: q
@@ -6261,7 +6321,7 @@ template searchScan(foldRegion: static bool) {.dirty.} =
             # position is a candidate and how far the next one is.  For a set
             # of common bytes, such as ``\w``'s, which the next few bytes
             # hold, and for one of many runs.
-            while startPos < subject.len:
+            while scanOpen():
               let b = subject[startPos].uint8
               if b in fc.bytes:
                 found = true
@@ -6276,7 +6336,7 @@ template searchScan(foldRegion: static bool) {.dirty.} =
             # Over bytes, a block at a time ([indexOfAnyByte]), or the first
             # bytes of a match together ([indexOfPrefix]).  A hit inside
             # a character is no start position, as under the pair above.
-            while startPos < subject.len:
+            while scanOpen():
               let hit =
                 if regex.prefixScan != nil:
                   indexOfPrefix(subject, startPos, regex.prefixScan)
@@ -6319,6 +6379,9 @@ template searchScan(foldRegion: static bool) {.dirty.} =
             pairScan = false
     if exhausted:
       break
+    when foldRegion and subject is string:
+      if startPos > ctx.scanLastStart:
+        break
     if startPos > regionEnd:
       # First-byte skip left the region; rebind.
       continue
@@ -6559,8 +6622,9 @@ proc searchImplInto*(
   ## would put a returning call at the top of this proc, which costs the
   ## benchmark +0.45% of its instructions.  So does a pattern with
   ## ``altScan`` go to ``fold_scan``'s ``searchFoldInto``: searched here, a
-  ## ``regionFold`` pattern has no region, and a lead string is taken where
-  ## Oniguruma takes another start on malformed input.
+  ## ``regionFold`` pattern has no region, and a lead string or a
+  ## ``distExact`` is taken where Oniguruma takes another start on malformed
+  ## input.
   searchImplBody(false)
 
 proc searchImpl*(

@@ -20,7 +20,7 @@
 
 import std/options
 
-import types, engine, line_mode, fold_scan
+import types, engine, line_mode, fold_scan, dist_scan
 
 export MatchContext, newMatchContext
 
@@ -54,16 +54,28 @@ proc searchIntoCtx*(
       options = options,
     )
   elif regex.altScan:
-    searchFoldInto(
-      ctx,
-      subject,
-      regex,
-      m,
-      start = start,
-      stepLimit = stepLimit,
-      maxRecursionDepth = maxRecursionDepth,
-      options = options,
-    )
+    if regex.distExact.active:
+      searchDistInto(
+        ctx,
+        subject,
+        regex,
+        m,
+        start = start,
+        stepLimit = stepLimit,
+        maxRecursionDepth = maxRecursionDepth,
+        options = options,
+      )
+    else:
+      searchFoldInto(
+        ctx,
+        subject,
+        regex,
+        m,
+        start = start,
+        stepLimit = stepLimit,
+        maxRecursionDepth = maxRecursionDepth,
+        options = options,
+      )
   else:
     searchImplInto(
       ctx,
@@ -195,16 +207,28 @@ proc search*(
       options = options,
     )
   elif regex.altScan:
-    searchFoldInto(
-      newMatchContext(regex.captureCount),
-      subject,
-      regex,
-      result,
-      start = start,
-      stepLimit = stepLimit,
-      maxRecursionDepth = maxRecursionDepth,
-      options = options,
-    )
+    if regex.distExact.active:
+      searchDistInto(
+        newMatchContext(regex.captureCount),
+        subject,
+        regex,
+        result,
+        start = start,
+        stepLimit = stepLimit,
+        maxRecursionDepth = maxRecursionDepth,
+        options = options,
+      )
+    else:
+      searchFoldInto(
+        newMatchContext(regex.captureCount),
+        subject,
+        regex,
+        result,
+        start = start,
+        stepLimit = stepLimit,
+        maxRecursionDepth = maxRecursionDepth,
+        options = options,
+      )
   else:
     result = searchImpl(
       subject,
@@ -536,9 +560,11 @@ proc scanNextIn(
     m: var Match,
     lineMode: static bool,
     fold: static bool = false,
+    dist: static bool = false,
 ): bool {.inline.} =
   ## [scanNext], with the search and the step fixed for ``rfLineMode`` or not,
-  ## and for ``altScan`` ([searchFoldInto]) or not.
+  ## for ``altScan`` ([searchFoldInto]) or not, and for a ``distExact``
+  ## ([searchDistInto]) or not.
   sc.checkSubject(subject)
   while not sc.finished and sc.scanPos <= subject.len:
     when lineMode:
@@ -551,6 +577,17 @@ proc scanNextIn(
         stepLimit = sc.stepLimit,
         maxRecursionDepth = sc.maxRecursionDepth,
         # Keep the region memo; the matcher still checks the buffer pointer.
+        sameSubject = sc.started,
+      )
+    elif dist:
+      searchDistInto(
+        ctx,
+        subject,
+        regex,
+        m,
+        start = sc.scanPos,
+        stepLimit = sc.stepLimit,
+        maxRecursionDepth = sc.maxRecursionDepth,
         sameSubject = sc.started,
       )
     elif fold:
@@ -614,9 +651,13 @@ proc scanNextLines(
 proc scanNextFold(
     sc: var MatchScanner, ctx: MatchContext, subject: string, regex: Regex, m: var Match
 ): bool {.noinline.} =
-  ## [scanNext] for a pattern with ``altScan`` ([searchFoldInto]).
+  ## [scanNext] for a pattern with ``altScan`` ([searchFoldInto]), or with
+  ## a ``distExact`` ([searchDistInto]).
   forgetLine(ctx)
-  scanNextIn(sc, ctx, subject, regex, m, false, fold = true)
+  if regex.distExact.active:
+    scanNextIn(sc, ctx, subject, regex, m, false, dist = true)
+  else:
+    scanNextIn(sc, ctx, subject, regex, m, false, fold = true)
 
 proc scanNext*(
     sc: var MatchScanner, ctx: MatchContext, subject: string, regex: Regex, m: var Match

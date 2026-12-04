@@ -3860,9 +3860,10 @@ proc requiredLiteral(
   ## out while ``fc`` scans for its first byte anyway (``fcConsumed``: the
   ## match consumes that byte, not only a look-ahead reads it), and so is the
   ## byte ``rb`` already tests.  What a look-ahead reads at the start stays
-  ## ([reqWalk]).  Nothing is taken where ``\A``, ``\G`` or ``\Z`` leaves one
-  ## start to try: reading the subject for it would cost more than the
-  ## attempt it might save.
+  ## ([reqWalk]).  Nothing is taken where ``\A``, ``\G``, ``\Z`` or a bounded
+  ## ``\z`` (``semiEnd``: the scan jumps to the anchor) leaves few starts to
+  ## try: reading the subject for it would cost more than the attempts it
+  ## might save.
   if fc.kind == fcAnchorStart or akSearchBegin in leadAnchors or semiEnd:
     return
   var w = ReqWalk(
@@ -6256,6 +6257,17 @@ proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
   else:
     nil
 
+proc holdsSearchBegin(node: Node): bool =
+  ## Whether ``\G`` appears anywhere in ``node``.
+  if node == nil:
+    return false
+  if node.kind == nkAnchor and node.anchor == akSearchBegin:
+    return true
+  for child in node.childNodes:
+    if holdsSearchBegin(child):
+      return true
+  false
+
 proc leadRunSkipSafe(node: Node): bool =
   ## Whether starts inside the leading run may be skipped. Holds only while
   ## the continuation verdict depends on position alone, not on captures,
@@ -6610,7 +6622,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # rule; ``(?<=q)\w+\z`` searched without the skip took twice main's time.
   let endBuf = not semiEnd and semiEndDMax >= 0 and endBufAnchored(ast)
   let semiEndJump = semiEnd or endBuf
-  let literalScan = hasLiteralPrefix(ast, finalFlags)
+  let literalScan = hasLiteralPrefix(ast, finalFlags, pattern)
   # The scan's, under ``rfLineMode`` too, where the scan inside each line
   # looks for it.  The hints below still get none in line mode, so their gates
   # weigh a whole-subject prefilter against the first byte's rate there, as
@@ -6631,7 +6643,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     else:
       scanLead
   let requiredLit = requiredLiteral(
-    ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEnd,
+    ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEndJump,
     prefix, leadLit,
   )
   var foldPrefix: set[uint8]
@@ -6662,6 +6674,26 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     # The search takes the region by ``regionFold`` and [findRegionFold] picks
     # its scan by ``regionScan``.
     doAssert (regionFold.kind == rlSet) == (regionScan != nil)
+  # Oniguruma's loop for a string past the match start ([onigDistExact]),
+  # where the scan's other forms step characters it would not: off where
+  # ``literalScan`` takes the string at the start, under the modes and
+  # anchors that fix the starts themselves, and over a pattern longer than
+  # [DistExactMaxPattern].  Off too over a look-behind: the loop tries starts
+  # inside the bytes a stray lead declares, where reni's look-behind reads
+  # the bytes before the start and Oniguruma's steps back to the lead, so
+  # ``(?<=.)[ab]xy`` on ``"\xE2\x82bxy"`` found 2..5 where Oniguruma, and the
+  # character walk, find nothing.
+  let distExact =
+    if literalScan or semiEndJump or firstChar.kind == fcAnchorStart or
+        finalFlags * {rfLineMode, rfFindLongest} != {} or
+        pattern.len > DistExactMaxPattern or p.sawBehind:
+      DistExact()
+    else:
+      var d = onigDistExact(ast, finalFlags)
+      if d.bytes.len >= 2:
+        (d.at, d.at2) = rareBytes(d.bytes)
+      d.handoff = d.active and not holdsSearchBegin(ast)
+      d
   result = initRegex(
     pattern = pattern,
     ast = ast,
@@ -6711,7 +6743,10 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     leadIsLine =
       rfLineMode in finalFlags and scanLead.kind == rlString and lineRun == nil and
       not prefixLines and lineLit.kind == rlString and lineLit.str == scanLead.str,
-    altScan = regionFold.kind != rlNone or scanLead.kind == rlString and not literalScan,
+    altScan =
+      regionFold.kind != rlNone or scanLead.kind == rlString and not literalScan or
+      distExact.active,
+    distExact = distExact,
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime

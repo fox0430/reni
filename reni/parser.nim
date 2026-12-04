@@ -97,6 +97,10 @@ type Parser* = object
     ## the first-byte walk that reads look-aheads when there is none.  A
     ## condition's ``(?(?=...)...)`` does not set it: that walk gives a
     ## conditional no hint, so it reads no look-ahead inside one.
+  sawBehind*: bool
+    ## True once a ``(?<=...)`` or ``(?<!...)`` has been parsed, a
+    ## condition's included, so the compiler can keep the search off the
+    ## starts where reni's look-behind and Oniguruma's read different bytes.
   branchlessNames*: seq[(string, int)]
     ## Each bare-name condition with no branch, ``(?(n))``, and where the
     ## ``)`` after it is.  The name has to be a group's, which ``re`` checks
@@ -1791,6 +1795,7 @@ proc parseConditional(p: var Parser): Node =
       p.advance()
       let lookKind = if p.peek == '=': lkBehind else: lkNegBehind
       p.advance()
+      p.sawBehind = true
       let lookBody = p.parseRegex()
       p.expect(')')
       condKind = ckRegexCond
@@ -1996,10 +2001,12 @@ proc parseGroup(p: var Parser, atHead = false): Node =
         p.advance()
         let body = p.parseRegex()
         result = Node(kind: nkLookaround, lookKind: lkBehind, lookBody: body)
+        p.sawBehind = true
       elif p.peek == '!':
         p.advance()
         let body = p.parseRegex()
         result = Node(kind: nkLookaround, lookKind: lkNegBehind, lookBody: body)
+        p.sawBehind = true
       else:
         result = p.parseNamedCapture('>')
     of '\'':
