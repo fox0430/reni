@@ -5005,6 +5005,23 @@ suite "a case-sensitive literal compared in place":
     check not search("\xC3\xC3\xA9y", re("(?:x|(é))+y")).found
     check search("\xC3\xA9y", re("(?:x|(é))+y")).matchSpan == 0 .. 3
 
+  test "\\b reads the characters beside it as Oniguruma does":
+    # The character before is read from the first byte back that is no
+    # continuation byte, however far, through the bytes its lead declares,
+    # past the position too: ``\xE3\x81f`` is U+3066, a word character.  A
+    # sequence the end truncates is a character, ``\xC3`` alone U+00C3.
+    # Each answer is libonig 6.9.10's.
+    check not search("aa\xE3\x81fooxyz", re("()\\bfox?")).found
+    check not search("aa\xE3\x81fooxyz", re("(?:(?:a|)oobo|\\bfo)")).found
+    check not search("a\x81\x81\x81\x81f", re("\\bf")).found
+    check not search("f\xC3", re("f\\b")).found
+    check search("f\xC3", re("f\\B")).matchSpan == 0 .. 1
+    check not search("x\xE3\x81", re("x\\b")).found
+    check search("\xE9foo", re("(?=f)(?:f|\\bf)")).matchSpan == 1 .. 2
+    # The same reading for ``\<`` and ``\>``.
+    check not search("a\x81\x81\x81\x81f", re("\\<f", {rfWordBeginEnd})).found
+    check not search("f\xC3", re("f\\>", {rfWordBeginEnd})).found
+
   test "(?i) turned on and off partway":
     check search("aBcabC", re("(?:a(?i)b(?-i)c)+")).matchSpan == 0 .. 3
 

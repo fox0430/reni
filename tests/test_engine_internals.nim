@@ -1,4 +1,4 @@
-import std/[unittest, strutils, options, unicode, importutils]
+import std/[unittest, strutils, options, unicode, importutils, times]
 
 import ../reni
 import ../reni/engine {.all.}
@@ -206,15 +206,53 @@ suite "the \\Z jump never skips a start position":
   # and ``semiEndDMax`` must be a real upper bound on what the pattern eats.
   # Where it is not, the leftmost match is skipped or lost entirely.
 
-  test "a truncated sequence cannot push the start past the end":
-    # The lead byte declares four bytes and the subject holds three, so
-    # right-adjusting the landing position ran off the end and the scan loop
-    # never ran an attempt at all.
-    check search("\xF0\x80\x80", re("a?\\Z")).matchSpan == 3 .. 3
+  test "a truncated sequence pushes the start past the end, as in Oniguruma":
+    # The lead byte declares four bytes and the subject holds three.
+    # ``onig_search`` right-adjusts the landing position past the end and
+    # gives up (``start > range``), so a pattern that cannot match from the
+    # anchor's own position finds nothing (libonig 6.9.10).  ``\Z`` alone
+    # jumps to the end itself, its bound being 0.
+    check not search("\xF0\x80\x80", re("a?\\Z")).found
     check search("\xF0\x80\x80", re("\\Z")).matchSpan == 3 .. 3
-    check search("\xE0\x80", re("a?\\Z")).matchSpan == 2 .. 2
-    # ``\z`` gets no jump and always agreed.
-    check search("\xF0\x80\x80", re("a?\\z")).matchSpan == 3 .. 3
+    check not search("\xE0\x80", re("a?\\Z")).found
+    # ``\z`` jumps the same way (``ANCR_END_BUF``).
+    check re("a?\\z").semiEndAnchored and re("a?\\z").semiEndBuf
+    # Unbounded, the jump would land on the start, so ``\z`` is not counted
+    # anchored and keeps the region and the look-behind skip.
+    check not re("(?<=q)\\w+\\z").semiEndAnchored
+    check not re("(?<=q)\\w+\\z").semiEndBuf
+    check search("xxqabc", re("(?<=q)\\w+\\z")).matchSpan == 3 .. 6
+    check not search("\xF0\x80\x80", re("a?\\z")).found
+    check not search("\xE3\x9F", re("a?\\z")).found
+    check search("\xE3\x9F", re("\\z")).matchSpan == 2 .. 2
+
+  test "a step past a truncated last character leaves no start":
+    # ``onig_search`` steps by the declared length while ``s < range`` and
+    # tries the end only if a step lands on it, so ``\b``, ``$`` and
+    # ``a*\Z`` (unbounded, so no jump) match there only through an
+    # anchor's jump.
+    check not search("\xF0\xF0\xA9", re("\\b")).found
+    check not search("\xF0a\n", re("$")).found
+    check not search("\xF0a\n", re("a*\\Z")).found
+    check search("\xF0\xF0\xA9", re("\\b\\z")).matchSpan == 3 .. 3
+    check search("\xE0a", re("\\z")).matchSpan == 2 .. 2
+    # The anchor jumps behind a trailing run of nodes that consume nothing
+    # too: Oniguruma carries a right anchor past a right side of length 0
+    # (libonig 6.9.10's answers).
+    for p in [
+      "\\z$", "\\z()", "\\za{0}", "\\z(?i:)", "\\b\\z()\\b", "\\Z$", "\\Z()",
+      "(?:\\z|\\z())",
+    ]:
+      check re(p).semiEndAnchored
+      check search("\xF0a", re(p)).matchSpan == 2 .. 2
+    check search("\xC3", re("\\z()")).matchSpan == 1 .. 1
+    check search("xx\xE3\x81", re("\\Z$")).matchSpan == 4 .. 4
+    check not re("\\za").semiEndAnchored
+    check not re("\\z(?:a|)").semiEndAnchored
+    # Branches with different anchors share none, as Oniguruma's
+    # ``alt_merge_opt_anc_info`` keeps only the bits both have: no jump.
+    check not re("(?:\\z|\\Z)()").semiEndAnchored
+    check not search("\xF0a", re("(?:\\z|\\Z)()")).found
 
   test "a grapheme cluster has no byte bound":
     # ``\X`` runs over as many characters as the cluster holds, so no dmax
@@ -638,6 +676,203 @@ suite "a case-sensitive literal is compared as bytes":
     check not search("\xC0\x31", re("[1]")).found
     check not search("\xC0\x31", re("1|2")).found
 
+  test "the prefix is found past what consumes nothing, as Oniguruma's is":
+    # Oniguruma carries the exact string past a node of length 0, so ``f``
+    # at 1, inside the three bytes ``\xE9`` declares, is still tried there.
+    for p in [
+      "(\\b)?f", "(\\b)*f", "(\\b)??f", "(\\b|)f", "()f", "(?:)f", "(?i:)f", "(^)?f",
+      "(\\B)?f", "((?=f))f", "((?!x))f", "(?:(*FAIL)|)f", "a{0}f", "(a{0})f", "()+f",
+      "(?:(\\b)?)+f", "(?<n>\\b)?f", "(\\b)?\\Kf", "(\\b)?(?:f|f)", "(?>f)",
+      "(?>(\\b)?f)",
+    ]:
+      check search("\xE9foo", re(p)).matchSpan == 1 .. 2
+    check search("\xE9foo", re("(\\b)?fo")).matchSpan == 1 .. 3
+    check search("\xE9foo", re("(?>f)o")).matchSpan == 1 .. 3
+    check search("\xE9\xC3\xA9", re("(\\b)?\xC3\xA9")).matchSpan == 1 .. 3
+    check search("\xE9foo", re("(\\<)?f", {rfWordBeginEnd})).matchSpan == 1 .. 2
+    # Not past a node that may consume, nor where the anchor itself fails
+    # there (``\xE9fo`` decodes to a word character).
+    for p in [
+      "(\\b)?(?:f|g)", "(a)?f", "x?f", "(\\b)f", "(\\b)+f", "(?i)(\\b)?f", "(\\b)?f\\1"
+    ]:
+      check not search("\xE9foo", re(p)).found
+
+  test "an alternation keeps its prefix only where Oniguruma's slots agree":
+    # Oniguruma merges a branch that is one string (``sb``) only with another
+    # such branch, and a string read in a list (``sm``) only with another;
+    # a leading positive look-ahead's string fits both.
+    for p in [
+      "f|f",
+      "(f)|f",
+      "f+|f",
+      "(?>f)|f",
+      "fo|f",
+      "()f|()f",
+      "\\bf|\\Bf",
+      "(\\b)?f|()f",
+      "f()|f()",
+      "(?=f)f|f",
+      "f|(?=f)f",
+      "(?=f)f|\\bf",
+      "()(?=f)f|f",
+      "((?=f))f|f",
+      "(\\b)?f|(?=f)f",
+      "(?:f|f)|f",
+      "f(?i)|f",
+      # A trailing ``(?i:)`` makes a list, and so does a ``(?:...)`` reni
+      # splices into a string; one that is the whole branch does not.
+      "f()|f(?i:)",
+      "f(?-i:)|f()",
+      "(?:f(?i))|f()",
+      "f(?:o)|()fo",
+      "(?:f)o|fo()",
+      "(?:f)(?:o)|f(?:o)",
+      "(?:fo)|fo",
+      # A leading look-ahead's string survives the inner merge.
+      "(?=f)(?:f|f())",
+      "(?=f)(?:()f|f)",
+      "(?=f)(?:f|f())o",
+      "(?=f)(?:f|f())|(?=f)f",
+    ]:
+      check search("\xE9foo", re(p)).matchSpan.a == 1
+    for p in [
+      "()f|f", "f|()f", "(?:)f|f", "(?i:)f|f", "a{0}f|f", "(\\b)?f|f", "(?:()f|f)o",
+      "()fo|fa", "\\bf|f", "^f|f", "(?!x)f|f", "f$|f", "f\\b|f", "f|f()", "foo|fo(o)",
+      "f+o|fo", "(\\bf)|(f)", "(?:f|\\bf)|f", "()f|()f|f", "(?:(?=f)|)f|f",
+      "(?=[f])f|f", "(?=g)f|f", "f(?i:)|f", "(?:f(?i))|f", "f(?:o)|fo", "(?:f)o|fo",
+      "(?:f)(?:o)|fo", "f(?:o)()|fo",
+    ]:
+      check not search("\xE9foo", re(p)).found
+
+  test "a character written as a code is a string node of its own":
+    # Oniguruma gives ``\t``, ``\xHH``, ``\x{..}`` and octal escapes a string
+    # node each, and starts another after one: ``f\x6f`` is a list.  ``\.``
+    # stays in the string.
+    for p in [
+      r"f\x6f|()fo", r"\x66o|()fo", r"\x66\x6f|()fo", r"\x{66 6f}|()fo", r"f\146|()fo",
+      r"f\o{146}|()fo", r"\x66oo|()foo", r"\bf\x6f|f\x6f", r"(?!g)f\b|\x66o",
+    ]:
+      check search("\xE9foo", re(p)).matchSpan.a == 1
+    check search("\xE9f.o", re(r"f\.|f\.")).matchSpan == 1 .. 3
+    check search("\xE9f\to", re(r"\bf\t|f\t")).matchSpan == 1 .. 3
+    for p in [r"f\x6f|fo", r"\x66o|fo", r"\x{66 6f}|fo", r"f\146|fo", r"\x66oo|foo"]:
+      check not search("\xE9foo", re(p)).found
+    check not search("\xE9f.o", re(r"f\.|()f\.")).found
+
+  test "a repeat of a parted string stays a repeat of a list":
+    check search("\xE9fofo", re(r"(?:(?:f)o){2}|\bfofo")).matchSpan == 1 .. 5
+    check search("\xE9fofo", re("(?:f(?:o)){2}|()fofo")).matchSpan == 1 .. 5
+    check not search("\xE9fofo", re("(?:f(?:o)){2}|fofo")).found
+    # Read as that repeat by the optimizer port only: the matcher and the
+    # search hints take it written out, as for the same repeat without the
+    # parts.
+    check re(r"(?:e\x20){2}t").leadLit.str == "e e t"
+    check re(r"(?:(?:f)o){2}x").leadLit.str == "fofox"
+    check search("a e e t", re(r"(?:e\x20){2}t")).matchSpan == 2 .. 7
+    # A repeat of such a repeat stays one.
+    check search("\xE9fofofofo", re(r"(?:(?:(?:f)o){2}){2}|\bfofofofo")).matchSpan ==
+      1 .. 9
+
+  test "a leading look-ahead keeps its string, and only its own":
+    check search("\xE9foo", re(r"(?=f)(?:(?:f|\bf)|f)")).matchSpan == 1 .. 2
+    check search("\xE9foo", re(r"(?=f)(?:f|(?:f|\bf))")).matchSpan == 1 .. 2
+    # The branch after the look-ahead lost its string in the inner merge:
+    # only ``sb`` holds the look-ahead's, which ``^f`` (``sm``) does not meet.
+    check not search("\xE9foo", re("(?=f)(?:()f|f)|^f")).found
+    # What follows the look-ahead is measured in full, so the string a
+    # fixed distance on keeps its place: no early stop at ``[a-z]``.
+    for p in ["(?=a)(?:[a-z]|axyz)zzzz", "(?=a)(?:[a-z]|\\w\\w\\w\\w)zzzz"]:
+      check search("\xE9azzzz", re(p)).matchSpan == 1 .. 6
+    check search("\xE9azzzz", re("((?=a))(?:[a-z]|axyz)zzz")).matchSpan == 1 .. 5
+
+  test "nested look-aheads compile in linear time":
+    var p = "f"
+    for _ in 1 .. 60:
+      p = "(?=" & p & ")f|f"
+    check search("xfoo", re(p)).matchSpan == 1 .. 2
+
+  test "a list keeps the string Oniguruma rates best, not the leading one":
+    # A later string at a fixed distance wins (``oo`` over ``f``), and
+    # Oniguruma steps over characters to it: no start inside ``\xE9``.
+    for p in [
+      "()f|f(o|p)foobar", "()f|f(?=foo)o?", "(f)(o(o))|()(f)f+", "()f|f(?:(?:f)o){2}",
+      "(?:f)(?:(?:f)o){2}|()f", "((f)(o(o)))", "()((f)(o(o)))", "(\\b)?f((?>o)\\x6f)",
+    ]:
+      check not search("\xE9foo", re(p)).found
+    check not search("\xE9ofoo", re("(?>o)((?:fo)())")).found
+    check search("\xE9foo", re("()(o)|(o)(}())")).matchSpan == 3 .. 4
+    # One a variable distance away loses to the leading one, and a class of
+    # one-byte members is one byte wide.
+    check search("\xE9foo", re("of*|o.fo")).matchSpan == 2 .. 3
+    check search("\xE9foo", re("(o)f*|o[fo]fo")).matchSpan == 3 .. 4
+
+  test "a leading look-ahead's string is the prefix":
+    for p in ["(?=f)(?i)f|f", "(?=f)(?:f|g)", "(?=f)\\w", "(?=f).", "f|(?:(?=f)o)"]:
+      check search("\xE9foo", re(p)).matchSpan == 1 .. 2
+
+  test "a group holding a list is spliced into the list past its first element":
+    # As Oniguruma's parser does: ``()(?:(?=f)o)`` is the list
+    # ``()``, ``(?=f)``, ``o``, where the look-ahead's string leads.
+    check search("\xE9foo", re("f|()(?:(?=f)o)")).matchSpan == 1 .. 2
+    check not search("\xE9foo", re("f|(?:(?=f)o)()")).found
+    # A demoted capture is not spliced: Oniguruma replaces it by its body
+    # after parsing, a list of its own.
+    check not search("\xE9ofoo", re("(?<z>)o((?=f)fo)")).found
+    check not search("\xE9ofoo", re("o((?=f)fo)")).found
+
+  test "strings that meet across a splice join":
+    # ``reduce_string_list``: ``o`` and ``ff`` are one string ``off``, which
+    # rates above the leading ``fo``; with ``()`` between, they stay apart.
+    check not search("\xE9foo", re("fo[a-z](?:(?=o)o)ff|fo()")).found
+    check search("\xE9foo", re("fo[a-z](?:(?=o)o)()ff|fo()")).matchSpan == 1 .. 3
+    # A written-out repeat (``o{2}``) joins nothing: Oniguruma writes it out
+    # after joining.
+    check search("\xC3foo", re("(?:fo|f\u00E9)o(?:(?=o)o)o{2}|(?=f)(?:fo|f\u00E9)")).matchSpan ==
+      1 .. 3
+
+  test "a lead string a character scan looks for":
+    # Oniguruma rates the later ``longstring`` best, so the scan walks
+    # characters; it still looks for the leading ``foo`` whole, and steps
+    # past a hit inside a character to the next start the walk reaches.
+    # libonig 6.9.10 finds 1..15 on the malformed subject: it searches for
+    # ``longstring`` at its distance and tries the starts inside ``\xE9``'s
+    # span, which the character walk steps over.  The answers below are
+    # this scan's; the distance search (``fix/dist-exact-scan``) gives
+    # Oniguruma's.
+    let r = re("foo(?:a|b)longstring")
+    check not r.literalScan
+    check r.leadLit.kind == rlString
+    check r.altScan
+    check search("xx fooalongstring", r).matchSpan == 3 .. 17
+    check search("\xE9fooalongstring fooblongstring", r).matchSpan == 16 .. 30
+    var spans: seq[string]
+    for m in findAll("\xE9fooalongstring fooblongstring fooalongstring", r):
+      spans.add($m.matchSpan.a & ".." & $m.matchSpan.b)
+    check spans == @["16..30", "31..45"]
+
+  test "an absent function has no upper bound to the optimizer":
+    # Oniguruma builds ``(?~)`` and ``(?~X)`` around a ``\O*`` loop, and the
+    # range cutter ``(?~|X)`` around a repeat: the ``a`` after them sits at
+    # an unbounded distance, not at the start, so the scan walks characters
+    # and never tries the ``a`` inside ``\xC0``'s bytes.  ``(?~|)`` is zero
+    # width.  libonig 6.9.10's answers.
+    check not search("\xC0a\n", re("(?~)a")).found
+    check not search("\xC0a\n", re("(?~|b)a")).found
+    check search("\xC0a\n", re("(?~|)a")).matchSpan == 1 .. 2
+    check search("xa", re("(?~)a")).matchSpan == 1 .. 2
+
+  test "a lead string hit inside a character resumes the search past it":
+    # The scan walks characters and looks for the leading ``ab`` whole; a
+    # hit inside a character resumes the search past it, rather than trying
+    # every ``a`` before it, which once took quadratic time.  libonig 6.9.10
+    # finds 4001..4010, inside ``\xC3``'s span, as for ``longstring`` above;
+    # the speed is what this pins.
+    let r = re("(ab)[cd]efghij(?(1)|)")
+    check not r.literalScan
+    check r.leadLit.kind == rlString and r.altScan
+    let subject = "a ".repeat(2000) & "\xC3abcefghij abcefghij"
+    check search(subject, r).matchSpan == 4011 .. 4020
+
   test "a backreference is compared as bytes too":
     check search("\xC0\xB1\xC0\xB1", re("(.)\\1")).matchSpan == 0 .. 4
     check not search("\xC3\xA9\xE0\x83\xA9", re("(.)\\1")).found
@@ -733,7 +968,20 @@ suite "the hints and the scans agree by construction":
     "[^a]{2,0}",
   ]
 
-  const Anchors = ["", "\\z", "\\Z", "$", "^", "\\b", "\\B", "(?m)^", "(?m)$", "\\A"]
+  const Anchors = [
+    "",
+    "\\z",
+    "\\Z",
+    "$",
+    "^",
+    "\\b",
+    "\\B",
+    "(?m)^",
+    "(?m)$",
+    "\\A",
+    # Consumes nothing, so the scans read the body's first byte past it.
+    "(\\b)?",
+  ]
     ## ``\G`` is deliberately absent: it is defined against the position the
     ## search *started* from, so ``matchAt`` at any other position asks a
     ## different question and neither invariant below can read the answer.
@@ -807,7 +1055,9 @@ suite "the hints and the scans agree by construction":
     while preEnd > 0 and (subject[preEnd].uint8 and 0xC0'u8) == 0x80'u8:
       dec preEnd
     let minSemiEnd =
-      if subject[preEnd] == '\n':
+      if rx.semiEndBuf:
+        subject.len
+      elif subject[preEnd] == '\n':
         if preEnd == 0:
           return 0
         preEnd
@@ -817,12 +1067,13 @@ suite "the hints and the scans agree by construction":
       return 0
     result = minSemiEnd - dmax
     if result < subject.len:
-      # Right-adjust to a character head.
+      # Right-adjust to a character head, past the end if the lead declares
+      # more bytes than are left: then no start is left.
       var q = result
       while q > 0 and (subject[q].uint8 and 0xC0'u8) == 0x80'u8:
         dec q
       if q < result:
-        result = min(q + encLen(subject[q].uint8), subject.len)
+        result = q + encLen(subject[q].uint8)
 
   proc bruteForce(subject: string, rx: Regex): Match =
     ## Walk the character chain from the window start and take the first
@@ -835,9 +1086,10 @@ suite "the hints and the scans agree by construction":
         return m
       if p >= subject.len:
         break
-      # Clamped, like ``nextScanPos``: a sequence truncated by the end must
-      # not step over the end position, where the end anchors match.
-      p = min(p + encLen(subject[p].uint8), subject.len)
+      # Unclamped, as ``onig_search`` steps: a sequence truncated by the
+      # end steps over the end position, which only an anchor's jump
+      # reaches then.
+      p = p + encLen(subject[p].uint8)
     result.found = false
 
   proc bruteForceBackward(subject: string, rx: Regex): Match =
@@ -964,14 +1216,19 @@ suite "the hints and the scans agree by construction":
         if bruteForceBackward(subject, plain).found:
           check searchBackward(subject, rx).found
 
-  test "the end of the subject is a start position, however it is reached":
-    # A sequence truncated by the end declares more bytes than are there.
-    # Stepping by the declared length would jump over ``subject.len``, and
-    # the anchors that only match there would stop matching.
+  test "the end of the subject is reached past a truncated sequence by a jump":
+    # A sequence truncated by the end declares more bytes than are there,
+    # and stepping by the declared length jumps over ``subject.len``, as in
+    # ``onig_search``.  ``\z`` and ``\Z`` jump to the end themselves;
+    # ``$`` gets no jump (``ANCR_END_LINE``) and so no match (libonig
+    # 6.9.10).
     for pattern in ["\\z", "\\Z", "$"]:
       let rx = re(pattern)
       for subject in ["a\xC0", "a\xE3\x81", "\x00\x00\xC0", "\xF0\x9F"]:
-        check search(subject, rx).matchSpan == subject.len .. subject.len
+        if pattern == "$":
+          check not search(subject, rx).found
+        else:
+          check search(subject, rx).matchSpan == subject.len .. subject.len
     # ``\b`` holds at the end after a word character, and the forward and
     # backward scans have to agree that the position is reachable.
     let wb = re("\\b")
@@ -1061,17 +1318,57 @@ suite "backward stepping and zero-width iteration":
     check search(S, re("(?<=\\w)")).found
     check matchAt(S, re("\\b"), 3).found
 
-  test "a byte covered by nothing reads as itself, not as a sequence past pos":
-    # In "\xC0\xC2\xA9" nothing ends at offset 2, so the byte before it stands
-    # for itself and reads as 0xC2 = U+00C2 (a word char), not as the U+00A9
-    # (not a word char) that the sequence starting at 1 would run *past* 2 to
-    # spell.  The character at 2 is the lone byte 0xA9, also not a word char,
-    # so \b sees exactly one word side and matches.  (Lookbehind asks a
-    # stricter question — the character it consumes must *end* at 2 — and so
-    # matches at neither reading.)
+  test "\\b reads the sequence before pos past it, as Oniguruma does":
+    # In "\xC0\xC2\xA9" nothing ends at offset 2.  ``\b`` reads the character
+    # before it as Oniguruma does (``onigPrevCode``): from the lead at 1,
+    # through the bytes it declares, past 2, so U+00A9, not a word char.
+    # The character at 2 is the lone byte 0xA9, not a word char either, so
+    # ``\b`` does not hold (libonig 6.9.10).  Look-behind asks another
+    # question -- the character it consumes must *end* at 2 -- and matches
+    # neither.
     const S = "\xC0\xC2\xA9"
-    check matchAt(S, re("\\b"), 2).found
+    check not matchAt(S, re("\\b"), 2).found
     check not matchAt(S, re("(?<=\\w)"), 2).found
+
+  test "onigPrevCode's memo gives the walk's answer in any query order":
+    # Past a character's length the walk back goes through ``PrevHead``.
+    # Queries jump back and forth over long continuation runs and run
+    # heads; each must land where the plain walk does.
+    proc plainHead(s: string, pos: int): int =
+      result = pos - 1
+      while result > 0 and (s[result].uint8 and 0xC0'u8) == 0x80'u8:
+        dec result
+
+    var rng = 12345'u32
+    proc next(): int =
+      rng = rng * 1664525'u32 + 1013904223'u32
+      int(rng shr 8)
+
+    const Bytes = ['\x80', '\xBF', '\xA9', '\xC3', '\xE3', '\xF0', 'a', ' ']
+    for round in 0 ..< 200:
+      var s = ""
+      for i in 0 ..< 1 + next() mod 60:
+        # Mostly continuation bytes, so runs grow past the near walk.
+        s.add(
+          if next() mod 4 == 0:
+            Bytes[next() mod Bytes.len]
+          else:
+            '\x80'
+        )
+      var memo: PrevHead
+      for q in 0 ..< 80:
+        let pos = 1 + next() mod s.len
+        check onigPrevCode(s, pos, memo) == onigCodeAt(s, plainHead(s, pos))
+
+  test "\\b over a long continuation run is linear":
+    # Each test walked the whole run back before the memo: 80 KB took
+    # 868 ms, quadratic.  A step limit counts no such walk, so the check is
+    # the time itself, with a wide margin.
+    let s = "\x80".repeat(400_000)
+    let t = cpuTime()
+    check not search(s, re("x*\\b")).found
+    check not search(s, re("\\b[^a]")).found
+    check cpuTime() - t < 2.0
 
   test "grapheme and word segmentation step back the same way":
     # The look-back scans inside \X and (?y{w}) used to walk continuation
