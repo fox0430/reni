@@ -4814,6 +4814,106 @@ proc matchPrefix(
           result = s
           prefixBranched = p.branched
 
+proc leadSkipTail(
+    node: Node, flags: RegexFlags, prefix: var set[uint8], folded: var bool
+): tuple[tail: Node, flags: RegexFlags] =
+  ## The rest of the pattern past its leading repeats of what [consumable]
+  ## states (``\s*``, ``\s+``) and the zero-width nodes among them, their
+  ## bytes in ``prefix``; ``tail`` nil where there is no such repeat or no
+  ## rest.  Through a flag group, a group or a capture around the whole
+  ## concatenation or first in it.
+  case node.kind
+  of nkFlagGroup:
+    if node.flagBody != nil:
+      return leadSkipTail(
+        node.flagBody, flags + node.flagsOn - node.flagsOff, prefix, folded
+      )
+  of nkGroup:
+    return leadSkipTail(node.groupBody, flags, prefix, folded)
+  of nkCapture:
+    return leadSkipTail(node.captureBody, flags, prefix, folded)
+  of nkNamedCapture:
+    return leadSkipTail(node.namedCaptureBody, flags, prefix, folded)
+  of nkConcat:
+    if node.children.len > 0 and
+        node.children[0].kind in {nkFlagGroup, nkGroup, nkCapture, nkNamedCapture}:
+      # Every match begins with the first child's: its rest begins one.
+      return leadSkipTail(node.children[0], flags, prefix, folded)
+    var k = 0
+    var repeats = 0
+    while k < node.children.len:
+      let child = node.children[k]
+      if child.kind == nkQuantifier and child.quantMax != 0:
+        if not consumable(child.quantBody, flags, prefix, folded):
+          return
+        inc repeats
+      elif child.kind != nkAnchor:
+        break
+      inc k
+    if repeats == 0 or k == node.children.len:
+      return
+    let rest =
+      if k == node.children.len - 1:
+        node.children[k]
+      else:
+        Node(kind: nkConcat, children: node.children[k ..^ 1])
+    return (rest, flags)
+  else:
+    discard
+
+proc leadSkipRegion(
+    ast: Node,
+    flags: RegexFlags,
+    rb: RequiredByteInfo,
+    fold: RequiredLiteral,
+    fc: FirstCharInfo,
+    scan: PrefixScan,
+    lead: RequiredLiteral,
+    ahead, calls: bool,
+    cache: FirstCharCache,
+    prefix: var set[uint8],
+): PrefixScan =
+  ## The prefix scan of what a pattern's leading repeats are followed by
+  ## (``(Empty|False|…)`` of ``\s*\b(Empty|False|…)\b``), where the region
+  ## has nothing else to start from (no required byte, no fold string), and
+  ## it leaves [FoldGain] times fewer positions than the search's own scan
+  ## ([startRate]).  The repeats' bytes go in ``prefix``: a match begins
+  ## where the walk back over them from an occurrence stops, or later.  nil
+  ## otherwise.  ``calls``: the parser saw a ``\g<…>`` (``p.sawCall``), which
+  ## refuses as under [foldRegion], read from the parser because
+  ## [hasSubexpCall]'s walk cost every pattern's compile; ``cache`` is
+  ## [annotateTree]'s.  (notes/GREP_WORKLOAD.md §3.26)
+  if rb.valid or fold.kind != rlNone:
+    return
+  let rate = startRate(fc, scan, lead)
+  if rate <= FoldStartRate or calls:
+    # The scan leaves few starts already: as [foldRegion]'s gate, and the
+    # walks below cost every pattern's compile.
+    return
+  # ``folded`` is [consumable]'s and goes unread: ``re`` drops a region read
+  # under a fold flag where its byte is commoner than the prefix, and this
+  # region already starts from a prefix scan.
+  var folded = false
+  var bytes: set[uint8]
+  let (tail, tailFlags) = leadSkipTail(ast, flags, bytes, folded)
+  if tail == nil:
+    return
+  let tfc =
+    if ahead:
+      extractSearchFirstChar(tail, tailFlags)
+    else:
+      # A concat may be the one [leadSkipTail] built, freed on return: the
+      # cache is keyed by node address, so it must not hold it.
+      extractFirstChar(tail, tailFlags, if tail.kind == nkConcat: nil else: cache)
+  if tfc.kind != fcByteSet:
+    return
+  var branched = false
+  let s = matchPrefix(tail, tailFlags, tfc, branched)
+  if s == nil or scanRate(s) * FoldGain >= rate:
+    return
+  prefix = bytes
+  s
+
 proc prefixPicksLines(
     prefix: PrefixScan, lineLit: RequiredLiteral, flags: RegexFlags
 ): bool =
@@ -6329,7 +6429,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     prefix, leadLit,
   )
   var foldPrefix: set[uint8]
-  let regionFold = foldRegion(
+  var regionFold = foldRegion(
     ast, finalFlags, requiredByte, requiredLit, firstChar, prefix, leadLit, foldPrefix
   )
   if regionFold.kind == rlFoldString:
@@ -6337,11 +6437,25 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     # chain.
     requiredByte.regionOk = true
     requiredByte.prefix = foldPrefix
+  var skipPrefix: set[uint8]
+  let regionScan = leadSkipRegion(
+    ast, finalFlags, requiredByte, regionFold, firstChar, prefix, leadLit, p.sawAhead,
+    p.sawCall, firstCharCache, skipPrefix,
+  )
+  if regionScan != nil:
+    # Nor a string: from what the leading repeats are followed by.  An
+    # empty ``rlSet``, a marker only: read the scan, never ``set``.
+    regionFold = RequiredLiteral(kind: rlSet)
+    requiredByte.regionOk = true
+    requiredByte.prefix = skipPrefix
   when not defined(release):
     # The tree is final here: the matcher reads these marks as they stand.
     if folds:
       doAssert foldMarksHold(ast, false),
         "a literal or string built after markFoldedRuns"
+    # The search takes the region by ``regionFold`` and [findRegionFold] picks
+    # its scan by ``regionScan``.
+    doAssert (regionFold.kind == rlSet) == (regionScan != nil)
   result = initRegex(
     pattern = pattern,
     ast = ast,
@@ -6391,6 +6505,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
         regionFold.kind == rlNone,
     ),
     regionFold = regionFold,
+    regionScan = regionScan,
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime

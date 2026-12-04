@@ -1114,7 +1114,8 @@ type
       ## gates it: the walk read a leaf under a fold flag, the scan reads a
       ## prefix (``leadScan`` has runs), and that prefix is rarer than
       ## ``byte``.  Without ``valid``, by an occurrence of
-      ## ``Regex.regionFold`` instead.
+      ## ``Regex.regionFold`` instead, or under its ``rlSet`` by a hit of
+      ## ``Regex.regionScan``, ``prefix`` the leading repeats' bytes.
     prefix*: set[uint8]
       ## Bytes consumable before ``byte``; a superset moves the bound left,
       ## a missing byte is unsound.
@@ -1357,8 +1358,15 @@ type
       ## ``regionOk`` holds and its ``prefix`` is what every match consumes
       ## before the string, which every match holds after its start ([re]).
       ## The scan looks for it as for ``requiredLit``'s ([findFoldNeedle]) and
-      ## walks back from where it begins.  ``rlNone`` otherwise.  Last, for
-      ## the reason ``repeatCopies`` gives.
+      ## walks back from where it begins.  ``rlSet`` where it starts from
+      ## ``regionScan``: a marker, its ``set`` empty, so never read it as a
+      ## required set.  ``rlNone`` otherwise.
+    regionScan: PrefixScan
+      ## Under ``regionFold.kind == rlSet``: the prefix scan of what the
+      ## pattern's leading repeats are followed by, ``requiredByte.prefix``
+      ## their bytes.  The scan looks for it ([findPrefix]) and walks back
+      ## from each hit as from the string's.  nil otherwise.  Last, for the
+      ## reason ``repeatCopies`` gives.
 
   Span* = object
     ## Half-open byte range [a, b). `a` is the start (inclusive), `b` is
@@ -1627,9 +1635,16 @@ proc findRegionFold*(
     data: ptr UncheckedArray[char], start, size: int, r: Regex
 ): int {.noinline, raises: [].} =
   ## Where ``r.regionFold`` first begins in ``data[start ..< size]``, or -1
-  ## ([findFoldNeedle]).  Out of line, for the scan's region step: the call
+  ## ([findFoldNeedle]); under ``r.regionScan`` where it first holds
+  ## ([findPrefix]), ``r.regionFold`` then an empty ``rlSet`` marker.  Out of line, for the scan's region step: the call
   ## written out there with the literal's fields moved gcc's inlining of
   ## ``pushChoice`` into ``runMachine``.
+  if r.regionScan != nil:
+    return
+      if start >= size:
+        -1
+      else:
+        findPrefix(data, start, size, r.regionScan)
   let lit = r.regionFold.addr
   if start + lit.str.len > size:
     return -1
@@ -1902,6 +1917,7 @@ proc initRegex*(
     leadLit: RequiredLiteral = RequiredLiteral(),
     regionChain: RegionChain = nil,
     regionFold: RequiredLiteral = RequiredLiteral(),
+    regionScan: PrefixScan = nil,
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -1960,6 +1976,7 @@ proc initRegex*(
     leadLit: leadLit,
     regionChain: regionChain,
     regionFold: regionFold,
+    regionScan: regionScan,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =

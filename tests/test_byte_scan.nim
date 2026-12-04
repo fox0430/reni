@@ -44,10 +44,12 @@ proc withRegion(r: Regex): Regex =
   result.regionChain = regionChainOf(r.ast, r.flags, result.requiredByte, path, true)
 
 proc withoutFoldRegion(r: Regex): Regex =
-  ## ``r`` without the region a caseless string starts ([Regex.regionFold]).
+  ## ``r`` without the region a caseless string starts ([Regex.regionFold]),
+  ## or what its leading repeats are followed by ([Regex.regionScan]).
   result = r
   if r.regionFold.kind != rlNone:
     result.regionFold = RequiredLiteral()
+    result.regionScan = nil
     result.requiredByte.regionOk = false
     result.requiredByte.prefix = {}
 
@@ -421,7 +423,7 @@ proc bucketCount(ps: PrefixScan): int =
   countSetBits(bits)
 
 proc byteAtATime(r: Regex): Regex =
-  result = r
+  result = withoutFoldRegion(r)
   result.leadScan = ByteSetScan()
   result.requiredScan = ByteSetScan()
   result.lineScan = ByteSetScan()
@@ -1098,7 +1100,7 @@ suite "a required fold string":
   # alike) joins a required string compared with each such byte ORed with
   # 0x20 ([findFoldNeedle]); the same ``Regex`` without it tries every start.
   proc withoutString(r: Regex): Regex =
-    result = withoutFoldRegion(byteAtATime(r))
+    result = byteAtATime(r)
     result.requiredLit = RequiredLiteral()
     result.lineLit = RequiredLiteral()
 
@@ -1323,6 +1325,79 @@ suite "a region from a fold string":
             check firstFrom(s, fast, start) == firstFrom(s, slow, start)
             check ctxFrom(fastCtx, s, fast, start) == ctxFrom(slowCtx, s, slow, start)
           check spansOf(fastCtx, s, fast) == spansOf(slowCtx, s, slow)
+
+suite "a region past leading repeats":
+  # Without a required byte or a fold string, the scan walks back from where
+  # what the leading repeats are followed by may begin ([Regex.regionScan]),
+  # over the repeats' bytes (notes/GREP_WORKLOAD.md §3.26).
+  proc skips(pattern: string, flags: RegexFlags = {}): bool =
+    let r = re(pattern, flags)
+    result = r.regionScan != nil
+    if result:
+      check r.regionFold.kind == rlSet
+      check not r.requiredByte.valid
+      check r.requiredByte.regionOk
+      check r.regionChain == nil
+
+  when BlockScan:
+    # Without the block scan there is no prefix scan to start from.
+    test "taken past a leading run":
+      check skips("\\s*\\b(Empty|False|Nothing|Null|True)\\b")
+      if shuffleWidth() > 0:
+        # By its sets alone the caseless rest is not rare enough.
+        check skips("(?i:\\s*\\b(Empty|False|Nothing|Null|True)\\b)")
+      check skips("\\s*(?:foo|bar)")
+      check skips("\\s+(?:TODO|FIXME)")
+      check skips("^\\s*(proc|func|var|let|const)\\b")
+      check skips("\\s*(?:foo|bar)", {rfLineMode})
+      let p = re("\\s*(?:foo|bar)").requiredByte.prefix
+      check {uint8(' '), uint8('\t'), uint8('\n'), 0xC2'u8, 0xA0'u8} <= p
+      check uint8('f') notin p and uint8('b') notin p
+
+  test "none without a leading run, or where something else starts it":
+    check not skips("(?:foo|bar)")
+    check not skips("\\s+error")
+    check re("\\s+error").requiredByte.valid
+    check not skips("(?i)\\s+todo")
+    check re("(?i)\\s+todo").regionFold.kind == rlFoldString
+    check not skips("\\s*")
+    check not skips("\\s*(?:foo|)")
+    check not skips("(?<n>\\s*(?:foo|bar))\\g<n>")
+
+  when BlockScan:
+    test "agrees with every start tried":
+      const patterns = [
+        "\\s*\\b(Empty|False|Nothing|Null|True)\\b",
+        "(?i:\\s*\\b(Empty|False|Nothing|Null|True)\\b)", "\\s*(?:foo|bar)",
+        "\\s+(?:TODO|FIXME)", "^\\s*(proc|func|var)\\b", "(\\s*(?:foo|bar))x?",
+        "\\s*?(?:foo|bar)", "\\s*+(?:foo|bar)", "[ab]*\\s*(?:foo|bar)",
+      ]
+      const atoms = [
+        "foo", "bar", "FOO", "Foo", "Empty", "EMPTY", "empty", "Null", "nul", "True",
+        "TODO", "FIXME", "proc", "var", "a", "b", "x", " ", "  ", "\t", "\n", "\r\n",
+        "\u00A0", "\u3000", "\u2028", "\xA0", "\xC2", "\xE3\x80", "\xC0\xA0", "ﬀ",
+        "K", "-",
+      ]
+      var r = initRand(20261204)
+      for pattern in patterns:
+        for flags in [RegexFlags({}), {rfLineMode}]:
+          let fast = re(pattern, flags)
+          if fast.regionScan == nil:
+            # The caseless pattern without buckets ("taken past a leading run").
+            check shuffleWidth() == 0
+            check pattern.startsWith("(?i")
+            continue
+          let slow = withoutFoldRegion(fast)
+          let fastCtx = newMatchContext()
+          let slowCtx = newMatchContext()
+          for round in 0 ..< 300:
+            var s = ""
+            for _ in 0 ..< r.rand(40):
+              s.add atoms[r.rand(atoms.high)]
+            for start in 0 .. s.len:
+              check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+              check ctxFrom(fastCtx, s, fast, start) == ctxFrom(slowCtx, s, slow, start)
+            check spansOf(fastCtx, s, fast) == spansOf(slowCtx, s, slow)
 
 suite "findNeedle":
   test "agrees with find, under sixteen starts and over":
