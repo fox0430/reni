@@ -4814,6 +4814,69 @@ proc matchPrefix(
           result = s
           prefixBranched = p.branched
 
+proc leadSkipAll(
+    node: Node,
+    flags: RegexFlags,
+    prefix: var set[uint8],
+    folded: var bool,
+    repeats: var int,
+): bool =
+  ## Whether ``node`` is wholly leading repeats of what [consumable] states
+  ## and zero-width anchors (``(\s*)``, ``(?:^\s+)``), their bytes in
+  ## ``prefix``, the repeats counted in ``repeats``.
+  case node.kind
+  of nkQuantifier:
+    if node.quantMax == 0 or not consumable(node.quantBody, flags, prefix, folded):
+      return false
+    inc repeats
+    true
+  of nkAnchor:
+    true
+  of nkFlagGroup:
+    # One without a body sets the flags for the rest of its concatenation.
+    node.flagBody != nil and
+      leadSkipAll(
+        node.flagBody, flags + node.flagsOn - node.flagsOff, prefix, folded, repeats
+      )
+  of nkGroup:
+    leadSkipAll(node.groupBody, flags, prefix, folded, repeats)
+  of nkCapture:
+    leadSkipAll(node.captureBody, flags, prefix, folded, repeats)
+  of nkNamedCapture:
+    leadSkipAll(node.namedCaptureBody, flags, prefix, folded, repeats)
+  of nkConcat:
+    for child in node.children.view:
+      if not leadSkipAll(child, flags, prefix, folded, repeats):
+        return false
+    true
+  else:
+    false
+
+proc skipsEmpty(node: Node): bool =
+  ## Whether ``node`` is wholly repeats of no required iteration and
+  ## zero-width anchors (``(\s*)``, ``()``, ``(\b)``): a rest [leadSkipTail]
+  ## looks past for one that must consume.
+  case node.kind
+  of nkQuantifier:
+    node.quantMin == 0
+  of nkAnchor:
+    true
+  of nkFlagGroup:
+    node.flagBody == nil or skipsEmpty(node.flagBody)
+  of nkGroup:
+    skipsEmpty(node.groupBody)
+  of nkCapture:
+    skipsEmpty(node.captureBody)
+  of nkNamedCapture:
+    skipsEmpty(node.namedCaptureBody)
+  of nkConcat:
+    for child in node.children.view:
+      if not skipsEmpty(child):
+        return false
+    true
+  else:
+    false
+
 proc leadSkipTail(
     node: Node, flags: RegexFlags, prefix: var set[uint8], folded: var bool
 ): tuple[tail: Node, flags: RegexFlags] =
@@ -4821,7 +4884,13 @@ proc leadSkipTail(
   ## states (``\s*``, ``\s+``) and the zero-width nodes among them, their
   ## bytes in ``prefix``; ``tail`` nil where there is no such repeat or no
   ## rest.  Through a flag group, a group or a capture around the whole
-  ## concatenation or first in it.
+  ## concatenation, or one in it that every child before it skips; a group
+  ## or capture that is wholly such repeats is skipped (``^(\s*)(?:proc|…)``).
+  ## Where every child is skipped, the rest is the last repeat that takes an
+  ## iteration (``(?:TODO|FIXME)+`` of ``\s*(?:TODO|FIXME)+``) or group that
+  ## is not [skipsEmpty], the rest of that group where it has one
+  ## (``(\s*(?:foo|bar)+)x?``).
+  const Groups = {nkFlagGroup, nkGroup, nkCapture, nkNamedCapture}
   case node.kind
   of nkFlagGroup:
     if node.flagBody != nil:
@@ -4835,10 +4904,9 @@ proc leadSkipTail(
   of nkNamedCapture:
     return leadSkipTail(node.namedCaptureBody, flags, prefix, folded)
   of nkConcat:
-    if node.children.len > 0 and
-        node.children[0].kind in {nkFlagGroup, nkGroup, nkCapture, nkNamedCapture}:
-      # Every match begins with the first child's: its rest begins one.
-      return leadSkipTail(node.children[0], flags, prefix, folded)
+    # What the caller skipped before this concat: the loop below adds every
+    # skipped child to ``prefix``, the branch where all are skipped starts over.
+    let start = prefix
     var k = 0
     var repeats = 0
     while k < node.children.len:
@@ -4847,11 +4915,61 @@ proc leadSkipTail(
         if not consumable(child.quantBody, flags, prefix, folded):
           return
         inc repeats
+      elif child.kind in Groups:
+        var inner = prefix
+        var innerFolded = folded
+        var innerRepeats = repeats
+        if leadSkipAll(child, flags, inner, innerFolded, innerRepeats):
+          prefix = inner
+          folded = innerFolded
+          repeats = innerRepeats
+        else:
+          # Every match of the rest begins with this child's: its rest
+          # begins one.
+          inner = prefix
+          innerFolded = folded
+          let (t, tf) = leadSkipTail(child, flags, inner, innerFolded)
+          if t != nil:
+            prefix = inner
+            folded = innerFolded
+            return (t, tf)
+          break
       elif child.kind != nkAnchor:
         break
       inc k
-    if repeats == 0 or k == node.children.len:
+    if repeats == 0:
       return
+    if k == node.children.len:
+      # Every child skipped: the rest is the last one that must consume,
+      # the bytes of those before it on top of ``start``.
+      var j = node.children.high
+      while j > 0:
+        let c = node.children[j]
+        if c.kind == nkQuantifier and c.quantMin >= 1 or
+            c.kind in Groups and not skipsEmpty(c):
+          break
+        dec j
+      var bytes = start
+      var f = folded
+      repeats = 0
+      for i in 0 ..< j:
+        discard leadSkipAll(node.children[i], flags, bytes, f, repeats)
+      let c = node.children[j]
+      if c.kind in Groups:
+        # Its own leading repeats are skipped too: every match of the rest
+        # begins with a match of the group's rest.
+        var inner = bytes
+        var innerFolded = f
+        let (t, tf) = leadSkipTail(c, flags, inner, innerFolded)
+        if t != nil:
+          prefix = inner
+          folded = innerFolded
+          return (t, tf)
+      if repeats == 0:
+        return
+      prefix = bytes
+      folded = f
+      k = j
     let rest =
       if k == node.children.len - 1:
         node.children[k]
