@@ -1354,6 +1354,28 @@ suite "a region past leading repeats":
       check {uint8(' '), uint8('\t'), uint8('\n'), 0xC2'u8, 0xA0'u8} <= p
       check uint8('f') notin p and uint8('b') notin p
 
+    test "taken past repeats in a group, and before a repeated rest":
+      check skips("(\\s+)(?:TODO|FIXME)")
+      check skips("^(\\s*)(?:proc|func|var|let|const)\\b")
+      check skips("(?:\\s*)(?:foo|bar)")
+      check skips("(?<sp>\\s*)(?:foo|bar)")
+      check skips("(?:^\\s*)(?:foo|bar)")
+      check skips("(\\s*)(\\s*)(?:foo|bar)")
+      check skips("\\s*(\\s*(?:foo|bar))")
+      check skips("\\s*(?:TODO|FIXME)+")
+      check skips("\\s*(?:TODO|FIXME)+\\s*")
+      check skips("\\s*((?:TODO|FIXME)+)")
+      check skips("\\s*(?:foo|bar)+(\\s*)")
+      check skips("\\s*(?:foo|bar)+()")
+      check skips("\\s*(?:foo|bar)+(\\b)")
+      check skips("\\s*(?:foo|bar)+(?:x?)")
+      check skips("(\\s*(?:foo|bar)+)x?")
+      check skips("\\s*(\\s*(?:foo|bar)+)x?")
+      let p = re("(\\s+)(?:TODO|FIXME)").requiredByte.prefix
+      check uint8(' ') in p and uint8('T') notin p
+      let q = re("\\s*(?:TODO|FIXME)+").requiredByte.prefix
+      check uint8(' ') in q and uint8('T') notin q and uint8('F') notin q
+
   test "none without a leading run, or where something else starts it":
     check not skips("(?:foo|bar)")
     check not skips("\\s+error")
@@ -1363,6 +1385,9 @@ suite "a region past leading repeats":
     check not skips("\\s*")
     check not skips("\\s*(?:foo|)")
     check not skips("(?<n>\\s*(?:foo|bar))\\g<n>")
+    check not skips("(\\s*)")
+    check not skips("(\\s*)(?:foo)*")
+    check not skips("\\s*(?:foo|bar)*")
 
   when BlockScan:
     test "agrees with every start tried":
@@ -1371,6 +1396,12 @@ suite "a region past leading repeats":
         "(?i:\\s*\\b(Empty|False|Nothing|Null|True)\\b)", "\\s*(?:foo|bar)",
         "\\s+(?:TODO|FIXME)", "^\\s*(proc|func|var)\\b", "(\\s*(?:foo|bar))x?",
         "\\s*?(?:foo|bar)", "\\s*+(?:foo|bar)", "[ab]*\\s*(?:foo|bar)",
+        "(\\s+)(?:TODO|FIXME)", "^(\\s*)(?:proc|func|var)\\b", "(?:\\s*)(?:foo|bar)",
+        "(?:^\\s*)(?:foo|bar)", "(\\s*)(\\s*)(?:foo|bar)", "\\s*(\\s*(?:foo|bar))",
+        "\\s*(?:TODO|FIXME)+", "\\s*(?:foo|bar)+\\s*", "\\s*((?:foo|bar)+)",
+        "(\\s*)(?:foo|bar)\\1", "\\s*(?:foo|bar)+(\\s*)", "\\s*(?:foo|bar)+()",
+        "\\s*(?:foo|bar)+(\\b)", "(\\s*(?:foo|bar)+)x?", "\\s*(\\s*(?:foo|bar)+)x?",
+        "(\\s*(?:foo|bar)+)(\\s*)",
       ]
       const atoms = [
         "foo", "bar", "FOO", "Foo", "Empty", "EMPTY", "empty", "Null", "nul", "True",
