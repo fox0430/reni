@@ -1338,8 +1338,9 @@ type
     leadLit: RequiredLiteral
       ## ``rlString`` where every match begins with this string of two bytes
       ## or more, compared byte for byte (``literalScan``, ``fcByte`` of its
-      ## first byte), outside ``rfLineMode``: the scan looks for starts by
-      ## the whole string ([findNeedle]) rather than its first byte.
+      ## first byte): the scan looks for starts by the whole string
+      ## ([findNeedle]) rather than its first byte, under ``rfLineMode``
+      ## inside each line it searches.
       ## ``rlNone`` otherwise.  Last, for the reason ``requiredLit`` gives.
     regionChain: RegionChain
       ## Under ``requiredByte.regionOk``, where the byte is not in its
@@ -1367,6 +1368,13 @@ type
       ## their bytes.  The scan looks for it ([findPrefix]) and walks back
       ## from each hit as from the string's.  nil otherwise.  Last, for the
       ## reason ``repeatCopies`` gives.
+    leadIsLine: bool
+      ## Under ``rfLineMode``: ``leadLit`` is ``rlString`` and line mode picks
+      ## its candidates by the same string (``lineLit``, neither ``lineRun``
+      ## nor ``prefixLines``), so a candidate is where the scan inside its
+      ## line finds it first.  Decided here rather than compared per search,
+      ## +0.75% of ``todo:``'s instructions.  Last, for the reason
+      ## ``repeatCopies`` gives.
 
   Span* = object
     ## Half-open byte range [a, b). `a` is the start (inclusive), `b` is
@@ -1622,6 +1630,9 @@ proc lineScan*(r: Regex): lent ByteSetScan {.inline.} =
 proc leadLit*(r: Regex): lent RequiredLiteral {.inline.} =
   ## Borrowed, like [requiredByte].
   r.leadLit
+
+proc leadIsLine*(r: Regex): bool {.inline.} =
+  r.leadIsLine
 
 proc regionChain*(r: Regex): lent RegionChain {.inline.} =
   ## Borrowed, like [prefixScan].
@@ -1918,6 +1929,7 @@ proc initRegex*(
     regionChain: RegionChain = nil,
     regionFold: RequiredLiteral = RequiredLiteral(),
     regionScan: PrefixScan = nil,
+    leadIsLine: bool = false,
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -1977,6 +1989,7 @@ proc initRegex*(
     regionChain: regionChain,
     regionFold: regionFold,
     regionScan: regionScan,
+    leadIsLine: leadIsLine,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =

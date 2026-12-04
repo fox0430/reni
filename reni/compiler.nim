@@ -3784,9 +3784,9 @@ proc leadLiteral(
   ## The string every match begins with, for the scan to look for whole
   ## ([Regex.leadLit]): two bytes or more, where the scan would look for its
   ## first byte alone (``fcByte``) at every byte offset (``literalScan``).
-  ## Line mode picks its lines by its own literal, and its scan runs over a
-  ## line at a time.
-  if not literalScan or fc.kind != fcByte or rfLineMode in flags:
+  ## Under ``rfLineMode`` too, where the scan inside a line looks for it
+  ## (notes/GREP_WORKLOAD.md §3.28).
+  if not literalScan or fc.kind != fcByte:
     return
   var str = ""
   discard leadBytes(ast, flags, str)
@@ -6541,7 +6541,18 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   let leadAnchors = leadAnchorSet(ast, finalFlags)
   let semiEnd = semiEndAnchored(ast)
   let literalScan = hasLiteralPrefix(ast, finalFlags)
-  let leadLit = leadLiteral(ast, finalFlags, firstChar, literalScan)
+  # The scan's, under ``rfLineMode`` too, where the scan inside each line
+  # looks for it.  The hints below still get none in line mode, so their gates
+  # weigh a whole-subject prefilter against the first byte's rate there, as
+  # before this string reached line mode, and line mode's choices stay the
+  # ones measured.  Given it, ``ab\s+(?i:todo)`` would weigh its fold string
+  # against ``ab``'s rate and might refuse it; untried.
+  let scanLead = leadLiteral(ast, finalFlags, firstChar, literalScan)
+  let leadLit =
+    if rfLineMode in finalFlags:
+      RequiredLiteral()
+    else:
+      scanLead
   let requiredLit = requiredLiteral(
     ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEnd,
     prefix, leadLit,
@@ -6612,7 +6623,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     prefixLines = prefixLines,
     lineTail = lineTail,
     lineRun = lineRun,
-    leadLit = leadLit,
+    leadLit = scanLead,
     # Under the conditions [searchScan] turns its region off on, no chain.
     regionChain = regionChainOf(
       ast,
@@ -6624,6 +6635,9 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     ),
     regionFold = regionFold,
     regionScan = regionScan,
+    leadIsLine =
+      rfLineMode in finalFlags and scanLead.kind == rlString and lineRun == nil and
+      not prefixLines and lineLit.kind == rlString and lineLit.str == scanLead.str,
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime

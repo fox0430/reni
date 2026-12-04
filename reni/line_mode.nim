@@ -47,6 +47,13 @@ proc indexOfPrefix(s: Subject, start: int, ps: PrefixScan): int {.inline.} =
   ## [indexOfPrefix] over a view.
   findPrefix(s.data, start, s.size, ps)
 
+proc indexOfNeedle(s: Subject, start: int, lit: RequiredLiteral): int {.inline.} =
+  ## [indexOfNeedle] over a view.
+  if start >= s.size:
+    -1
+  else:
+    findNeedle(s.data, start, s.size, lit.str, lit.at, lit.at2)
+
 # The scan's byte helpers over a view.  ``engine`` keeps its own over a
 # ``string``, text for text as they were: made generic there, the change of
 # instance moved gcc's inlining in ``runMachine`` (+0.46% of the grammars'
@@ -684,7 +691,7 @@ proc scanLine(
 ) =
   ## ``engine``'s scan over one line's view, from ``start``; under ``fold``
   ## its region starts from ``regex.regionFold``.  A match comes back in the
-  ## view's offsets.
+  ## view's offsets.  The caller sets ``ctx.leadAt``.
   searchScan(fold)
 
 proc scanLineBackward(
@@ -887,6 +894,7 @@ proc scanStretches(
       let bestLen = ctx.flBestLen
       let view = bindStretch(ctx, subject, ls, ce, a, b, keep, o)
       ctx.budgetOrigin = start - a
+      ctx.leadAt = -1
       scanLine(
         ctx,
         view,
@@ -1134,6 +1142,8 @@ proc searchLinesIn(
     )
     ctx.matchOptions = lineOptions(options, ls, first)
     ctx.budgetOrigin = start - ls
+    # Under ``leadIsLine`` the first lead string at or after ``fromPos``.
+    ctx.leadAt = c - ls
     scanLine(
       ctx,
       view,
