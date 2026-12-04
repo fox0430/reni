@@ -1490,7 +1490,9 @@ suite "a leading string over the pair scan":
     check re("ab?c").leadLit.kind == rlNone
     check re("(?i)ab").leadLit.kind == rlNone
     check re("\\Aab").leadLit.kind == rlNone
-    check re("ab", {rfLineMode}).leadLit.kind == rlNone
+    # Line mode looks for it inside each line it searches.
+    check re("ab", {rfLineMode}).leadLit.str == "ab"
+    check re("\\bnew[A-Z]\\w+\\(", {rfLineMode}).leadLit.str == "new"
 
   test "agree with the first-byte scan":
     var r = initRand(20261203)
@@ -1509,6 +1511,64 @@ suite "a leading string over the pair scan":
           s.add sample(r, ["a", "b", "c", "x", " ", "é", "\x80", "aab", "abbc"])
         for start in 0 .. s.len:
           check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+
+  test "agree with the first-byte scan in line mode":
+    # Under ``leadIsLine`` the scan starts at the line's candidate without
+    # looking for the string again ([MatchContext.leadAt]); without the hint
+    # it looks, without the string it walks first bytes.  All three agree,
+    # under the flags that cut the line's view (``rfCrlf``) or read around
+    # it, and over lines long enough for [findPair]'s blocks.
+    var r = initRand(20261204)
+    const patterns =
+      ["ab", "aab", "ab\\b", "(ab)+x?", "ab{1,3}c", "\\bab", "ab$", "ab\\K\\w", "éa"]
+    const flagSets = [
+      {rfLineMode},
+      {rfLineMode, rfCrlf},
+      {rfLineMode, rfWordBeginEnd},
+      {rfLineMode, rfFindLongest},
+    ]
+    let ctx = newMatchContext()
+    for flags in flagSets:
+      for pattern in patterns:
+        let fast = re(pattern, flags)
+        check fast.leadLit.kind == rlString
+        var unhinted = fast
+        unhinted.leadIsLine = false
+        let slow = withoutLead(fast)
+        for round in 0 ..< 120:
+          var s = ""
+          # One round in four is a single line long enough for the block
+          # scan, the hint landing far from the scan's start.
+          let long = round mod 4 == 0
+          let size =
+            if long:
+              40 + r.rand(160)
+            else:
+              r.rand(60)
+          while s.len < size:
+            if long:
+              s.add sample(r, ["a", "b", "c", "x", " ", "é", "ab", "\r"])
+            else:
+              s.add sample(
+                r,
+                [
+                  "a", "b", "c", "x", " ", "\n", "é", "\x80", "aab", "a\nb", "ab\r\n",
+                  "\r",
+                ],
+              )
+          for start in 0 .. s.len:
+            let want = firstFrom(s, slow, start)
+            check firstFrom(s, fast, start) == want
+            check firstFrom(s, unhinted, start) == want
+            check ctxFrom(ctx, s, fast, start) == ctxFrom(ctx, s, slow, start)
+          check spansOf(ctx, s, fast) == spansOf(ctx, s, slow)
+          check searchBackward(s, fast).matchSpan == searchBackward(s, slow).matchSpan
+
+  test "take the line literal's candidate as the scan's first hit":
+    check re("ab", {rfLineMode}).leadIsLine
+    check re("\\bproc\\b", {rfLineMode}).leadIsLine
+    check not re("ab").leadIsLine # plain mode
+    check not re("(?i)ab", {rfLineMode}).leadIsLine # no lead string
 
 suite "a required byte's chain":
   # Where every match consumes runs of known bytes right before its required

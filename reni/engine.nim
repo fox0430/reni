@@ -392,6 +392,13 @@ type
       ## class under ``(?i)``) runs through ``chQuantGreedy``, which knows its
       ## body but not its repeat; a single-way one never reaches it.  Last,
       ## so the hot fields keep their offsets.
+    leadAt: int
+      ## Line mode, under ``Regex.leadIsLine``: the first ``Regex.leadLit``
+      ## at or after the line scan's ``start``, in the view's offsets, which
+      ## the scan need not look for again; -1 for none known.  Written by
+      ## ``line_mode`` before each scan, read in the scan's arm for a lead
+      ## string alone: a parameter, or a flag tested per line, cost the
+      ## patterns without one up to 0.6% of their instructions.
 
   CapUndo = object
     ## One group's pre-image.  A nested machine leaves no ``chUndoCapture``
@@ -6163,18 +6170,23 @@ template searchScan(foldRegion: static bool) {.dirty.} =
               found = true
               break
 
-        when subject is string:
-          if regex.leadLit.kind == rlString:
-            # Every match begins with the whole string, at any byte offset
-            # (``literalScan``): looked for by two of its bytes at once.
-            let hit = indexOfNeedle(subject, startPos, regex.leadLit)
-            if hit >= 0:
-              startPos = hit
-              found = true
-          else:
-            firstByteScan()
+        if regex.leadLit.kind == rlString:
+          # Every match begins with the whole string, at any byte offset
+          # (``literalScan``): looked for by two of its bytes at once.  In
+          # line mode, under ``leadIsLine``, ``ctx.leadAt`` is the first at
+          # or after the scan's ``start``: the line's candidate.
+          let hit =
+            when subject is string:
+              indexOfNeedle(subject, startPos, regex.leadLit)
+            else:
+              if startPos <= ctx.leadAt and regex.leadIsLine:
+                ctx.leadAt
+              else:
+                indexOfNeedle(subject, startPos, regex.leadLit)
+          if hit >= 0:
+            startPos = hit
+            found = true
         else:
-          # Line mode has no ``leadLit``: kept out of its copy of the scan.
           firstByteScan()
         if not found:
           exhausted = true
