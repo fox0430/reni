@@ -399,6 +399,9 @@ type
       ## ``line_mode`` before each scan, read in the scan's arm for a lead
       ## string alone: a parameter, or a flag tested per line, cost the
       ## patterns without one up to 0.6% of their instructions.
+    prevHead: PrevHead
+      ## [onigPrevCode]'s memo over ``subject``, emptied wherever ``subject``
+      ## is set.
 
   CapUndo = object
     ## One group's pre-image.  A nested machine leaves no ``chUndoCapture``
@@ -875,9 +878,13 @@ proc nextScanPos*(s: string, p: int): int {.inline.} =
   ## Next scan start after ``p`` via the lead byte's *declared* length, as
   ## ``onig_search`` steps: a sequence truncated by the end of ``s`` is one
   ## character to [nextCharAt] but a full step here, so the scan can step over
-  ## a tail the matcher would accept. Clamped to the end, which is itself a
-  ## start position (``\z``, ``$``, ``\b`` match there) with no lead byte to
-  ## step off, so ``p == s.len`` stays put. Exported so the first-byte-hint
+  ## a tail the matcher would accept. Clamped to the end, so ``p == s.len``
+  ## stays put.  The clamp is not Oniguruma's rule: a step past a truncated
+  ## last character leaves no start there, not even the end, and the search
+  ## loop's own step ([searchScan]) breaks instead.  The clamp stays for
+  ## [advanceChainTo]'s callers, which never try the end it lands on: each
+  ## tests the byte at the landing position first, or (``fcLineStart``) needs
+  ## ``^``, which never holds at the end.  Exported so the first-byte-hint
   ## test can sweep the positions the scan visits rather than restate the rule.
   if p >= s.len:
     return s.len
@@ -897,14 +904,6 @@ proc prevCharHead(s: string, p: int): int {.inline.} =
     0
   else:
     leftAdjustCharHead(s, p - 1)
-
-proc rightAdjustCharHead(s: string, p: int): int {.inline.} =
-  ## Left-adjust, then step one char forward again (clamped to ``s.len``).
-  let q = leftAdjustCharHead(s, p)
-  if q < p:
-    min(q + encLen(s[q].uint8), s.len)
-  else:
-    p
 
 proc isLeadByte(b: uint8): bool {.inline.} =
   ## Whether ``b`` is at or above 0xC0, the boundary the chain walk has no
@@ -1001,14 +1000,17 @@ proc charHeadAt(s: string, p: int): bool {.inline.} =
   true
 
 proc semiEndScanStart(s: string, regex: Regex, start: int): int =
-  ## Forward-scan start for ``\Z``-anchored patterns (Oniguruma window:
-  ## ``min_semi_end - dmax``, adjusted to a char head).
+  ## Forward-scan start for ``\Z``- and ``\z``-anchored patterns
+  ## (Oniguruma window: ``min_semi_end - dmax``, adjusted to a char head).
   let dmax = regex.semiEndDMax
   if dmax < 0:
     return start # Unbounded match length: no position can be ruled out.
   let preEnd = prevCharHead(s, s.len)
   let minSemiEnd =
-    if s[preEnd] == '\n':
+    if regex.semiEndBuf:
+      # ``\z``: ``min_semi_end = max_semi_end = end``.
+      s.len
+    elif s[preEnd] == '\n':
       # Oniguruma only jumps when the newline leaves room to its left.
       if preEnd == 0 or start > preEnd:
         return start
@@ -1019,7 +1021,12 @@ proc semiEndScanStart(s: string, regex: Regex, start: int): int =
     return start
   result = minSemiEnd - dmax
   if result < s.len:
-    result = rightAdjustCharHead(s, result)
+    # ``onigenc_get_right_adjust_char_head``, unclamped: a lead whose
+    # declared length runs past the end puts the start past it, and
+    # ``onig_search`` gives up (``start > range``).  The scan does too.
+    let q = leftAdjustCharHead(s, result)
+    if q < result:
+      result = q + encLen(s[q].uint8)
 
 const TrueCont*: ContId = -1'i32 ## Sentinel "no further continuation, succeed".
 
@@ -1852,6 +1859,7 @@ proc anchorHolds(ctx: MatchContext, kind: AnchorKind): bool =
       kind == akWordBegin,
       rfAsciiWord in ctx.flags or rfAsciiPosix in ctx.flags,
       ctx.cutPrevWord,
+      ctx.prevHead,
     )
   of akGraphemeBoundary:
     if ctx.graphemeMode == gmWord:
@@ -2478,14 +2486,6 @@ proc nextTrieBranch(
     state = nxt
     inc p
 
-proc prevCharCode(s: openArray[char], pos: int): int32 =
-  ## Code point ending just before ``pos``, or -1 at 0. Always defined for
-  ## ``pos > 0``.
-  if pos <= 0:
-    return -1
-  var q: int
-  prevCharAt(s, pos, q)
-
 proc matchWordBoundary(ctx: MatchContext): bool =
   let asciiOnly = rfAsciiWord in ctx.flags or rfAsciiPosix in ctx.flags
   # ``\b`` is zero-width, so it reads the real next character: an absent
@@ -2506,7 +2506,9 @@ proc matchWordBoundary(ctx: MatchContext): bool =
       if prev < 0x80:
         asciiHas(int32(prev), acWord)
       else:
-        isWordChar(Rune(prevCharCode(ctx.subject.oa, ctx.pos)), asciiOnly)
+        # Read as Oniguruma reads it ([onigPrevCode]): on malformed input
+        # not always the character [prevCharAt] finds.
+        isWordChar(Rune(onigPrevCode(ctx.subject.oa, ctx.pos, ctx.prevHead)), asciiOnly)
     else:
       # Nothing precedes the view, or in line mode what rg reads before a cut.
       ctx.cutPrevWord and not asciiOnly
@@ -2517,12 +2519,10 @@ proc matchWordBoundary(ctx: MatchContext): bool =
         # As above, and a one-byte decode cannot be truncated.
         asciiHas(int32(lead), acWord)
       else:
-        var code: int32
-        var next: int
         # ``\b`` reads the code point directly, like ``\w``: no class
-        # containers are involved, so a one-byte character above U+007F counts.
-        decodeAt(ctx.subject.oa, ctx.pos, code, next) and
-          isWordChar(Rune(code), asciiOnly)
+        # containers are involved, so a one-byte character above U+007F
+        # counts.  A sequence the end truncates is one too ([onigCodeAt]).
+        isWordChar(Rune(onigCodeAt(ctx.subject.oa, ctx.pos)), asciiOnly)
     else:
       false
   prevIsWord xor nextIsWord
@@ -5746,6 +5746,7 @@ proc resetForRegex(
   ## Called once per match; what the pattern alone decides is derived once per
   ## pattern, when the tree changes.
   ctx.subject = toSubject(subject)
+  ctx.prevHead.stop = 0
   ctx.flags = regex[].flags
   bindLeafGates(ctx, regex) # Before the asserts below, which read it.
   # Not in the tree-keyed block below: this is the validity check for
@@ -6017,7 +6018,8 @@ template searchScan(foldRegion: static bool) {.dirty.} =
   # next caseless string; off when anchors or literal scan bound it.
   let useRegion =
     when foldRegion:
-      fc.kind != fcAnchorStart and not regex.semiEndAnchored and not byteScan
+      regex.regionFold.kind != rlNone and fc.kind != fcAnchorStart and
+        not regex.semiEndAnchored and not byteScan
     else:
       rbValid and regex.requiredByte.regionOk and fc.kind != fcAnchorStart and
         not regex.semiEndAnchored and not byteScan
@@ -6170,24 +6172,57 @@ template searchScan(foldRegion: static bool) {.dirty.} =
               found = true
               break
 
-        if regex.leadLit.kind == rlString:
-          # Every match begins with the whole string, at any byte offset
-          # (``literalScan``): looked for by two of its bytes at once.  In
-          # line mode, under ``leadIsLine``, ``ctx.leadAt`` is the first at
-          # or after the scan's ``start``: the line's candidate.
-          let hit =
-            when subject is string:
-              indexOfNeedle(subject, startPos, regex.leadLit)
-            else:
-              if startPos <= ctx.leadAt and regex.leadIsLine:
-                ctx.leadAt
-              else:
-                indexOfNeedle(subject, startPos, regex.leadLit)
-          if hit >= 0:
-            startPos = hit
-            found = true
+        when foldRegion:
+          # The second form ([Regex.altScan]) also takes a lead string the
+          # scan walks characters for (``literalScan`` false): a hit inside
+          # a character is no start there, which only malformed input
+          # reaches.  Every match still begins with the whole string, so no
+          # candidate before the hit can match: the walk resumes at the
+          # first scan position at or past it and looks for the string again
+          # from there, rather than trying each lead byte up to the hit.
+          if regex.leadLit.kind != rlString:
+            firstByteScan()
+          else:
+            while startPos < subject.len:
+              let hit =
+                when subject is string:
+                  indexOfNeedle(subject, startPos, regex.leadLit)
+                else:
+                  if startPos <= ctx.leadAt and regex.leadIsLine:
+                    ctx.leadAt
+                  else:
+                    indexOfNeedle(subject, startPos, regex.leadLit)
+              if hit < 0:
+                break
+              if byteScan or hit == startPos or charHeadAt(subject, hit):
+                startPos = hit
+                found = true
+                break
+              # [charHeadAt] may refuse a position the forward chain reaches
+              # on malformed input; the walk decides.
+              startPos = advanceChainTo(subject, startPos, hit, false)
+              if startPos == hit:
+                found = true
+                break
         else:
-          firstByteScan()
+          if regex.leadLit.kind == rlString:
+            # Every match begins with the whole string, at any byte offset
+            # (``literalScan``): looked for by two of its bytes at once.  In
+            # line mode, under ``leadIsLine``, ``ctx.leadAt`` is the first at
+            # or after the scan's ``start``: the line's candidate.
+            let hit =
+              when subject is string:
+                indexOfNeedle(subject, startPos, regex.leadLit)
+              else:
+                if startPos <= ctx.leadAt and regex.leadIsLine:
+                  ctx.leadAt
+                else:
+                  indexOfNeedle(subject, startPos, regex.leadLit)
+            if hit >= 0:
+              startPos = hit
+              found = true
+          else:
+            firstByteScan()
         if not found:
           exhausted = true
       of fcByteSet:
@@ -6354,10 +6389,9 @@ template searchScan(foldRegion: static bool) {.dirty.} =
         writeFoundCopy(m, ctx.captures, ctx.groupSlots, startPos)
         return
 
-    # Advance to the next candidate start position.  Neither a plain
-    # continuation-byte test nor the declared length is right alone — the
-    # prefilters above land on a stray 0x80..0xBF byte and inside a truncated
-    # sequence — so ``nextScanPos`` skips only what the decoder really covers.
+    # Advance to the next candidate start position: one byte under the byte
+    # scan, past the leading run a failed attempt refuted, or else by the
+    # lead byte's declared length, as ``onig_search`` steps.
     if startPos >= subject.len:
       break
     if not byteScan and ctx.leadRunEnd > startPos + 1:
@@ -6365,12 +6399,17 @@ template searchScan(foldRegion: static bool) {.dirty.} =
       # jump to the run end. Byte scan excluded: it may land mid-character.
       # Prefiltered positions never reach this (their branch clears the end).
       startPos = ctx.leadRunEnd
+    elif byteScan:
+      startPos += 1
     else:
-      startPos =
-        if byteScan:
-          startPos + 1
-        else:
-          nextScanPos(subject, startPos)
+      # ``onig_search`` steps by the declared length while ``s < range`` and
+      # tries the end only if a step lands on it: a last character the end
+      # truncates steps past it, and no start is left.  The anchor jumps
+      # ([semiEndScanStart]) set ``startPos`` themselves.
+      let next = startPos + encLen(subject[startPos].uint8)
+      if next > subject.len:
+        break
+      startPos = next
 
 template searchBackwardScan() {.dirty.} =
   ## The scan behind ``searchBackwardImplInto``, back from ``startPos`` over
@@ -6518,9 +6557,10 @@ proc searchImplInto*(
   ## The whole subject is one subject here: an ``rfLineMode`` pattern goes to
   ## [searchLinesInto] instead, and the caller picks.  Routing it from here
   ## would put a returning call at the top of this proc, which costs the
-  ## benchmark +0.45% of its instructions.  So does a pattern with a
-  ## ``regionFold`` go to ``fold_scan``'s ``searchFoldInto``: searched here,
-  ## it has no region and tries every start the scan leaves.
+  ## benchmark +0.45% of its instructions.  So does a pattern with
+  ## ``altScan`` go to ``fold_scan``'s ``searchFoldInto``: searched here, a
+  ## ``regionFold`` pattern has no region, and a lead string is taken where
+  ## Oniguruma takes another start on malformed input.
   searchImplBody(false)
 
 proc searchImpl*(

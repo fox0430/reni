@@ -122,14 +122,6 @@ proc prevCharHead(s: Subject, p: int): int {.inline.} =
   else:
     leftAdjustCharHead(s, p - 1)
 
-proc rightAdjustCharHead(s: Subject, p: int): int {.inline.} =
-  ## Left-adjust, then step one char forward again (clamped to ``s.len``).
-  let q = leftAdjustCharHead(s, p)
-  if q < p:
-    min(q + encLen(s[q].uint8), s.len)
-  else:
-    p
-
 proc firstLeadByte(s: Subject, first, last: int): int {.noinline.} =
   ## Index of the first byte at or above 0xC0 in ``[first, last)``, or ``last``
   ## when there is none. That index need not start a multi-byte character --
@@ -208,14 +200,17 @@ proc charHeadAt(s: Subject, p: int): bool {.inline.} =
   true
 
 proc semiEndScanStart(s: Subject, regex: Regex, start: int): int =
-  ## Forward-scan start for ``\Z``-anchored patterns (Oniguruma window:
-  ## ``min_semi_end - dmax``, adjusted to a char head).
+  ## Forward-scan start for ``\Z``- and ``\z``-anchored patterns
+  ## (Oniguruma window: ``min_semi_end - dmax``, adjusted to a char head).
   let dmax = regex.semiEndDMax
   if dmax < 0:
     return start # Unbounded match length: no position can be ruled out.
   let preEnd = prevCharHead(s, s.len)
   let minSemiEnd =
-    if s[preEnd] == '\n':
+    if regex.semiEndBuf:
+      # ``\z``: ``min_semi_end = max_semi_end = end``.
+      s.len
+    elif s[preEnd] == '\n':
       # Oniguruma only jumps when the newline leaves room to its left.
       if preEnd == 0 or start > preEnd:
         return start
@@ -226,7 +221,12 @@ proc semiEndScanStart(s: Subject, regex: Regex, start: int): int =
     return start
   result = minSemiEnd - dmax
   if result < s.len:
-    result = rightAdjustCharHead(s, result)
+    # ``onigenc_get_right_adjust_char_head``, unclamped: a lead whose
+    # declared length runs past the end puts the start past it, and
+    # ``onig_search`` gives up (``start > range``).  The scan does too.
+    let q = leftAdjustCharHead(s, result)
+    if q < result:
+      result = q + encLen(s[q].uint8)
 
 proc lastNewlineIn(s: string, lo, hi: int, high: var bool): int =
   ## Index of the last ``\n`` in ``[lo, hi)``, or -1, and in ``high``
@@ -560,6 +560,7 @@ proc bindLine(ctx: MatchContext, s: string, ls, le, regionEnd: int): Subject =
     size: le - ls,
   )
   ctx.subject = result
+  ctx.prevHead.stop = 0
   ctx.lookLimit = NoLookLimit
   ctx.absentEnd = result.size
   ctx.seqRegionEnd = regionEnd
@@ -1187,14 +1188,15 @@ proc searchLinesInto*(
   ## forms in line here cost 16 a search: gcc spills more in the merged
   ## loop.
   ##
-  ## A ``regionFold`` is a form of its own too, as in ``api``, but for
-  ## ``rfCrlf``: a pattern with both is searched without the region.
+  ## ``altScan`` (a ``regionFold``, or a ``leadLit`` without
+  ## ``literalScan``) is a form of its own too, as in ``api``, but for
+  ## ``rfCrlf``: a pattern with both is searched without it.
   if rfCrlf in regex.flags:
     searchLinesIn(
       ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
       true, false,
     )
-  elif regex.regionFold.kind != rlNone:
+  elif regex.altScan:
     searchLinesIn(
       ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
       false, true,

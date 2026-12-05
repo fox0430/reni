@@ -377,6 +377,11 @@ type
     of nkLiteral:
       rune*: Rune
       literalBehind*: bool ## See ``runBehind``.
+      literalCut*: bool
+        ## Where Oniguruma starts a string node of its own: the first
+        ## character [flattenLiteralGroups] splices out of a ``(?:...)``, and
+        ## the one after such a group.  ``mergeLiterals`` reads it into
+        ## ``runParted``.
     of nkEscapedLiteral:
       escapedRune*: Rune
       escapedBehind*: bool ## See ``runBehind``.
@@ -426,6 +431,10 @@ type
         ## write ``ctx.flags``, so the matcher steps straight into it instead
         ## of saving them, pushing a ``ckGroup`` frame and restoring them on
         ## the way out.  The default ``false`` is the safe value.
+      groupFromCapture*: bool
+        ## An unnamed capture ``demoteUnnamedCaptures`` turned into a group.
+        ## Oniguruma's parser never splices it into the list around it, as it
+        ## does a ``(?:...)`` holding a list ([walkList]).
     of nkFlagGroup:
       flagsOn*: RegexFlags
       flagsOff*: RegexFlags
@@ -663,6 +672,23 @@ type
         ## (``fold_unravel``).  Without one every character is a class of
         ## its case variants, the plain loop's reading.  Set with
         ## ``runBehind``; also in the padding.
+      runParted*: bool
+        ## Merged from characters Oniguruma keeps in more than one string node
+        ## (``literalCut``, escaped characters): ``f(?:o)``, ``(?:f)o``,
+        ## ``f\x6f``.  Its optimizer reads those as a list, not one string,
+        ## when it picks and merges exact strings ([hasLiteralPrefix]).
+        ## Also in the padding.
+      runFromRepeat*: bool
+        ## Written out from a repeat (``expandStringRepeat``): ``o{2}``.
+        ## Oniguruma joins neighbouring string nodes before it writes repeats
+        ## out, so this one never joins the strings beside it ([joins]).
+      runCopyLen*: uint8
+        ## Written out from a repeat of a ``runParted`` string, a list in
+        ## Oniguruma, which writes out a repeat of one string node only
+        ## (``(?:e\x20){2}``): the bytes of one copy, so that
+        ## [hasLiteralPrefix] reads the repeat Oniguruma keeps while the
+        ## matcher and the search hints read the whole string.  0 otherwise.
+        ## In the padding after the flags above.
 
   AltTrieEdge* = object
     ## One labelled step of an [AltTrie]. The edges leaving a state are
@@ -1071,9 +1097,10 @@ proc prevCharAt*(s: openArray[char], pos: int, start: var int): int32 {.inline.}
   ## The code point of the character ending just before ``pos``, with its
   ## start offset left in ``start``.  ``pos`` must be in ``1 .. s.len``.
   ##
-  ## The read-back companion to `prevCharStart`, and the single place a
-  ## backward step turns bytes into a character: word boundaries, the
-  ## segmentation algorithms and the absent operator all go through it.  The
+  ## The read-back companion to `prevCharStart`, and the place a backward
+  ## step turns bytes into a character: the segmentation algorithms and the
+  ## absent operator go through it.  Word boundaries do not: they read the
+  ## character before as Oniguruma does ([onigPrevCode]).  The
   ## decoded character is accepted only when it ends exactly at ``pos``; a
   ## lead byte whose sequence would run past ``pos`` is one of the bytes
   ## `prevCharStart` reports as covered by nothing, and stands for itself.
@@ -1083,6 +1110,70 @@ proc prevCharAt*(s: openArray[char], pos: int, start: var int): int32 {.inline.}
   if decodeAt(s, start, code, next) and next == pos:
     return code
   int32(s[start].uint8)
+
+proc onigCodeAt*(s: openArray[char], p: int): int32 =
+  ## The code point Oniguruma reads at ``p`` (utf8.c ``mbc_to_code``): the
+  ## bytes the lead declares, as many as ``s`` holds, with no check on the
+  ## ones after it.  So a sequence the end truncates is still a character,
+  ## and ``"\xE3\x81f"`` reads as U+3066.  ``p`` must be in ``0 ..< s.len``.
+  let lead = s[p].uint8
+  let n = min(encLen(lead), s.len - p)
+  if n <= 1:
+    return int32(lead)
+  result = int32(lead) and ((1'i32 shl (7 - n)) - 1)
+  for i in 1 ..< n:
+    result = (result shl 6) or (int32(s[p + i].uint8) and 0x3F'i32)
+
+type PrevHead* = object
+  ## A memo for [onigPrevCode]: ``at`` is a head (offset 0 or a byte that
+  ## is no continuation byte) and every byte strictly between ``at`` and
+  ## ``stop`` is a continuation byte, so a walk that reaches that span
+  ## lands on ``at``.  Empty while ``stop <= at + 1``; whoever points the
+  ## matcher at another subject empties it (``stop = 0``).  Without it a
+  ## word-boundary test inside a long run of continuation bytes walks the
+  ## whole run back, and a search over one is quadratic.
+  at*: int
+  stop*: int
+
+const PrevHeadNearWalk = 4
+  ## Steps [onigPrevCode] takes before it consults the memo: what a
+  ## well-formed character needs, so valid input never touches it.
+
+proc farPrevHead(s: openArray[char], pos: int, memo: var PrevHead): int {.noinline.} =
+  ## The head [onigPrevCode] walks back to from ``pos - 1``, past the first
+  ## ``PrevHeadNearWalk`` bytes, which are continuation ones.  Through the
+  ## memo when the walk reaches its span; the span then grows to ``pos``.
+  var h = pos - 1 - PrevHeadNearWalk
+  while true:
+    if h > memo.at and h < memo.stop:
+      h = memo.at
+      break
+    if h == 0 or (s[h].uint8 and 0xC0'u8) != 0x80'u8:
+      break
+    dec h
+  if h == memo.at:
+    memo.stop = max(memo.stop, pos)
+  else:
+    memo = PrevHead(at: h, stop: pos)
+  h
+
+proc onigPrevCode*(s: openArray[char], pos: int, memo: var PrevHead): int32 =
+  ## The code point of the character Oniguruma reads before ``pos`` for
+  ## ``\b``, ``\B``, ``\<`` and ``\>``: from the first byte at or before
+  ## ``pos - 1`` that is no continuation byte, however far back
+  ## (``onigenc_get_prev_char_head``), read as [onigCodeAt] reads it, past
+  ## ``pos`` if the lead declares more.  On well-formed input, the character
+  ## ending at ``pos``.  ``pos`` must be in ``1 .. s.len``.  A walk longer
+  ## than a character goes through ``memo``, which must describe ``s``.
+  var h = pos - 1
+  var n = 0
+  while h > 0 and (s[h].uint8 and 0xC0'u8) == 0x80'u8:
+    if n == PrevHeadNearWalk:
+      h = farPrevHead(s, pos, memo)
+      break
+    dec h
+    inc n
+  onigCodeAt(s, h)
 
 proc codeIsClassifiable*(code: int32, byteLen: int): bool {.inline.} =
   ## Whether a character reaches the container a class would look it up in.
@@ -1252,7 +1343,12 @@ type
     literalScan: bool
     requiredByte: RequiredByteInfo
     semiEndAnchored: bool
-      ## Every match ends at ``\Z``, so the scan may jump straight to it.
+      ## Every match ends at ``\Z``, or under ``semiEndBuf`` at ``\z``, so
+      ## the scan may jump straight to it.
+    semiEndBuf: bool
+      ## The anchor ``semiEndAnchored`` names is ``\z``: the jump is from
+      ## the end, never from a newline before it.  In the padding after
+      ## ``semiEndAnchored``, so no field moves.
     semiEndDMax: int
       ## Upper bound on the bytes a match consumes, as Oniguruma counts them,
       ## or -1 when unbounded.  Oniguruma's ``anchor_dmax``: how far left of
@@ -1337,11 +1433,13 @@ type
       ## ``requiredLit`` gives.
     leadLit: RequiredLiteral
       ## ``rlString`` where every match begins with this string of two bytes
-      ## or more, compared byte for byte (``literalScan``, ``fcByte`` of its
-      ## first byte): the scan looks for starts by the whole string
-      ## ([findNeedle]) rather than its first byte, under ``rfLineMode``
-      ## inside each line it searches.
-      ## ``rlNone`` otherwise.  Last, for the reason ``requiredLit`` gives.
+      ## or more (``fcByte`` of its first byte): the scan looks for starts by
+      ## the whole string ([findNeedle]) rather than its first byte, under
+      ## ``rfLineMode`` inside each line it searches.  Under ``literalScan``
+      ## every hit is a start; otherwise (``altScan``) a hit inside a
+      ## character is none, and the scan steps to the first start at or
+      ## past it.  ``rlNone`` otherwise.  Last, for the reason
+      ## ``requiredLit`` gives.
     regionChain: RegionChain
       ## Under ``requiredByte.regionOk``, where the byte is not in its
       ## ``prefix``: what every match consumes right before the byte, which
@@ -1375,6 +1473,13 @@ type
       ## line finds it first.  Decided here rather than compared per search,
       ## +0.75% of ``todo:``'s instructions.  Last, for the reason
       ## ``repeatCopies`` gives.
+    altScan: bool
+      ## The search runs the scan's second form (``fold_scan``,
+      ## ``line_mode``'s ``fold``): where ``regionFold`` is set, and where
+      ## ``leadLit`` is a string the scan walks characters for
+      ## (``literalScan`` false), stepping past a hit inside a character.  A
+      ## form of its own so that the first is the code it was.  Last, for the
+      ## reason ``repeatCopies`` gives.
 
   Span* = object
     ## Half-open byte range [a, b). `a` is the start (inclusive), `b` is
@@ -1642,6 +1747,9 @@ proc regionFold*(r: Regex): lent RequiredLiteral {.inline.} =
   ## Borrowed, like [requiredByte].
   r.regionFold
 
+proc altScan*(r: Regex): bool {.inline.} =
+  r.altScan
+
 proc findRegionFold*(
     data: ptr UncheckedArray[char], start, size: int, r: Regex
 ): int {.noinline, raises: [].} =
@@ -1666,6 +1774,9 @@ proc literalScan*(r: Regex): bool {.inline.} =
 
 proc semiEndAnchored*(r: Regex): bool {.inline.} =
   r.semiEndAnchored
+
+proc semiEndBuf*(r: Regex): bool {.inline.} =
+  r.semiEndBuf
 
 proc semiEndDMax*(r: Regex): int {.inline.} =
   r.semiEndDMax
@@ -1912,6 +2023,7 @@ proc initRegex*(
     requiredLit: RequiredLiteral = RequiredLiteral(),
     lineLit: RequiredLiteral = RequiredLiteral(),
     semiEndAnchored: bool = false,
+    semiEndBuf: bool = false,
     semiEndDMax: int = -1,
     levelBackrefs: bool = true,
     wholeCalled: bool = false,
@@ -1930,6 +2042,7 @@ proc initRegex*(
     regionFold: RequiredLiteral = RequiredLiteral(),
     regionScan: PrefixScan = nil,
     leadIsLine: bool = false,
+    altScan: bool = false,
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -1970,6 +2083,7 @@ proc initRegex*(
     requiredLit: requiredLit,
     lineLit: lineLit,
     semiEndAnchored: semiEndAnchored,
+    semiEndBuf: semiEndBuf,
     semiEndDMax: semiEndDMax,
     levelBackrefs: levelBackrefs,
     wholeCalled: wholeCalled,
@@ -1990,6 +2104,7 @@ proc initRegex*(
     regionFold: regionFold,
     regionScan: regionScan,
     leadIsLine: leadIsLine,
+    altScan: altScan,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =
@@ -2700,6 +2815,47 @@ proc extractSearchFirstChar*(node: Node, flags: RegexFlags): FirstCharInfo =
     return FirstCharInfo(kind: fcNone)
   extractFirstCharUncached(node, flags, nil, true)
 
+proc consumesNothing*(node: Node): bool =
+  ## Whether ``node`` never consumes a byte, wherever it matches: anchors,
+  ## look-arounds (``(*FAIL)`` too), callouts, and groups, repeats and
+  ## alternations built of nothing else, or repeated zero times (``a{0}``).
+  ## Oniguruma's optimizer reads such a node as length 0 and carries the
+  ## exact string after it (``(\b)?f``, ``()f``, ``(?i:)f``), so the scans
+  ## look past it to the first byte, as they do past a bare anchor.  False
+  ## where unsure (backreferences, calls, conditionals, absent functions);
+  ## returns at the first consuming leaf, so it walks little.
+  if node == nil:
+    return true
+  case node.kind
+  of nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp:
+    true
+  of nkString:
+    node.runes.len == 0
+  of nkConcat:
+    for child in node.children.view:
+      if not consumesNothing(child):
+        return false
+    true
+  of nkAlternation:
+    for alt in node.alternatives.view:
+      if not consumesNothing(alt):
+        return false
+    true
+  of nkCapture:
+    consumesNothing(node.captureBody)
+  of nkNamedCapture:
+    consumesNothing(node.namedCaptureBody)
+  of nkGroup:
+    consumesNothing(node.groupBody)
+  of nkAtomicGroup:
+    consumesNothing(node.atomicBody)
+  of nkFlagGroup:
+    consumesNothing(node.flagBody)
+  of nkQuantifier:
+    node.quantMax == 0 or consumesNothing(node.quantBody)
+  else:
+    false
+
 proc meetFirstChar(seen, info: FirstCharInfo): FirstCharInfo =
   ## ``info`` narrowed by ``seen``, a byte hint a look-ahead states for the
   ## same position: a start needs a byte both allow.  Bytes none could start
@@ -2774,21 +2930,31 @@ proc extractFirstCharUncached(
         if info.kind != fcNone:
           seen = meetFirstChar(seen, info)
         continue
+      if info.kind in {fcByte, fcByteSet} and consumesNothing(child):
+        # A byte hint from a group of nothing but a look-ahead
+        # (``((?=[a-z]))f``) is a look-ahead's too: it narrows the byte the
+        # next child consumes, as the arm above does.
+        seen = meetFirstChar(seen, info)
+        continue
       if info.kind == fcLineStart:
         # ``^`` is zero-width: remember it, but keep looking for a byte hint,
         # which skips over more of the subject than jumping line to line.
-        # Only a bare anchor is safe to look past.  A subtree such as
-        # ``(^a*)`` also reports ``fcLineStart`` yet can consume input, so the
-        # next child's byte is not the pattern's first byte and using it as a
-        # scan hint would skip valid start positions.
+        # Only what consumes nothing is safe to look past: a bare anchor, or
+        # a subtree such as ``(^)`` ([consumesNothing]).  ``(^a*)`` also
+        # reports ``fcLineStart`` yet can consume input, so the next child's
+        # byte is not the pattern's first byte and using it as a scan hint
+        # would skip valid start positions.
         lineStart = true
-        if child.kind == nkAnchor:
+        if child.kind == nkAnchor or consumesNothing(child):
           continue
         break
       if info.kind != fcNone:
         return meetFirstChar(seen, info)
-      # Zero-width nodes: skip and try the next child
-      if child.kind in {nkAnchor, nkCalloutMax, nkCalloutCount, nkCalloutCmp}:
+      # Zero-width nodes: skip and try the next child.  Groups and repeats
+      # of nothing but such nodes too (``(\b)?f``, ``()f``): Oniguruma's
+      # exact string reaches past them ([consumesNothing]).
+      if child.kind in {nkAnchor, nkCalloutMax, nkCalloutCount, nkCalloutCmp} or
+          consumesNothing(child):
         continue
       break # Non-zero-width node that returned fcNone: give up
     # ``^`` before a look-ahead's byte: ``^(?= )`` tries a line once, where a
@@ -2870,66 +3036,6 @@ proc extractFirstCharUncached(
       FirstCharInfo(kind: fcNone)
   else:
     FirstCharInfo(kind: fcNone)
-
-proc hasLiteralPrefix*(node: Node, flags: RegexFlags): bool =
-  ## Whether the pattern begins with a case-sensitive literal.
-  ##
-  ## Oniguruma searches for such a prefix as raw bytes, which means the scan
-  ## can start in the middle of a character: ``/1/`` finds the ``0x31`` at
-  ## offset 1 of ``"\xC0\x31"``, where ``/[1]/`` — which gets no such
-  ## optimization and walks characters — finds nothing.  A literal is
-  ## compared byte for byte anyway (``matchBytes``), so a match found this way
-  ## is a real one; it is only the set of positions that widens.
-  ##
-  ## Runs after ``normaliseInvertedRanges``, so ``quantMin`` reads as written.
-  if node == nil:
-    return false
-  case node.kind
-  of nkLiteral, nkEscapedLiteral, nkString:
-    rfIgnoreCase notin flags
-  of nkCapture:
-    hasLiteralPrefix(node.captureBody, flags)
-  of nkNamedCapture:
-    hasLiteralPrefix(node.namedCaptureBody, flags)
-  of nkGroup:
-    hasLiteralPrefix(node.groupBody, flags)
-  of nkFlagGroup:
-    if node.flagBody != nil:
-      hasLiteralPrefix(node.flagBody, flags + node.flagsOn - node.flagsOff)
-    else:
-      false
-  of nkQuantifier:
-    # An optional prefix is no prefix.
-    node.quantMin >= 1 and hasLiteralPrefix(node.quantBody, flags)
-  of nkConcat:
-    var currentFlags = flags
-    for child in node.children.view:
-      if child.kind == nkFlagGroup and child.flagBody == nil:
-        currentFlags = currentFlags + child.flagsOn - child.flagsOff
-        continue
-      if child.kind in
-          {nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp}:
-        continue
-      return hasLiteralPrefix(child, currentFlags)
-    false
-  of nkAlternation:
-    # Only when every branch is the same literal, which is what lets
-    # Oniguruma reduce the alternation to one exact string.
-    if node.alternatives.len == 0:
-      return false
-    for alt in node.alternatives.view:
-      if not hasLiteralPrefix(alt, flags):
-        return false
-    let first = extractFirstChar(node.alternatives[0], flags)
-    if first.kind != fcByte:
-      return false
-    for i in 1 ..< node.alternatives.len:
-      let info = extractFirstChar(node.alternatives[i], flags)
-      if info.kind != fcByte or info.byte != first.byte:
-        return false
-    true
-  else:
-    false
 
 const CaselessAscii =
   {0'u8 .. 0x7F'u8} - {uint8('A') .. uint8('Z')} - {uint8('a') .. uint8('z')}
@@ -3413,6 +3519,621 @@ proc lengthBounds*(node: Node, flags: RegexFlags, behind = false): LenBounds =
     of abFunction, abExpression:
       LenBounds(maxLen: -1, fixedLen: -1)
 
+const
+  OptExactMax = 24 ## Oniguruma's ``OPT_EXACT_MAXLEN``.
+  OptInf = int.high div 4 ## Oniguruma's ``INFINITE_LEN``.
+
+type
+  OptBytes = object
+    ## Up to [OptExactMax] bytes, held in place: the walk copies its strings
+    ## at every node, and a ``string`` each would allocate.
+    buf: array[OptExactMax, char]
+    n: int
+
+  OptStr = object
+    ## One of Oniguruma's exact strings (regcomp.c ``OptStr``): bytes every
+    ## match holds ``mmMin`` .. ``mmMax`` bytes past its start.
+    s: OptBytes
+    mmMin, mmMax: int
+    reach: bool ## The string runs to the end of its node (``reach_end``).
+
+  OptInfo = object
+    ## What Oniguruma's optimizer reads off a node (``OptNode``), less its
+    ## anchors and byte map: the bytes it consumes and its exact strings.
+    lenMin, lenMax: int
+    sb: OptStr ## the node is the string itself (``sb``): ``f``, ``(f)``, ``f+``
+    sm: OptStr ## a string read in a list (``sm``): ``\bf``, ``()f``, ``f()``
+    spr: OptStr ## a positive look-ahead's string (``spr``)
+
+func len(b: OptBytes): int {.inline.} =
+  b.n
+
+func `[]`(b: OptBytes, i: int): char {.inline.} =
+  b.buf[i]
+
+template bytes(b: OptBytes): openArray[char] =
+  b.buf.toOpenArray(0, b.n - 1)
+
+proc optAdd(a, b: int): int {.inline.} =
+  if a >= OptInf or b >= OptInf or b > OptInf - a:
+    OptInf
+  else:
+    a + b
+
+proc optMul(a, n: int): int {.inline.} =
+  if n == 0 or a == 0:
+    0
+  elif a >= OptInf or n >= OptInf or a > OptInf div n:
+    OptInf
+  else:
+    a * n
+
+proc positionValue(b: char): int =
+  ## ``map_position_value``: how rare a byte is, larger for rarer.
+  const Vals: array[128, int8] = [
+    5'i8, 1, 1, 1, 1, 1, 1, 1, 1, 10, 10, 1, 1, 10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 12, 4, 7, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 6, 5, 5, 5, 5, 6, 6, 6, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 1,
+  ]
+  if int(b) < 128:
+    int(Vals[int(b)])
+  else:
+    4
+
+proc distanceValue(mmMin, mmMax: int): int =
+  ## ``distance_value``: 1000 / (``mmMax - mmMin`` + 1), 0 when unbounded.
+  const Vals: array[100, int16] = [
+    1000'i16, 500, 333, 250, 200, 167, 143, 125, 111, 100, 91, 83, 77, 71, 67, 63, 59,
+    56, 53, 50, 48, 45, 43, 42, 40, 38, 37, 36, 34, 33, 32, 31, 30, 29, 29, 28, 27, 26,
+    26, 25, 24, 24, 23, 23, 22, 22, 21, 21, 20, 20, 20, 19, 19, 19, 18, 18, 18, 17, 17,
+    17, 16, 16, 16, 16, 15, 15, 15, 15, 14, 14, 14, 14, 14, 14, 13, 13, 13, 13, 13, 13,
+    12, 12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 10, 10, 10, 10,
+  ]
+  if mmMax >= OptInf:
+    return 0
+  let d = mmMax - mmMin
+  if d < Vals.len:
+    int(Vals[d])
+  else:
+    1
+
+proc selectExact(now: var OptStr, alt: OptStr) =
+  ## ``select_opt_exact``: keep ``now`` or take ``alt``, whichever Oniguruma
+  ## rates the better string to search for.  The swapped ``va``/``vn`` in
+  ## the short-string arm are Oniguruma's own.
+  var vn = now.s.len
+  var va = alt.s.len
+  if va == 0:
+    return
+  if vn == 0:
+    now = alt
+    return
+  if vn <= 2 and va <= 2:
+    va = positionValue(now.s[0])
+    vn = positionValue(alt.s[0])
+    if now.s.len > 1:
+      vn += 5
+    if alt.s.len > 1:
+      va += 5
+  # ``comp_distance_value``
+  if va <= 0:
+    return
+  if vn > 0:
+    let v1 = 2 * vn * distanceValue(now.mmMin, now.mmMax)
+    let v2 = 2 * va * distanceValue(alt.mmMin, alt.mmMax)
+    if v2 < v1 or (v2 == v1 and alt.mmMin >= now.mmMin):
+      return
+  now = alt
+
+proc concatExact(to: var OptStr, add: openArray[char], addReach: bool) =
+  ## ``concat_opt_exact``: whole characters, up to [OptExactMax] bytes.
+  ## Pattern bytes are well-formed UTF-8, so a character ends where the next
+  ## byte is no continuation byte.
+  var p = min(add.len, OptExactMax - to.s.n)
+  if p < add.len:
+    while p > 0 and (uint8(add[p]) and 0xC0'u8) == 0x80'u8:
+      dec p
+  if p > 0:
+    copyMem(addr to.s.buf[to.s.n], unsafeAddr add[0], p)
+    to.s.n += p
+  to.reach = p == add.len and addReach
+
+proc altMergeExact(to: var OptStr, add: OptStr) =
+  ## ``alt_merge_opt_exact``: the bytes both branches' strings begin with,
+  ## where both sit at the same distance; nothing otherwise.
+  if add.s.len == 0 or to.s.len == 0 or to.mmMin != add.mmMin or to.mmMax != add.mmMax:
+    to = OptStr()
+    return
+  var i = 0
+  while i < to.s.len and i < add.s.len:
+    let n = encLen(uint8(to.s[i]))
+    if i + n > add.s.len or i + n > to.s.len:
+      break
+    var same = true
+    for j in i ..< i + n:
+      if to.s[j] != add.s[j]:
+        same = false
+        break
+    if not same:
+      break
+    i += n
+  if not add.reach or i < add.s.len or i < to.s.len:
+    to.reach = false
+  to.s.n = i
+
+proc concatLeft(to: var OptInfo, add: OptInfo) =
+  ## ``concat_left_node_opt_info``: ``add`` follows ``to`` in a list.
+  var add = add
+  let sbReach = to.sb.reach
+  let smReach = to.sm.reach
+  if add.lenMax != 0:
+    to.sb.reach = false
+    to.sm.reach = false
+  if add.sb.s.len > 0:
+    if sbReach:
+      concatExact(to.sb, add.sb.s.bytes, add.sb.reach)
+      add.sb = OptStr()
+    elif smReach:
+      concatExact(to.sm, add.sb.s.bytes, add.sb.reach)
+      add.sb = OptStr()
+  selectExact(to.sm, add.sb)
+  selectExact(to.sm, add.sm)
+  if to.spr.s.len > 0:
+    if add.lenMax > 0:
+      let spr = to.spr
+      if spr.mmMax == 0:
+        selectExact(to.sb, spr)
+      else:
+        selectExact(to.sm, spr)
+  elif add.spr.s.len > 0:
+    to.spr = add.spr
+  to.lenMin = optAdd(to.lenMin, add.lenMin)
+  to.lenMax = optAdd(to.lenMax, add.lenMax)
+
+proc optimizeNode(
+  node: Node, flags: RegexFlags, envMin, envMax: int, inList = false, lead = false
+): OptInfo {.gcsafe.}
+
+proc optimizeList(
+  children: seq[Node], start: int, flags: RegexFlags, envMin, envMax: int, lead = false
+): OptInfo {.gcsafe.}
+
+proc spliceBody(child: Node): Node =
+  ## The list a ``(?:...)`` holds, which Oniguruma's parser splices into the
+  ## list around it (regparse.c ``prs_branch``), or nil.  Not a demoted
+  ## capture, and not a list holding an isolated option, whose scope ends at
+  ## the group: [walkList] walks that one on its own.
+  var body = child
+  while body != nil and body.kind == nkGroup and not body.groupFromCapture:
+    body = body.groupBody
+  if body == child or body == nil or body.kind != nkConcat:
+    return nil
+  for c in body.children.view:
+    if c.kind == nkFlagGroup and c.flagBody == nil:
+      return nil
+  body
+
+proc spliceRunes(node: Node): seq[Rune] =
+  case node.kind
+  of nkLiteral:
+    @[node.rune]
+  of nkEscapedLiteral:
+    @[node.escapedRune]
+  else:
+    node.runes
+
+proc joins(node: Node): bool =
+  ## Whether ``node`` is a string node ``reduce_string_list`` joins with a
+  ## neighbouring one: not a character written as a code (Oniguruma's raw
+  ## string, flagged apart) and not a written-out repeat, which Oniguruma
+  ## writes out only after joining.  A ``(?:f)`` joins too: what keeps it
+  ## apart in [hasLiteralPrefix] (``literalCut``) is the list it leaves.
+  case node.kind
+  of nkLiteral:
+    true
+  of nkString:
+    not node.runFromRepeat
+  else:
+    false
+
+proc spliceInto(children: openArray[Node], start: int, outp: var seq[Node]) =
+  ## ``children[start ..]`` with every [spliceBody] past the first spliced
+  ## in, and the strings that meet across a splice joined, as
+  ## ``reduce_string_list`` joins neighbouring string nodes after parsing:
+  ## ``(?:(?=o)o)ff`` holds the string ``off``.
+  for i in start ..< children.len:
+    let c = children[i]
+    if c.kind == nkFlagGroup and c.flagBody == nil:
+      # The rest of the list is the option's body, a list of its own.
+      for k in i ..< children.len:
+        outp.add children[k]
+      return
+    let body =
+      if i > start:
+        spliceBody(c)
+      else:
+        nil
+    if body != nil:
+      spliceInto(body.children.view, 0, outp)
+    elif outp.len > 0 and joins(c) and joins(outp[^1]):
+      let runes = spliceRunes(outp[^1]) & spliceRunes(c)
+      var bytes = ""
+      for r in runes:
+        bytes.add $r
+      outp[^1] = Node(kind: nkString, runes: runes, bytes: bytes)
+    else:
+      outp.add c
+
+proc walkList(
+    to: var OptInfo,
+    children: seq[Node],
+    start: int,
+    flags: RegexFlags,
+    nMin, nMax: var int,
+    lead = false,
+    spliced = false,
+): bool =
+  ## ``optimize_nodes`` on ``ND_LIST``: concatenates ``children[start ..]``
+  ## onto ``to`` in turn.  Oniguruma's parser splices a ``(?:...)`` that holds
+  ## a list into the list it stands in, past the first element only
+  ## (regparse.c ``prs_branch``): ``f(?:(?=f)o)`` is one list of three,
+  ## ``(?:(?=f)o)f`` a list of two.  Such a list is walked spliced in
+  ## ([spliceInto], ``spliced``), with the strings that meet joined.
+  ##
+  ## Stops where nothing further can change [hasLiteralPrefix]'s answer:
+  ## past an unbounded length, where a string rates 0 and wins nothing; and,
+  ## for the pattern's own list (``lead``), once no string at 0..0 is left,
+  ## since a later one only ever replaces it.  False in that last case.
+  result = true
+  for k in start + 1 ..< (if spliced: 0 else: children.len):
+    if children[k].kind == nkFlagGroup and children[k].flagBody == nil:
+      # The rest of the list is the option's body: spliced there.
+      break
+    if spliceBody(children[k]) != nil:
+      var flat: seq[Node]
+      spliceInto(children.toOpenArray(start, children.len - 1), 0, flat)
+      return walkList(to, flat, 0, flags, nMin, nMax, lead, spliced = true)
+  var cur = flags
+  var i = start
+  while i < children.len:
+    if nMax >= OptInf:
+      return
+    let child = children[i]
+    var xo: OptInfo
+    if child.kind == nkFlagGroup and child.flagBody == nil:
+      cur = cur + child.flagsOn - child.flagsOff
+      if i + 1 >= children.len:
+        break
+      # Oniguruma's isolated option holds the rest of the list as its body,
+      # one node.
+      xo =
+        if i + 2 == children.len:
+          optimizeNode(children[i + 1], cur, nMin, nMax)
+        else:
+          optimizeList(children, i + 1, cur, nMin, nMax)
+      i = children.len
+    else:
+      inc i
+      if i - 1 > start:
+        var body = child
+        while body != nil and body.kind == nkGroup and not body.groupFromCapture:
+          body = body.groupBody
+        if body != child and body != nil and body.kind == nkConcat and
+            spliceBody(child) == nil:
+          # A list holding an isolated option ([spliceBody]): its strings
+          # stay apart from the list's.
+          if not walkList(to, body.children, 0, cur, nMin, nMax, lead):
+            return false
+          continue
+      # A look-ahead's string still waiting at 0..0 (``spr``) moves onto
+      # this child's start, so the child's length places every later
+      # string: it is walked in full.
+      xo = optimizeNode(
+        child,
+        cur,
+        nMin,
+        nMax,
+        inList = true,
+        lead = lead and nMax == 0 and to.spr.s.len == 0,
+      )
+    nMin = optAdd(nMin, xo.lenMin)
+    nMax = optAdd(nMax, xo.lenMax)
+    concatLeft(to, xo)
+    if lead and nMax > 0 and
+        not (
+          (to.sb.s.len > 0 and to.sb.mmMax == 0) or
+          (to.sm.s.len > 0 and to.sm.mmMax == 0) or
+          (to.spr.s.len > 0 and to.spr.mmMax == 0)
+        ):
+      return false
+
+proc optimizeList(
+    children: seq[Node],
+    start: int,
+    flags: RegexFlags,
+    envMin, envMax: int,
+    lead = false,
+): OptInfo =
+  ## ``optimize_nodes`` on the list of ``children[start ..]`` ([walkList]).
+  result.sb.mmMin = envMin
+  result.sb.mmMax = envMax
+  result.spr = result.sb
+  var nMin = envMin
+  var nMax = envMax
+  discard walkList(result, children, start, flags, nMin, nMax, lead)
+
+proc leafLen(node: Node, flags: RegexFlags): tuple[lo, hi: int] =
+  ## The bytes Oniguruma's optimizer gives a node that states no string:
+  ## a class of one-byte members is one byte, any other class or type one
+  ## character, and the rest [lengthBounds]'s answer, with no minimum where
+  ## that has no fixed length.
+  case node.kind
+  of nkAnchor, nkCalloutMax, nkCalloutCount, nkCalloutCmp, nkLookaround:
+    return (0, 0)
+  of nkCharClass:
+    if rfIgnoreCase notin flags:
+      return
+        (1, if node.negated or atomsReachNonAscii(node.atoms): MaxRuneBytes else: 1)
+  of nkCharType:
+    if node.charType notin {ctGraphemeCluster, ctNewlineSeq}:
+      # ``ONIGENC_MBC_MAXLEN_DIST``
+      return (1, MaxRuneBytes)
+  else:
+    discard
+  let lb = lengthBounds(node, flags)
+  result.hi = (if lb.maxLen < 0: OptInf else: lb.maxLen)
+  result.lo =
+    if lb.fixedLen >= 0:
+      lb.fixedLen
+    elif node.kind in {nkLiteral, nkEscapedLiteral, nkString, nkCharClass, nkCharType}:
+      1
+    else:
+      0
+
+proc absentOptMax(node: Node, hi: int): int =
+  ## The most bytes Oniguruma's optimizer gives an absent function: the tree
+  ## ``make_absent_tree`` builds holds a ``\O*`` loop for ``(?~X)``, ``(?~)``
+  ## included, and a repeat for the range cutter ``(?~|X)``, so no bound,
+  ## though reni knows ``(?~)`` matches only the empty string.  ``hi`` for
+  ## the other forms.
+  if node.absentKind in {abFunction, abRange}: OptInf else: hi
+
+proc optLen(node: Node, flags: RegexFlags): tuple[lo, hi: int] =
+  ## [optimizeNode]'s ``lenMin`` and ``lenMax`` alone, for the branches of an
+  ## alternation whose strings are already merged away.
+  if node == nil:
+    return (0, 0)
+  case node.kind
+  of nkLiteral, nkEscapedLiteral:
+    if rfIgnoreCase notin flags:
+      let w = (if node.kind == nkLiteral: node.rune else: node.escapedRune).size
+      return (w, w)
+    leafLen(node, flags)
+  of nkString:
+    if rfIgnoreCase notin flags:
+      return (node.bytes.len, node.bytes.len)
+    leafLen(node, flags)
+  of nkCapture:
+    optLen(node.captureBody, flags)
+  of nkNamedCapture:
+    optLen(node.namedCaptureBody, flags)
+  of nkGroup:
+    optLen(node.groupBody, flags)
+  of nkAtomicGroup:
+    optLen(node.atomicBody, flags)
+  of nkFlagGroup:
+    if node.flagBody != nil:
+      optLen(node.flagBody, flags + node.flagsOn - node.flagsOff)
+    else:
+      (0, 0)
+  of nkConcat:
+    var cur = flags
+    var r: tuple[lo, hi: int]
+    for child in node.children.view:
+      if child.kind == nkFlagGroup and child.flagBody == nil:
+        cur = cur + child.flagsOn - child.flagsOff
+        continue
+      let c = optLen(child, cur)
+      r = (optAdd(r.lo, c.lo), optAdd(r.hi, c.hi))
+    r
+  of nkAlternation:
+    var r = (lo: OptInf, hi: 0)
+    for alt in node.alternatives.view:
+      let c = optLen(alt, flags)
+      r = (min(r.lo, c.lo), max(r.hi, c.hi))
+    if node.alternatives.len == 0:
+      (0, 0)
+    else:
+      r
+  of nkQuantifier:
+    let (lo, hi) = effectiveQuantBounds(node.quantMin, node.quantMax)
+    if hi == 0:
+      return (0, 0)
+    let c = optLen(node.quantBody, flags)
+    (
+      optMul(c.lo, lo),
+      if hi < 0:
+        (if c.hi > 0: OptInf else: 0)
+      else:
+        optMul(c.hi, hi),
+    )
+  of nkAbsent:
+    let b = leafLen(node, flags)
+    (b.lo, absentOptMax(node, b.hi))
+  else:
+    leafLen(node, flags)
+
+proc optimizeNode(
+    node: Node, flags: RegexFlags, envMin, envMax: int, inList = false, lead = false
+): OptInfo =
+  ## ``optimize_nodes`` for [hasLiteralPrefix], at ``envMin`` .. ``envMax``
+  ## bytes past the match start.  Strings only from case-sensitive literals;
+  ## references, calls, conditions and absent functions state none.
+  ## ``inList``: ``node`` is a child of a list, where a string reni merged
+  ## across Oniguruma's string nodes (``runParted``) reads as the pieces it
+  ## stands for, each one a ``sb`` the list concatenates.
+  ##
+  ## ``lead``: ``node`` starts the match, inside the pattern's own list
+  ## ([walkList]), so a result with no string at 0..0 and some length ends
+  ## [hasLiteralPrefix]'s walk, and need not be complete.
+  result.sb.mmMin = envMin
+  result.sb.mmMax = envMax
+  result.spr = result.sb
+  if node == nil:
+    return
+  template bounds() =
+    (result.lenMin, result.lenMax) = leafLen(node, flags)
+
+  case node.kind
+  of nkLiteral, nkEscapedLiteral, nkString:
+    if rfIgnoreCase in flags:
+      bounds()
+      return
+    var width: int
+    if node.kind == nkString:
+      width = node.bytes.len
+      concatExact(result.sb, node.bytes, true)
+    else:
+      var buf: array[4, char]
+      width = utf8Encode(
+        if node.kind == nkLiteral:
+          int32(node.rune)
+        else:
+          int32(node.escapedRune),
+        buf,
+      )
+      concatExact(result.sb, buf.toOpenArray(0, width - 1), true)
+    if node.kind == nkString and node.runCopyLen > 0:
+      # The repeat Oniguruma keeps, as the ``nkQuantifier`` branch reads
+      # it over one ``runParted`` copy: no string, one copy in ``sm`` that
+      # does not reach the end.
+      result.sb = OptStr(mmMin: envMin, mmMax: envMax)
+      concatExact(result.sb, node.bytes.toOpenArray(0, int(node.runCopyLen) - 1), true)
+      result.lenMin = width
+      result.lenMax = width
+      result.sm = result.sb
+      result.sm.reach = false
+      result.sb = OptStr()
+      return
+    result.lenMin = width
+    result.lenMax = width
+    if node.kind == nkString and node.runParted and not inList:
+      result.sm = result.sb
+      result.sb = OptStr()
+  of nkAnchor, nkCalloutMax, nkCalloutCount, nkCalloutCmp:
+    discard
+  of nkLookaround:
+    if node.lookKind == lkAhead:
+      let xo = optimizeNode(node.lookBody, flags, envMin, envMax)
+      if xo.sb.s.len > 0:
+        result.spr = xo.sb
+      elif xo.sm.s.len > 0:
+        result.spr = xo.sm
+      result.spr.reach = false
+  of nkCapture:
+    result = optimizeNode(node.captureBody, flags, envMin, envMax, lead = lead)
+  of nkNamedCapture:
+    result = optimizeNode(node.namedCaptureBody, flags, envMin, envMax, lead = lead)
+  of nkGroup:
+    result = optimizeNode(node.groupBody, flags, envMin, envMax, lead = lead)
+  of nkAtomicGroup:
+    result = optimizeNode(node.atomicBody, flags, envMin, envMax, lead = lead)
+  of nkFlagGroup:
+    if node.flagBody != nil:
+      result = optimizeNode(
+        node.flagBody, flags + node.flagsOn - node.flagsOff, envMin, envMax, lead = lead
+      )
+  of nkConcat:
+    result = optimizeList(node.children, 0, flags, envMin, envMax, lead)
+  of nkAlternation:
+    for i, alt in node.alternatives.view.pairs:
+      if i > 0 and result.sb.s.len == 0 and result.sm.s.len == 0 and
+          result.spr.s.len == 0:
+        # Merged away: what is left to learn is the length, and at the
+        # match start only whether there is any.
+        if lead and result.lenMax > 0:
+          return
+        let c = optLen(alt, flags)
+        result.lenMin = min(result.lenMin, c.lo)
+        result.lenMax = max(result.lenMax, c.hi)
+        continue
+      let xo = optimizeNode(alt, flags, envMin, envMax, lead = lead)
+      if i == 0:
+        result = xo
+      else:
+        altMergeExact(result.sb, xo.sb)
+        altMergeExact(result.sm, xo.sm)
+        altMergeExact(result.spr, xo.spr)
+        result.lenMin = min(result.lenMin, xo.lenMin)
+        result.lenMax = max(result.lenMax, xo.lenMax)
+  of nkQuantifier:
+    let (lo, hi) = effectiveQuantBounds(node.quantMin, node.quantMax)
+    if hi == 0:
+      return
+    let xo = optimizeNode(node.quantBody, flags, envMin, envMax, lead = lead and lo > 0)
+    if lo > 0:
+      result = xo
+      if xo.sb.s.len > 0 and xo.sb.reach:
+        var i = 2
+        while i <= lo and result.sb.s.len < OptExactMax:
+          let before = result.sb.s.len
+          concatExact(result.sb, xo.sb.s.bytes, xo.sb.reach)
+          if result.sb.s.len - before < xo.sb.s.len:
+            break
+          inc i
+        if i < lo:
+          result.sb.reach = false
+      if lo != hi:
+        result.sb.reach = false
+        result.sm.reach = false
+      if lo > 1:
+        result.sm.reach = false
+    result.lenMin = optMul(xo.lenMin, lo)
+    result.lenMax =
+      if hi < 0:
+        (if xo.lenMax > 0: OptInf else: 0)
+      else:
+        optMul(xo.lenMax, hi)
+  of nkAbsent:
+    bounds()
+    result.lenMax = absentOptMax(node, result.lenMax)
+  else:
+    bounds()
+
+proc hasLiteralPrefix*(node: Node, flags: RegexFlags): bool =
+  ## Whether Oniguruma searches for the pattern's leading bytes byte by byte:
+  ## the exact string its optimizer picks sits at the match start.
+  ##
+  ## Oniguruma searches for that string as raw bytes, which means the scan
+  ## can start in the middle of a character: ``/1/`` finds the ``0x31`` at
+  ## offset 1 of ``"\xC0\x31"``, where ``/[1]/`` — which gets no such
+  ## optimization and walks characters — finds nothing.  A literal is
+  ## compared byte for byte anyway (``matchBytes``), so a match found this way
+  ## is a real one; it is only the set of positions that widens.
+  ##
+  ## Its optimizer carries the string past a node of length 0 (``(\b)?f``,
+  ## ``()f``), merges an alternation's strings slot by slot (``f|f`` and
+  ## ``\bf|()f`` keep ``f``; ``f|\bf``, ``()f|f`` and ``f|f()`` keep none),
+  ## and in a list keeps whichever string it rates best: a later one there
+  ## (``f(o|p)foobar``, ``(f)(o(o))``) is searched for at its own distance,
+  ## stepping over characters to it, which reni's scan does not mirror, so
+  ## none of those count.  Ported from regcomp.c ``optimize_nodes`` less the
+  ## byte map, which beats a string only where the map's bytes are rare
+  ## control characters.
+  ##
+  ## Runs after ``normaliseInvertedRanges``, so ``quantMin`` reads as written.
+  var o: OptInfo
+  if node != nil and node.kind == nkConcat:
+    var nMin, nMax = 0
+    if not walkList(o, node.children, 0, flags, nMin, nMax, lead = true):
+      return false
+  else:
+    o = optimizeNode(node, flags, 0, 0, lead = true)
+  selectExact(o.sb, o.sm)
+  o.sb.s.len > 0 and o.sb.mmMax == 0
+
 proc literalBytes*(node: Node): string =
   ## The exact bytes ``node`` matches with case folding off, or ``""`` when it
   ## is not a plain literal.  Read where the matcher reads them: an
@@ -3603,6 +4324,48 @@ proc anchorDMax*(node: Node, flags: RegexFlags): int =
   else:
     maxByteLen(node, flags)
 
+proc endsAtAnchor(node: Node, anchor: AnchorKind): bool =
+  ## Whether every path through ``node`` ends with ``anchor``: a false
+  ## positive would skip start positions that can still match.  A list looks
+  ## back through its trailing run of nodes that consume nothing, and takes
+  ## the anchor anywhere in it, as Oniguruma's ``concat_opt_anc_info`` carries
+  ## the left side's right anchors past a right side of length 0: ``\z$``,
+  ## ``\Z()``, ``\za{0}``, ``\z(?i:)``, ``\b\z()\b``.  Missed, the scan walks
+  ## characters where Oniguruma jumps, and a last character the end truncates
+  ## steps past the end before the end is tried.
+  if node == nil:
+    return false
+  case node.kind
+  of nkAnchor:
+    node.anchor == anchor
+  of nkConcat:
+    for i in countdown(node.children.high, 0):
+      let child = node.children[i]
+      if endsAtAnchor(child, anchor):
+        return true
+      if not consumesNothing(child):
+        return false
+    false
+  of nkAlternation:
+    if node.alternatives.len == 0:
+      return false
+    for alt in node.alternatives.view:
+      if not endsAtAnchor(alt, anchor):
+        return false
+    true
+  of nkCapture:
+    endsAtAnchor(node.captureBody, anchor)
+  of nkNamedCapture:
+    endsAtAnchor(node.namedCaptureBody, anchor)
+  of nkGroup:
+    endsAtAnchor(node.groupBody, anchor)
+  of nkFlagGroup:
+    endsAtAnchor(node.flagBody, anchor)
+  of nkAtomicGroup:
+    endsAtAnchor(node.atomicBody, anchor)
+  else:
+    false
+
 proc semiEndAnchored*(node: Node): bool =
   ## Whether every match of ``node`` has to end at ``\Z`` — the end of the
   ## subject, or just before a newline that ends it.
@@ -3613,29 +4376,10 @@ proc semiEndAnchored*(node: Node): bool =
   ## it looks only at the last element of every path — because a false
   ## positive would skip start positions that can still match.  ``$`` is not
   ## included: Oniguruma gives it ``ANCHOR_END_LINE``, which gets no jump.
-  if node == nil:
-    return false
-  case node.kind
-  of nkAnchor:
-    node.anchor == akStringEndOrNewline
-  of nkConcat:
-    node.children.len > 0 and semiEndAnchored(node.children[^1])
-  of nkAlternation:
-    if node.alternatives.len == 0:
-      return false
-    for alt in node.alternatives.view:
-      if not semiEndAnchored(alt):
-        return false
-    true
-  of nkCapture:
-    semiEndAnchored(node.captureBody)
-  of nkNamedCapture:
-    semiEndAnchored(node.namedCaptureBody)
-  of nkGroup:
-    semiEndAnchored(node.groupBody)
-  of nkFlagGroup:
-    semiEndAnchored(node.flagBody)
-  of nkAtomicGroup:
-    semiEndAnchored(node.atomicBody)
-  else:
-    false
+  endsAtAnchor(node, akStringEndOrNewline)
+
+proc endBufAnchored*(node: Node): bool =
+  ## Whether every match of ``node`` has to end at ``\z``, the end of the
+  ## subject: Oniguruma's ``ANCHOR_END_BUF``, which ``onig_search`` jumps to
+  ## as it does to ``\Z`` (see [semiEndAnchored]), from the end alone.
+  endsAtAnchor(node, akStringEnd)

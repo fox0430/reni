@@ -25,7 +25,8 @@ proc searchFoldInto*(
     sameSubject: bool = false,
     options: MatchOptions = {},
 ) =
-  ## ``searchImplInto`` for a pattern with a ``regionFold``.
+  ## ``searchImplInto`` for a pattern with ``altScan``: a ``regionFold``, or
+  ## a lead string the scan walks characters for.
   when not defined(release):
-    assert regex.regionFold.kind != rlNone
+    assert regex.altScan
   searchImplBody(true)
