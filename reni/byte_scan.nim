@@ -507,6 +507,36 @@ when BlockScan:
         return q + countTrailingZeroBits(m)
     -1
 
+  proc lineTailBlocks(
+      data: Bytes, start, size: int, sc: ByteSetScan
+  ): int {.noinline.} =
+    ## [findLineTail] over ``[start, size)``, at least sixteen bytes long,
+    ## ``start`` at least 1.  A block without a ``\n`` is passed over before
+    ## the set is tested on the bytes before it.
+    let nl = mmSet1(int8('\n'))
+    let ns = int(sc.singles)
+    let n = int(sc.runs)
+    template maskAt(q: int): uint32 =
+      let a = mmLoadu(cast[ptr M128i](addr data[q]))
+      var m = cast[uint32](mmMoveMask(mmCmpEq(a, nl)))
+      if m != 0:
+        let b = mmLoadu(cast[ptr M128i](addr data[q - 1]))
+        m = m and cast[uint32](mmMoveMask(inSet(b, sc, ns, n)))
+      m
+
+    var i = start
+    while i + 16 <= size:
+      let m = maskAt(i)
+      if m != 0:
+        return i + countTrailingZeroBits(m)
+      i += 16
+    if i < size:
+      let q = size - 16
+      let m = maskAt(q) and not ((1'u32 shl (i - q)) - 1)
+      if m != 0:
+        return q + countTrailingZeroBits(m)
+    -1
+
   {.pop.}
 
 const ShuffleScan* =
@@ -612,6 +642,51 @@ __attribute__((target("avx2"))) static NI reni_pair32(
   return -1;
 }
 
+/* findLineTail over [i, size), at least 32 bytes long, i at least 1: the
+   first q with d[q] == '\n' and d[q - 1] in the set of n runs, of which the
+   first ns one byte wide (lo and w are ByteSetScan's, [8][16]), or -1.  A
+   block without a '\n' is passed over before the set is tested. */
+__attribute__((target("avx2"))) static NI reni_tail32(
+    const unsigned char* d, NI i, NI size, const unsigned char* lo,
+    const unsigned char* w, int ns, int n) {
+  __m256i nl = _mm256_set1_epi8('\n');
+  __m256i vl[8], vw[8];
+  for (int k = 0; k < n; k++) {
+    vl[k] = RENI_BCAST256(lo + 16 * k);
+    vw[k] = RENI_BCAST256(w + 16 * k);
+  }
+  #define RENI_TAIL_MASK(q, out) do { \
+    unsigned m_ = (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8( \
+      _mm256_loadu_si256((const __m256i*)(d + (q))), nl)); \
+    if (m_ != 0) { \
+      __m256i b_ = _mm256_loadu_si256((const __m256i*)(d + (q) - 1)); \
+      __m256i acc_ = _mm256_setzero_si256(); \
+      for (int k = 0; k < ns; k++) \
+        acc_ = _mm256_or_si256(acc_, _mm256_cmpeq_epi8(b_, vl[k])); \
+      for (int k = ns; k < n; k++) { \
+        __m256i t_ = _mm256_sub_epi8(b_, vl[k]); \
+        acc_ = _mm256_or_si256(acc_, _mm256_cmpeq_epi8(_mm256_min_epu8(t_, vw[k]), t_)); \
+      } \
+      m_ &= (unsigned)_mm256_movemask_epi8(acc_); \
+    } \
+    out = m_; \
+  } while (0)
+  for (; i + 32 <= size; i += 32) {
+    unsigned m;
+    RENI_TAIL_MASK(i, m);
+    if (m != 0) return i + __builtin_ctz(m);
+  }
+  if (i < size) {
+    NI q = size - 32;
+    unsigned m;
+    RENI_TAIL_MASK(q, m);
+    m &= ~((1u << (i - q)) - 1u);
+    if (m != 0) return q + __builtin_ctz(m);
+  }
+  #undef RENI_TAIL_MASK
+  return -1;
+}
+
 static int reni_shuffle_width(void) {
   __builtin_cpu_init();
   if (__builtin_cpu_supports("avx2")) return 32;
@@ -645,6 +720,10 @@ static int reni_shuffle_width(void) {
     budget: var int,
     next: var int,
   ): int {.importc: "reni_pair32", nodecl.}
+
+  proc tail32(
+    d: ptr UncheckedArray[char], i, size: int, lo, w: pointer, ns, n: cint
+  ): int {.importc: "reni_tail32", nodecl.}
 
   proc cShuffleWidth(): cint {.importc: "reni_shuffle_width", nodecl.}
 
@@ -816,6 +895,44 @@ proc rfindAnyByte*(
     dec e
     if uint8(data[e]) in bs:
       return e
+  -1
+
+proc findLineTail*(
+    data: ptr UncheckedArray[char], start, size: int, tail: set[uint8], sc: ByteSetScan
+): int =
+  ## Index of the first ``\n`` in ``data[start ..< size]`` that follows a byte
+  ## of ``tail``, or -1: the end of the first line from ``start`` on that ends
+  ## in one.  ``tail`` holds no ``\n``, so an empty line never ends in it, and
+  ## ``sc`` is ``tail`` laid out by [initByteSetScan].  A block is read under
+  ## AVX2 where the CPU has it ([shuffleWidth] 32), else under SSE2, and a
+  ## block without a ``\n`` is passed over at one compare; a set read a byte
+  ## at a time (``sc.runs`` 0) goes from ``\n`` to ``\n`` by ``memchr``.
+  ## Line mode's tail-led walk calls it once a line that ends in ``tail``.
+  when not defined(release):
+    doAssert uint8('\n') notin tail
+  var i = max(start, 1)
+  when ShuffleScan:
+    if cpuShuffleWidth == 32 and sc.runs > 0 and size - i >= 32:
+      return tail32(
+        data,
+        i,
+        size,
+        unsafeAddr sc.lo,
+        unsafeAddr sc.width,
+        cint(sc.singles),
+        cint(sc.runs),
+      )
+  when BlockScan:
+    if sc.runs > 0 and size - i >= 16:
+      return lineTailBlocks(data, i, size, sc)
+  while i < size:
+    let q = cMemchr(addr data[i], cint('\n'), csize_t(size - i))
+    if q == nil:
+      return -1
+    let k = cast[int](q) -% cast[int](data)
+    if uint8(data[k - 1]) in tail:
+      return k
+    i = k + 1
   -1
 
 func bucketsHold(

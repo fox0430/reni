@@ -1512,6 +1512,12 @@ type
       ## ([leadChainOf]), or nil.  The scan reads it before entering the
       ## matcher at a start ([leadChainAt]), beside ``leadLeaf``.  Last, for
       ## the reason ``repeatCopies`` gives.
+    lineTailScan: ref ByteSetScan
+      ## Under ``rfLineMode``, where not nil: ``lineTail`` laid out for
+      ## [findLineTail], and a forward search finds the lines worth trying by
+      ## their last byte first, then tests each for what ``lineCandidate``
+      ## looks for ([lineTailLed]).  Behind a ref, as ``LineEndFloor.stopScan``.
+      ## Last, for the reason ``repeatCopies`` gives.
 
   LineEndFloor* = object
     ## Line mode: where in a line's view a pattern that ends at ``$``, ``\Z``
@@ -1801,6 +1807,10 @@ proc leadLit*(r: Regex): lent RequiredLiteral {.inline.} =
 
 proc leadIsLine*(r: Regex): bool {.inline.} =
   r.leadIsLine
+
+proc lineTailScan*(r: Regex): lent (ref ByteSetScan) {.inline.} =
+  ## Borrowed, like [requiredByte].
+  r.lineTailScan
 
 proc lineEnd*(r: Regex): lent LineEndFloor {.inline.} =
   ## Borrowed, like [requiredByte].
@@ -2124,6 +2134,7 @@ proc initRegex*(
     distExact: DistExact = DistExact(),
     lineEnd: LineEndFloor = LineEndFloor(),
     leadChain: LeadChain = nil,
+    lineTailScan: ref ByteSetScan = nil,
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -2189,6 +2200,7 @@ proc initRegex*(
     distExact: distExact,
     lineEnd: lineEnd,
     leadChain: leadChain,
+    lineTailScan: lineTailScan,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =

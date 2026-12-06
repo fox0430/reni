@@ -1017,6 +1017,7 @@ proc searchLinesIn(
     options: MatchOptions,
     crlf: static bool,
     fold: static bool,
+    tailLed: static bool,
 ) =
   ## ``searchImplInto`` under ``rfLineMode``: each line, without its ``\n``,
   ## is a subject of its own.  The line holding ``start`` is searched from
@@ -1031,6 +1032,13 @@ proc searchLinesIn(
   ##
   ## Under ``rfCrlf`` a ``start`` that holds no line, the ``\n`` of a
   ## ``\r\n`` or the end after a final ``\r``, begins with the next line.
+  ##
+  ## Under ``tailLed`` (``Regex.lineTailScan``, never with ``crlf``) the pass
+  ## finds the lines that end in ``lineTail`` instead ([findLineTail]), and
+  ## each is tried only where [lineCandidate] lands in it, so the lines tried,
+  ## and the steps spent on them, are the ones the lead-led walk tries.  The
+  ## lead found past a line is kept: the lines before its own have none, so
+  ## they are passed over unread, and the pass for it runs once over them.
   defer:
     releaseBorrowed(ctx)
   let findLongest = rfFindLongest in regex.flags
@@ -1064,33 +1072,95 @@ proc searchLinesIn(
   var ls = lineStartAt(ctx, subject, start, memo)
   var fromPos = start
   var first = true
-  let tail = regex.lineTail != {}
+  when not tailLed:
+    let tail = regex.lineTail != {}
+  when tailLed:
+    when crlf:
+      {.error: "the tail-led walk does not read a \\r before the \\n".}
+    let data =
+      if subject.len == 0:
+        nil
+      else:
+        cast[ptr UncheckedArray[char]](unsafeAddr subject[0])
+    # ``\s`` puts ``\n`` in ``lineTail``, which no line holds: an empty line
+    # does not end in it.
+    let tailSet = regex.lineTail - {uint8('\n')}
+    # The first lead past the last line tried, or -1.
+    var leadNext = -1
   while ls < subject.len:
-    let c = lineCandidate(subject, regex, fromPos)
-    if c < 0:
-      break
     # Whether the line holds a byte past ASCII, which only such a line need
     # be checked for malformed bytes, is read on the way by the scans that
     # find its start and end: ``[headFrom, c)`` by the one back from ``c``,
     # and ``[c, le)`` by the one forward.  Read apart, every candidate line
-    # ran a loop of its own length.
+    # ran a loop of its own length.  The tail-led walk reads no line forward:
+    # its scan back from ``q`` covers ``[headFrom, q)``, and ``tailHigh``
+    # stays false.
     var headHigh, tailHigh = false
-    var headFrom = c
-    if c > fromPos:
-      let nl = lastNewlineIn(subject, fromPos, c, headHigh)
+    when tailLed:
+      # The next line that ends in ``lineTail``, the last one without a
+      # ``\n`` after it included.
+      var q = findLineTail(data, fromPos, subject.len, tailSet, regex.lineTailScan[])
+      if q < 0:
+        if subject[^1].uint8 notin tailSet:
+          break
+        q = subject.len
+      if leadNext > q:
+        # The line lacks the lead: so do those up to ``leadNext``'s.
+        if q >= subject.len:
+          break
+        ls = q + 1
+        fromPos = ls
+        first = false
+        continue
+      # Read back to the line's start, which the high-byte test needs from
+      # ``headFrom`` on: the scan back covers ``[headFrom, q)``.
+      let nl = lastNewlineIn(subject, fromPos, q, headHigh)
       if nl >= 0:
         ls = nl + 1
         fromPos = ls
         first = false
-      headFrom = fromPos
-    # The memo's line ends where it did, and its check stands, so a scan
-    # through one long line need not read to its end again.
-    let memoLine = memo and ctx.lineMemoStart <= c and c <= ctx.lineMemoEnd
-    let le =
-      if memoLine:
-        ctx.lineMemoEnd
-      else:
-        lineEndAt(subject, c, tailHigh)
+      let headFrom = fromPos
+      # A lead kept from a line before, which lies in this one: the bytes
+      # before it from the line's start were read and hold none.
+      let c =
+        if leadNext >= fromPos:
+          leadNext
+        else:
+          lineCandidate(subject, regex, fromPos)
+      if c < 0:
+        break
+      if c > q:
+        leadNext = c
+        if q >= subject.len:
+          break
+        ls = q + 1
+        fromPos = ls
+        first = false
+        continue
+      # The memo stands for this line only where it ends at ``q`` too: its
+      # ``clean`` covers the stretch it read, not the one the scan found.
+      let memoLine = memo and ctx.lineMemoStart <= c and ctx.lineMemoEnd == q
+      let le = q
+    else:
+      let c = lineCandidate(subject, regex, fromPos)
+      if c < 0:
+        break
+      var headFrom = c
+      if c > fromPos:
+        let nl = lastNewlineIn(subject, fromPos, c, headHigh)
+        if nl >= 0:
+          ls = nl + 1
+          fromPos = ls
+          first = false
+        headFrom = fromPos
+      # The memo's line ends where it did, and its check stands, so a scan
+      # through one long line need not read to its end again.
+      let memoLine = memo and ctx.lineMemoStart <= c and c <= ctx.lineMemoEnd
+      let le =
+        if memoLine:
+          ctx.lineMemoEnd
+        else:
+          lineEndAt(subject, c, tailHigh)
     let ce = contentEnd(subject, le, crlf)
     when crlf:
       if fromPos > ce:
@@ -1101,14 +1171,15 @@ proc searchLinesIn(
         fromPos = ls
         first = false
         continue
-    if tail and (ce <= ls or subject[ce - 1].uint8 notin regex.lineTail):
-      # No match ends as this line does.
-      if le >= subject.len:
-        break
-      ls = le + 1
-      fromPos = ls
-      first = false
-      continue
+    when not tailLed:
+      if tail and (ce <= ls or subject[ce - 1].uint8 notin regex.lineTail):
+        # No match ends as this line does.
+        if le >= subject.len:
+          break
+        ls = le + 1
+        fromPos = ls
+        first = false
+        continue
     let clean =
       if memoLine:
         ctx.lineMemoClean
@@ -1197,6 +1268,29 @@ proc searchLinesIn(
     fromPos = ls
     first = false
 
+proc searchLinesTailInto(
+    ctx: MatchContext,
+    subject: string,
+    regex: Regex,
+    m: var Match,
+    start, stepLimit, maxRecursionDepth: int,
+    sameSubject: bool,
+    options: MatchOptions,
+) {.noinline.} =
+  ## [searchLinesIn] under ``tailLed``, in both ``altScan`` forms.  Out of
+  ## line, so that the lead-led forms beside it in [searchLinesInto] are the
+  ## code they were.
+  if regex.altScan:
+    searchLinesIn(
+      ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
+      false, true, true,
+    )
+  else:
+    searchLinesIn(
+      ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
+      false, false, true,
+    )
+
 proc searchLinesInto*(
     ctx: MatchContext,
     subject: string,
@@ -1220,17 +1314,21 @@ proc searchLinesInto*(
   if rfCrlf in regex.flags:
     searchLinesIn(
       ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
-      true, false,
+      true, false, false,
+    )
+  elif regex.lineTailScan != nil:
+    searchLinesTailInto(
+      ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options
     )
   elif regex.altScan:
     searchLinesIn(
       ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
-      false, true,
+      false, true, false,
     )
   else:
     searchLinesIn(
       ctx, subject, regex, m, start, stepLimit, maxRecursionDepth, sameSubject, options,
-      false, false,
+      false, false, false,
     )
 
 proc searchBackwardLinesIn(
