@@ -792,6 +792,7 @@ suite "rfLineMode: a line that ends as no match does is not searched":
       inc tested
       var plain = r
       plain.lineTail = {}
+      plain.lineTailScan = nil
       for _ in 0 ..< 12:
         var s = ""
         for _ in 0 .. rng.rand(14):
@@ -941,6 +942,129 @@ suite "rfLineMode: a match that ends its line starts no further left than it can
         check spanOf(searchBackward(s, r, at)) == spanOf(searchBackward(s, plain, at))
     check tested > 1500
     check hits > 3000
+
+proc withTailScan(r: Regex, on: bool): Regex =
+  ## ``r`` searched by the tail-led walk or not, whatever ``re`` picked.
+  result = r
+  if on:
+    let tail = r.lineTail - {uint8('\n')}
+    let sc = initByteSetScan(tail)
+    if tail == {} or sc.runs == 0 or rfCrlf in r.flags:
+      return r
+    var sr = new ByteSetScan
+    sr[] = sc
+    result.lineTailScan = sr
+  else:
+    result.lineTailScan = nil
+
+proc limitedSearch(s: string, r: Regex, at, limit: int): string =
+  try:
+    let m = search(s, r, start = at, stepLimit = limit)
+    if m.found:
+      $m.boundaries
+    else:
+      "none"
+  except RegexLimitError:
+    "limit"
+
+suite "rfLineMode: the lines found by how they end":
+  test "the walk re picks":
+    for p in [" $", "\\s+$", "\\s$", "[ \\t]+$", "\\t$", "\\)\\s*\\{$", "\\w+$"]:
+      checkpoint p
+      let r = lm(p)
+      # Without AVX2 the scan costs twice as much a byte, and ``)``, in 29%
+      # of lines against ``{`` ending 9%, no longer wins by the margin.
+      let picked = BlockScan and (shuffleWidth() == 32 or p != "\\)\\s*\\{$")
+      check (r.lineTailScan != nil) == picked
+      if r.lineTailScan != nil:
+        check r.lineTailScan[] == initByteSetScan(r.lineTail - {uint8('\n')})
+      check re(p, {rfLineMode, rfCrlf}).lineTailScan == nil
+      check re(p).lineTailScan == nil
+    # A lead more common than the end, or rarer than any byte (a string).
+    for p in [";\\s*$", "\\{\\s*$", "\\bend\\s*$", "=[^;]+$", "^\\s*$", "a"]:
+      checkpoint p
+      check lm(p).lineTailScan == nil
+
+  test "a last line without a newline, empty lines, a start inside a line":
+    let r = lm("\\s+$")
+    check r.lineTailScan != nil or not BlockScan
+    check spanOf(search("a\n\nb \n", r)) == 4 .. 5
+    check spanOf(search("a\n\nb  ", r)) == 4 .. 6
+    check spanOf(search("a \nb  ", r, start = 2)) == 4 .. 6
+    check spanOf(search("a  \nb", r, start = 2)) == 2 .. 3
+    check not search("a  \nb", r, start = 3).found
+    check not search("\n\n\n", r).found
+    check not search("", r).found
+    # NBSP and U+3000 end a ``\s`` line past ASCII; a stray byte does not.
+    check spanOf(search("ab\nx\xC2\xA0\n", r)) == 4 .. 6
+    check spanOf(search("x\xE3\x80\x80", r)) == 1 .. 4
+    check not search("x\xA0\nx\xE9", r).found
+    # A lead far past a line that ends in the set.
+    let t = lm("x\\s$")
+    check spanOf(search(repeat("a \n", 40) & "x \n", t)) == 120 .. 122
+
+  test "the answers are those of the lead-led walk":
+    const
+      heads = [
+        "", "a", "x", "\\b", "\\w", "[ab]", "é", "日", "(a)", "(?<=a)", "\\K", "^",
+        "\\G", "(?i)k", "(?i:s)", "ab", "\\d{2}", "(?:a|bc)", ".", "\\S", "foo|bar",
+        "(?:the|and) ", "a\\w*b", "  ", "\\)", "=", "(a+)+",
+      ]
+      tails = [
+        "\\s", "[ \\t]", "\\w", "[a-z]", "\\S", "[^a]", "a", "\\d", "\\h", "(?i)[k]",
+        "\\p{Zs}", " ", "\\{", ";", "(?:a|\\s)",
+      ]
+      quants = ["+", "*", "+?", "++", "{2,}", "", "?", "{1,3}"]
+      ends = ["$", "$", "\\z", "\\Z", "$\\b", "\\b$", "$(?!a)", "(?<= )$", "($)"]
+      pieces = [
+        "a", "b", "x", " ", " ", "  ", "\t", "k", "K", "1", "é", "日", "\xC2\xA0",
+        "\xE3\x80\x80", "\r", "\n", "\n", "\n\n", "\xE9", "\x80", "foo", "the ", "s",
+        "{", ";", ")", "=", "aab",
+      ]
+    var rng = initRand(20261207)
+    var tested, hits, limits = 0
+    for _ in 0 ..< 5000:
+      var p = rng.sample(heads)
+      if rng.rand(2) == 0:
+        p.add rng.sample(heads)
+      p.add rng.sample(tails) & rng.sample(quants) & rng.sample(ends)
+      var flags = {rfLineMode}
+      if rng.rand(2) == 0:
+        flags.incl rfIgnoreCase
+      if rng.rand(5) == 0:
+        flags.incl rfFindLongest
+      if rng.rand(5) == 0:
+        flags.incl rfAsciiSpace
+      var r0: Regex
+      try:
+        r0 = re(p, flags)
+      except RegexError:
+        continue
+      let r = withTailScan(r0, true)
+      if r.lineTailScan == nil:
+        continue
+      inc tested
+      let plain = withTailScan(r0, false)
+      for _ in 0 ..< 12:
+        var s = ""
+        for _ in 0 .. rng.rand(24):
+          s.add rng.sample(pieces)
+        checkpoint p & " " & $flags & " " & s.escape
+        let got = toSeq(s.findAll(r)).mapIt(it.boundaries)
+        hits += got.len
+        check got == toSeq(s.findAll(plain)).mapIt(it.boundaries)
+        let at = rng.rand(s.len)
+        check search(s, r, start = at).boundaries ==
+          search(s, plain, start = at).boundaries
+        # The limit lands on the same call: the same lines, the same steps.
+        let limit = rng.rand(1 .. 40)
+        let a = limitedSearch(s, r, at, limit)
+        check a == limitedSearch(s, plain, at, limit)
+        if a == "limit":
+          inc limits
+    check tested > 1500
+    check hits > 3000
+    check limits > 100
 
 suite "rfLineMode: matchAtIntoCtx under sameSubject":
   proc fullSpans(m: Match): seq[Span] =

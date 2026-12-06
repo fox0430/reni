@@ -3,7 +3,7 @@ from std/bitops import countSetBits, countTrailingZeroBits
 
 import
   types, unicode_utils, parser, leafgate, lookbehind_tune, repeat_copies, stackguard,
-  byte_scan
+  byte_scan, line_shares
 
 proc demoteUnnamedCaptures(node: Node, indexMap: Table[int, int]): Node =
   ## When named captures exist, convert unnamed nkCapture to nkGroup
@@ -6903,6 +6903,40 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     firstChar.kind != fcAnchorStart and not semiEndJump and not literalScan and
       regionFold.kind == rlNone,
   )
+  # Read at run time, as the scan's width is: the tail scan costs twice as
+  # much a byte without AVX2.  ``rfCrlf`` keeps the lead-led walk: a line
+  # there may end in ``\r`` before its ``\n``, which the scan does not read.
+  let lineTailScan =
+    if lineTail != {} and rfCrlf notin finalFlags:
+      let width =
+        if shuffleWidth() == 32:
+          32
+        elif BlockScan:
+          16
+        else:
+          0
+      let tailBytes = lineTail - {uint8('\n')}
+      if tailBytes != {} and
+          lineTailLed(
+            tailBytes,
+            lineLit,
+            requiredByte,
+            firstChar,
+            prefixLines,
+            lineRun != nil,
+            width,
+          ):
+        let sc = initByteSetScan(tailBytes)
+        if sc.runs > 0:
+          var r = new ByteSetScan
+          r[] = sc
+          r
+        else:
+          nil
+      else:
+        nil
+    else:
+      nil
   result = initRegex(
     pattern = pattern,
     ast = ast,
@@ -6955,6 +6989,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
         nil
       else:
         leadChainOf(ast, finalFlags, regionChain),
+    lineTailScan = lineTailScan,
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime

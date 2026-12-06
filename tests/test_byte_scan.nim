@@ -211,6 +211,115 @@ suite "findNewlineOrHigh":
     check findNewlineOrHigh(bytesOf(s), 31, s.len) == 34
     check findNewlineOrHigh(bytesOf(s), 31, 34) == -1
 
+proc naiveLineTail(s: string, start, size: int, tail: set[uint8]): int =
+  for q in max(start, 1) ..< size:
+    if s[q] == '\n' and uint8(s[q - 1]) in tail:
+      return q
+  -1
+
+suite "findLineTail":
+  test "agrees with a byte at a time":
+    var r = initRand(20261207)
+    for round in 0 ..< 400:
+      let tail = randomSet(r, 1 + r.rand(MaxScanRuns + 2)) - {uint8('\n')}
+      let sc = initByteSetScan(tail)
+      # Lines of a few bytes, mostly outside the set, and empty ones.
+      let n = r.rand(120)
+      var s = newString(n)
+      for i in 0 ..< n:
+        s[i] =
+          case r.rand(9)
+          of 0, 1:
+            '\n'
+          of 2:
+            char(r.rand(255))
+          else:
+            char(uint8(r.rand(255)) xor 0x55'u8)
+      if n == 0:
+        continue
+      for start in 0 .. n:
+        for size in [
+          n,
+          max(start, n - 1),
+          min(n, start + 16),
+          min(n, start + 17),
+          min(n, start + 32),
+          min(n, start + 33),
+        ]:
+          check findLineTail(bytesOf(s), start, size, tail, sc) ==
+            naiveLineTail(s, start, size, tail)
+
+  test "a hit at each place in and around a block":
+    for tail in [
+      {uint8(' ')},
+      {9'u8, 32'u8},
+      {9'u8 .. 13'u8, 32'u8} - {10'u8},
+      {uint8('{')},
+      {
+        0x30'u8 .. 0x39'u8,
+        0x41'u8 .. 0x5A'u8,
+        0x5F'u8,
+        0x61'u8 .. 0x7A'u8,
+        0x80'u8 .. 0xFF'u8,
+      },
+    ]:
+      let sc = initByteSetScan(tail)
+      check sc.runs > 0
+      for n in [2, 15, 16, 17, 18, 31, 32, 33, 34, 47, 48, 64, 65, 70, 97]:
+        for at in 1 ..< n:
+          var s = newString(n)
+          for i in 0 ..< n:
+            # Lines that end outside the set: '\n' after '!'.
+            s[i] =
+              if i mod 7 == 6:
+                '\n'
+              elif i mod 7 == 5:
+                '!'
+              else:
+                'a'
+          if s[at - 1] == '\n':
+            continue
+          s[at] = '\n'
+          for b in tail:
+            s[at - 1] = char(b)
+            break
+          for start in 0 .. n:
+            check findLineTail(bytesOf(s), start, n, tail, sc) ==
+              naiveLineTail(s, start, n, tail)
+          check findLineTail(bytesOf(s), 0, n, tail, sc) == at
+
+  when BlockScan:
+    test "the SSE2 loop over many blocks agrees with a byte at a time":
+      # Under AVX2 ``findLineTail`` gives every span of 32 bytes or more to
+      # ``reni_tail32``, so the SSE2 loop past one block is called here.
+      var r = initRand(20261208)
+      for round in 0 ..< 300:
+        let tail = randomSet(r, 1 + r.rand(MaxScanRuns + 2)) - {uint8('\n')}
+        let sc = initByteSetScan(tail)
+        if sc.runs == 0:
+          continue
+        let n = 17 + r.rand(200)
+        var s = newString(n)
+        for i in 0 ..< n:
+          s[i] =
+            case r.rand(15)
+            of 0:
+              '\n'
+            of 1:
+              char(r.rand(255))
+            else:
+              char(uint8(r.rand(255)) xor 0x55'u8)
+        for start in 1 .. n - 16:
+          for size in [n, max(start + 16, n - 1), start + 16, min(n, start + 33)]:
+            check lineTailBlocks(bytesOf(s), start, size, sc) ==
+              naiveLineTail(s, start, size, tail)
+
+  test "the newline at 0 has no byte before it":
+    let sc = initByteSetScan({uint8(' ')})
+    for n in [1, 17, 33]:
+      var s = repeat('\n', n)
+      check findLineTail(bytesOf(s), 0, n, {uint8(' ')}, sc) == -1
+
 proc naivePrefix(s: string, start, size: int, ps: PrefixScan): int =
   for i in start ..< size:
     for k in 0 ..< ps.len:
