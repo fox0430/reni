@@ -54,3 +54,35 @@ suite "the iterations Oniguruma writes out run with no empty check":
     check search("éx", re("(?i:z)|(?-i:é|^){2}x")).matchSpan == 0 .. 3
     check search("éx", re("(?i)z|(?-i:é|^){2}x")).matchSpan == 0 .. 3
     check search("éx", re("(?-i:é|^){2}x", {rfIgnoreCase})).matchSpan == 0 .. 3
+
+suite "an empty iteration goes on only where that changes the answer":
+  # Issue #149's copies made every empty iteration go on, so nested
+  # ``(?:X{0,2})+`` branched on each one and hit the step limit on a few
+  # bytes.  A body that writes no state now stops past its lower bound, and
+  # below it too where it can match empty anywhere.  Answers are libonig
+  # 6.9.10's with its retry limits off; all run at the default step limit.
+
+  test "the fuzz rows answer within the default step limit":
+    let k = search("xabqbbq", re("((?:.{0,2}+)\\K)*?a+\\K\\1"))
+    check k.matchSpan == 2 .. 2
+    check k.boundaries[1] == 1 .. 1
+    let w = search("baqxbaa", re("((?:(\\w{0,2}))+\\2+){1,3}+x\\Kb"))
+    check w.matchSpan == 4 .. 5
+    check w.boundaries[1] == 3 .. 3
+    check w.boundaries[2] == 3 .. 3
+    let b = search("xabqbbq", re("((?:.{0,2})+)*?a+\\1"))
+    check b.matchSpan == 0 .. 2
+    check b.boundaries[1] == 1 .. 1
+
+  test "a required iteration of a body empty anywhere stops":
+    # libonig takes over two minutes on the first (no retry limits).
+    check not search("xabqbbqbbbb", re("(?:(?:.{0,2}){2,})*a\\z")).found
+    check not search("xabqbbqbbbbbb", re("(?:(?:.{0,2}){2})*a\\z")).found
+    check search("xabqbbqbbbba", re("(?:(?:.{0,2}){2})*a\\z")).matchSpan == 0 .. 12
+
+  test "a counting callout counts every empty iteration among the copies":
+    # X counts 2, one per copy, which Y's 1 is below; with one copy the
+    # comparison fails.
+    check search("", re("(?:(*COUNT[X])a?){0,2}(*COUNT[Y])(*CMP{X,>,Y})")).matchSpan ==
+      0 .. 0
+    check not search("", re("(?:(*COUNT[X])a?){0,1}(*COUNT[Y])(*CMP{X,>,Y})")).found

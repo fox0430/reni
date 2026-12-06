@@ -6970,10 +6970,17 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   if p.sawGroupRead and captureCount > 0:
     result.markGroupReads(namedCaptures, captureCount)
   # Same numbering: the frame names the repeat by its body.
+  # Left empty when ``checkedCopies`` drops every copy, as it does for most
+  # bodies that can match empty: an empty table answers 0 at once.
   if copies.any:
     var byBody = newSeq[int8](result.nodes.len)
+    var kept = false
     for node in result.nodes:
       if node != nil and node.kind == nkQuantifier and node.quantCopies > 0 and
           node.quantBody != nil:
-        byBody[node.quantBody.id.int] = node.quantCopies
-    result.setRepeatCopies(move byBody)
+        let n = checkedCopies(node, node.quantCopies)
+        if n > 0:
+          byBody[node.quantBody.id.int] = int8(n)
+          kept = true
+    if kept:
+      result.setRepeatCopies(move byBody)

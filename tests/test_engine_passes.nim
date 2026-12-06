@@ -2179,6 +2179,38 @@ suite "repeat copies":
     check copies("(?<=(?:^.*){2})x") == @[2, 0]
     check copies("(?<!(?i:a|^){2})x") == @[2]
 
+  test "the matcher goes on only from the copies whose empty match counts":
+    # ``checkedCopies``: ``quantCopies`` stays Oniguruma's form, the table
+    # the matcher reads drops what going on cannot change.
+    proc goesOn(pattern: string): seq[int] =
+      ## The table entry of every quantifier, outermost first.
+      let r = re(pattern)
+      proc walk(node: Node, into: var seq[int]) =
+        if node == nil:
+          return
+        if node.kind == nkQuantifier:
+          into.add r.repeatCopies(node.quantBody.id)
+        for child in node.childNodes:
+          walk(child, into)
+
+      walk(r.ast, result)
+
+    # A pure body that reads the position: only the required ones.
+    check goesOn("(?:^.*){2,}") == @[1, 0]
+    check goesOn("(?:^.*){3}") == @[2, 0]
+    check goesOn("(?:^.*){0,3}") == @[0, 0]
+    check goesOn("(?:\\B.*){2}") == @[1, 0]
+    # A body empty anywhere: none.
+    check goesOn("(?:(?:.{0,2}){2,})*") == @[0, 0, 0]
+    check goesOn("(?:a?b*|c){2}") == @[0, 0, 0]
+    # A body that writes state keeps every copy: a group, a scoped flag.
+    check goesOn("^(?:\\1a|())+$") == @[1]
+    check goesOn("(?i:a|^){2}") == @[2]
+    check goesOn("(?:(^.*)){2}") == @[2, 0]
+    # A counting callout keeps every copy: each empty iteration counts.
+    check goesOn("(?:(*COUNT[X]{X})a?){0,2}") == @[2, 0]
+    check goesOn("(?:(*MAX{3})a?){0,2}") == @[2, 0]
+
   test "a body is sized under the folding of its own scope":
     # ``é`` folded may be unsized; outside the ``(?i:...)`` it is one string.
     check copies("(?i:é|^){2}") == @[0]

@@ -119,6 +119,34 @@ proc surelyConsumes(node: Node): bool =
   else:
     false
 
+proc freelyNullable(node: Node): bool =
+  ## Whether ``node`` can match empty wherever it is tried, whatever the
+  ## subject: an empty way through it that reads no character, no position
+  ## and nothing a commit could cut.  False where unsure.  An atomic group or
+  ## possessive repeat may commit to a non-empty way, so neither counts.
+  if node == nil:
+    return true
+  case node.kind
+  of nkString:
+    node.runes.len == 0
+  of nkConcat:
+    for i in 0 ..< node.children.len:
+      if not freelyNullable(node.children[i]):
+        return false
+    true
+  of nkAlternation:
+    for i in 0 ..< node.alternatives.len:
+      if freelyNullable(node.alternatives[i]):
+        return true
+    false
+  of nkQuantifier:
+    node.quantKind != qkPossessive and
+      (node.quantMin == 0 or freelyNullable(node.quantBody))
+  of nkGroup:
+    freelyNullable(node.groupBody)
+  else:
+    false
+
 proc foldSplits(runes: openArray[Rune]): bool =
   ## Whether Oniguruma's ``unravel_case_fold_string`` turns this folded
   ## string into a list: it gives every ASCII letter a class of its own, so a
@@ -576,3 +604,44 @@ proc copiesOf*(q: Node, w: var Walk): int =
       (t + 1) * upper <= ExpandLimit:
     return upper
   0
+
+proc holdsCountingCallout(node: Node): bool =
+  ## Whether ``node`` holds a ``(*COUNT)`` or ``(*MAX)``: each run of one
+  ## bumps a counter that ``quantBodyPure`` does not count as state.
+  if node == nil:
+    return false
+  if node.kind in {nkCalloutCount, nkCalloutMax}:
+    return true
+  for child in node.childNodes:
+    if holdsCountingCallout(child):
+      return true
+  false
+
+proc checkedCopies*(q: Node, copies: int): int =
+  ## Of ``copies`` leading iterations [copiesOf] gives ``q``, those whose
+  ## empty match has to go on to the next iteration for Oniguruma's answer;
+  ## past them reni stops the repeat as on any other empty iteration.
+  ##
+  ## Stopping counts the iterations still owed as empty ones at the same
+  ## position.  For a body that writes no state (``quantBodyPure``), an empty
+  ## iteration leaves everything as the iteration before it found it, so:
+  ##
+  ## - Past the lower bound, what could follow is a subset of what followed
+  ##   the iteration before, which the body's non-empty ways already tried.
+  ## - Below it, going on adds only "empty here, non-empty later" ways.  When
+  ##   the body can match empty anywhere ([freelyNullable]), each is the same
+  ##   match as "non-empty first, empty at the end", which the body's
+  ##   non-empty ways reach.  Otherwise (``(?:^.*){2}`` on ``ab``) the
+  ##   required ones go on.
+  ##
+  ## Going on where it changes nothing let nested ``(?:X{0,2})+`` branch on
+  ## every empty iteration, exponential in the subject length (issue #149's
+  ## step-limit rows).  A body that writes state (``^(?:\1a|())+$``) keeps
+  ## every copy: its empty iteration changes what the next one reads.  So
+  ## does one holding a counting callout: each empty iteration still counts
+  ## (``(?:(*COUNT[X]{X})a?){0,2}`` counts 2 on an empty subject).
+  if copies <= 0 or not q.quantBodyPure or holdsCountingCallout(q.quantBody):
+    return copies
+  if freelyNullable(q.quantBody):
+    return 0
+  max(0, min(copies, q.quantMin - 1))

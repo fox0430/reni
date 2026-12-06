@@ -1890,8 +1890,9 @@ proc progressedSince(ctx: MatchContext, snap: CapOff, groups: uint32): bool {.in
   ## found them; ``NoCapOff`` means a body that writes none.  No other change
   ## counts, as in Oniguruma's ``EMPTY_CHECK_END``.
   ##
-  ## The iterations Oniguruma writes out as copies, which have no check at
-  ## all, never get here: see the callers and ``Node.quantCopies``.
+  ## The copies whose empty match has to go on (``Regex.repeatCopies``, from
+  ## ``checkedCopies``) never get here: see the callers.  Copies past them
+  ## do, and stop the repeat like any other iteration.
   if groups == 0 or snap == NoCapOff:
     return false
   ctx.checkSlot snap
@@ -1925,7 +1926,7 @@ proc emptyPassProgressed(ctx: MatchContext, cont: ContId): bool {.noinline.} =
   ## [progressedSince] for the iteration repeat frame ``cont`` closes.  Out
   ## of line, with the frame reads, so the rare path costs ``runMachine``
   ## nothing it would spend on the common one.  An iteration among the
-  ## copies Oniguruma writes out has no check, so it goes on.
+  ## copies Oniguruma writes out goes on where that counts (``checkedCopies``).
   let body = ctx.frames[cont].qBody
   if ctx.frames[cont].qCount < ctx.regex[].repeatCopies(body):
     return true

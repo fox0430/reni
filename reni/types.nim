@@ -447,9 +447,11 @@ type
       quantCopies*: int8
         ## Set by ``markQuantBodyPure`` ([copiesOf]): the leading
         ## iterations Oniguruma compiles as copies of the body, with no
-        ## empty check, so one that matched empty does not stop the repeat.
-        ## 0, the default, checks every iteration.  In ``quantKind``'s
-        ## padding.
+        ## empty check.  This is Oniguruma's count; the matcher reads
+        ## ``Regex.repeatCopies`` instead, the copies whose empty match has
+        ## to go on (``checkedCopies``), and stops the repeat on an empty
+        ## iteration past them.  0, the default, checks every iteration.  In
+        ## ``quantKind``'s padding.
       quantBody*: Node
       quantBodyPure*: bool
         ## Raised by ``markQuantBodyPure``: true when ``quantBody`` provably
@@ -1464,7 +1466,8 @@ type
       ## for the reason ``requiredLit`` gives.
     repeatCopies: seq[int8]
       ## By the [NodeId] of a repeat's body, as ``emptyStatus``: the
-      ## repeat's ``quantCopies``, read where an iteration matched empty.
+      ## leading iterations of the repeat's ``quantCopies`` whose empty match
+      ## goes on (``checkedCopies``), read where an iteration matched empty.
       ## Empty when no repeat has copies.  After ``regionChain``, so no field the
       ## matcher reads moves.
     regionFold: RequiredLiteral
@@ -1656,8 +1659,9 @@ proc setEmptyStatus*(r: var Regex, status: sink seq[uint32]) =
   r.emptyStatus = status
 
 proc repeatCopies*(r: Regex, body: NodeId): int {.inline.} =
-  ## **Internal API.** The iterations of the repeat over ``body`` that run
-  ## with no empty check; see ``Node.quantCopies``.
+  ## **Internal API.** The leading iterations of the repeat over ``body``
+  ## whose empty match goes on to the next iteration (``checkedCopies`` of
+  ## ``Node.quantCopies``); an empty iteration past them stops the repeat.
   if body.int < r.repeatCopies.len:
     r.repeatCopies[body.int].int
   else:
