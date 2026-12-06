@@ -878,6 +878,19 @@ proc findAnyByte*(
     inc i
   -1
 
+proc findFirstSet*(
+    data: ptr UncheckedArray[char], start, size: int, ps: PrefixScan
+): int {.noinline.} =
+  ## [findAnyByte] for a one-position ``ps``, which [findPrefix]'s block path
+  ## does not take (it reads two positions or three).  Out of line: inlined
+  ## into ``types``' ``findRegionFold``, it cost that proc's every call 16
+  ## instructions more for a prefix scan.
+  when not defined(release):
+    # Buckets and ``early`` are not read here: a scan laid out by them
+    # would be run on ``sets[0]`` alone.
+    doAssert ps.len == 1 and ps.shuffle == 0 and not ps.early
+  findAnyByte(data, start, size, ps.sets[0], ps.scans[0])
+
 proc rfindAnyByte*(
     data: ptr UncheckedArray[char], start, size: int, bs: set[uint8], sc: ByteSetScan
 ): int {.inline.} =
@@ -985,7 +998,10 @@ proc findPrefix*(
 ): int =
   ## First index in ``[start, size)`` where ``ps`` holds, reading no byte at
   ## or past ``size``, or -1.  Under ``shuffle``, where its buckets hold
-  ## ([bucketsHold]) rather than its ``sets``.
+  ## ([bucketsHold]) rather than its ``sets``.  Two positions or more: the
+  ## block path reads one as three ([findFirstSet] takes it).
+  when not defined(release):
+    doAssert ps.len >= 2 or ps.shuffle != 0
   var i = start
   let starts = size - ps.len + 1
   # Past ``starts`` a whole prefix does not fit, though ``testAt`` may still

@@ -1208,7 +1208,9 @@ type
       ## prefix (``leadScan`` has runs), and that prefix is rarer than
       ## ``byte``.  Without ``valid``, by an occurrence of
       ## ``Regex.regionFold`` instead, or under its ``rlSet`` by a hit of
-      ## ``Regex.regionScan``, ``prefix`` the leading repeats' bytes.
+      ## ``Regex.regionScan``, ``prefix`` then the bytes consumable before
+      ## that hit: the leading repeats', or those before the required set's
+      ## leaf.
     prefix*: set[uint8]
       ## Bytes consumable before ``byte``; a superset moves the bound left,
       ## a missing byte is unsound.
@@ -1481,10 +1483,15 @@ type
       ## required set.  ``rlNone`` otherwise.
     regionScan: PrefixScan
       ## Under ``regionFold.kind == rlSet``: the prefix scan of what the
-      ## pattern's leading repeats are followed by, ``requiredByte.prefix``
-      ## their bytes.  The scan looks for it ([findPrefix]) and walks back
-      ## from each hit as from the string's.  nil otherwise.  Last, for the
-      ## reason ``repeatCopies`` gives.
+      ## pattern's leading repeats are followed by, or of the first leaf a
+      ## match consumes a byte of the required set from (with the byte
+      ## before it where that is not rare enough alone, ``compiler``'s
+      ## ``setRegionScan``); ``requiredByte.prefix`` the bytes consumable
+      ## before it.  The scan looks for it ([findRegionFold]) and walks back
+      ## from each hit as from the string's.  ``len`` may be 1, which
+      ## [findPrefix] does not take: only [findRegionFold] reads it.  Line
+      ## mode may share it as ``lineRun`` (``len`` 2 only).  nil otherwise.
+      ## Last, for the reason ``repeatCopies`` gives.
     leadIsLine: bool
       ## Under ``rfLineMode``: ``leadLit`` is ``rlString`` and line mode picks
       ## its candidates by the same string (``lineLit``, neither ``lineRun``
@@ -1843,15 +1850,21 @@ proc findRegionFold*(
 ): int {.noinline, raises: [].} =
   ## Where ``r.regionFold`` first begins in ``data[start ..< size]``, or -1
   ## ([findFoldNeedle]); under ``r.regionScan`` where it first holds
-  ## ([findPrefix]), ``r.regionFold`` then an empty ``rlSet`` marker.  Out of line, for the scan's region step: the call
+  ## ([findPrefix], or [findFirstSet] for one position),
+  ## ``r.regionFold`` then an empty ``rlSet`` marker.  Out of line, for the
+  ## scan's region step: the call
   ## written out there with the literal's fields moved gcc's inlining of
   ## ``pushChoice`` into ``runMachine``.
   if r.regionScan != nil:
+    let ps {.cursor.} = r.regionScan
     return
       if start >= size:
         -1
+      elif ps.len == 1:
+        # One set, a required one's (``compiler``'s ``setRegionScan``).
+        findFirstSet(data, start, size, ps)
       else:
-        findPrefix(data, start, size, r.regionScan)
+        findPrefix(data, start, size, ps)
   let lit = r.regionFold.addr
   if start + lit.str.len > size:
     return -1
