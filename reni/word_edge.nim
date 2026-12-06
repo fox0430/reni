@@ -11,7 +11,10 @@ import std/unicode
 import types, unicode_utils
 
 proc wordEdgeAt*(
-    s: openArray[char], pos, rangeEnd: int, begin, asciiOnly, wordBefore0: bool
+    s: openArray[char],
+    pos, rangeEnd: int,
+    begin, asciiOnly, wordBefore0: bool,
+    prevHead: var PrevHead,
 ): bool {.noinline.} =
   ## Whether ``\<`` (``begin``) or ``\>`` holds at ``pos`` in ``s``, the
   ## whole subject.  Each side is read as ``\b`` reads it, the real next
@@ -22,6 +25,7 @@ proc wordEdgeAt*(
   ## the clip as anywhere.  ``asciiOnly`` is ``(?W)`` or ``(?P)``.
   ## ``wordBefore0`` is what precedes ``pos`` 0: false but in a line mode
   ## view a malformed byte cuts, where it is ``MatchContext.cutPrevWord``.
+  ## ``prevHead`` is [onigPrevCode]'s memo over ``s``.
   if begin and pos >= rangeEnd:
     return false
   var before = wordBefore0 and not asciiOnly
@@ -31,17 +35,14 @@ proc wordEdgeAt*(
       if prev < 0x80:
         asciiHas(int32(prev), acWord)
       else:
-        var q: int
-        isWordChar(Rune(prevCharAt(s, pos, q)), asciiOnly)
+        isWordChar(Rune(onigPrevCode(s, pos, prevHead)), asciiOnly)
   var after = false
   if pos < s.len:
     let lead = s[pos].uint8
     if lead < 0x80:
       after = asciiHas(int32(lead), acWord)
     else:
-      var code: int32
-      var next: int
-      after = decodeAt(s, pos, code, next) and isWordChar(Rune(code), asciiOnly)
+      after = isWordChar(Rune(onigCodeAt(s, pos)), asciiOnly)
   if begin:
     after and not before
   else:

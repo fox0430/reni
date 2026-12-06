@@ -13,7 +13,11 @@ proc demoteUnnamedCaptures(node: Node, indexMap: Table[int, int]): Node =
   case node.kind
   of nkCapture:
     # Convert to non-capturing group
-    Node(kind: nkGroup, groupBody: demoteUnnamedCaptures(node.captureBody, indexMap))
+    Node(
+      kind: nkGroup,
+      groupBody: demoteUnnamedCaptures(node.captureBody, indexMap),
+      groupFromCapture: true,
+    )
   of nkNamedCapture:
     let newIdx = indexMap[node.namedCaptureIndex]
     Node(
@@ -34,7 +38,11 @@ proc demoteUnnamedCaptures(node: Node, indexMap: Table[int, int]): Node =
       alts[i] = demoteUnnamedCaptures(alt, indexMap)
     Node(kind: nkAlternation, alternatives: alts)
   of nkGroup:
-    Node(kind: nkGroup, groupBody: demoteUnnamedCaptures(node.groupBody, indexMap))
+    Node(
+      kind: nkGroup,
+      groupBody: demoteUnnamedCaptures(node.groupBody, indexMap),
+      groupFromCapture: node.groupFromCapture,
+    )
   of nkFlagGroup:
     Node(
       kind: nkFlagGroup,
@@ -996,6 +1004,13 @@ proc collectLiteralNodes(node: Node, into: var seq[Node]): bool =
   else:
     false
 
+proc markCut(node: Node) =
+  ## Mark ``node`` as where Oniguruma starts a string node (``literalCut``).
+  ## An escaped character starts one anyway ([mergeLiterals]), and no
+  ## ``nkString`` exists yet.
+  if node.kind == nkLiteral:
+    node.literalCut = true
+
 proc flattenLiteralGroups(node: Node) =
   ## Splice a ``(?:...)`` holding nothing but literals into the concat around
   ## it.  Such a group has no identity of its own, and the wrapper only hid its
@@ -1013,12 +1028,20 @@ proc flattenLiteralGroups(node: Node) =
       flattenLiteralGroups(child)
     var spliced: seq[Node]
     var changed = false
+    var afterGroup = false
     for child in node.children.view:
       var inner: seq[Node]
       if child.kind == nkGroup and collectLiteralNodes(child, inner):
+        # Oniguruma keeps the group's string and the characters around it
+        # apart, which its optimizer sees ([hasLiteralPrefix]): mark both edges.
+        markCut(inner[0])
         spliced.add inner
         changed = true
+        afterGroup = true
       else:
+        if afterGroup:
+          markCut(child)
+        afterGroup = false
         spliced.add child
     if changed:
       node.children = spliced
@@ -1116,24 +1139,41 @@ proc mergeLiterals(node: Node): Node =
   of nkConcat:
     var merged: seq[Node]
     var run: seq[Rune]
+    # Whether the run spans more than one of Oniguruma's string nodes.  A
+    # character written as a code (``\t``, ``\x66``, ``\101``, each one of
+    # ``\x{66 6f}``) is a string node of its own there, and so the character
+    # after it starts another: ``f\t`` and ``\x66o`` are lists.  ``\.``
+    # parses as a plain literal, which Oniguruma keeps in the string too.
+    var parted = false
+    var afterCode = false
     for child in node.children.view:
       let mc = mergeLiterals(child)
       if mc.kind == nkLiteral:
+        parted = parted or run.len > 0 and (mc.literalCut or afterCode)
+        afterCode = false
         run.add mc.rune
       elif mc.kind == nkEscapedLiteral:
+        parted = parted or run.len > 0
+        afterCode = true
         run.add mc.escapedRune
       elif mc.kind == nkString:
+        parted = parted or mc.runParted or run.len > 0 and afterCode
+        afterCode = false
         run.add mc.runes
       else:
+        afterCode = false
         if run.len >= 2:
           merged.add newStringNode(run)
+          merged[^1].runParted = parted
           run = @[]
         elif run.len == 1:
           merged.add Node(kind: nkLiteral, rune: run[0])
           run = @[]
+        parted = false
         merged.add mc
     if run.len >= 2:
       merged.add newStringNode(run)
+      merged[^1].runParted = parted
     elif run.len == 1:
       merged.add Node(kind: nkLiteral, rune: run[0])
     if merged.len == 1:
@@ -1158,7 +1198,11 @@ proc mergeLiterals(node: Node): Node =
       namedCaptureBody: mergeLiterals(node.namedCaptureBody),
     )
   of nkGroup:
-    Node(kind: nkGroup, groupBody: mergeLiterals(node.groupBody))
+    Node(
+      kind: nkGroup,
+      groupBody: mergeLiterals(node.groupBody),
+      groupFromCapture: node.groupFromCapture,
+    )
   of nkFlagGroup:
     Node(
       kind: nkFlagGroup,
@@ -3715,11 +3759,9 @@ proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) =
 proc leadBytes(node: Node, flags: RegexFlags, str: var string): bool =
   ## Adds to ``str`` the bytes every match consumes first from ``node`` on,
   ## compared byte for byte; true where ``node`` consumes nothing else, so
-  ## what follows it goes on from them.  Walks concats and groups as
-  ## [hasLiteralPrefix] does and passes over the same zero-width nodes, but
-  ## stops at an alternation, which [hasLiteralPrefix] reads when every
-  ## branch begins with one byte; [leadLiteral] holds its string to that
-  ## scan's first byte.
+  ## what follows it goes on from them.  Walks concats and groups, passes
+  ## over what consumes nothing ([consumesNothing]) and stops at an
+  ## alternation; [leadLiteral] holds its string to the scan's first byte.
   if node == nil:
     return true
   case node.kind
@@ -3748,6 +3790,8 @@ proc leadBytes(node: Node, flags: RegexFlags, str: var string): bool =
     leadBytes(node.namedCaptureBody, flags, str)
   of nkGroup:
     leadBytes(node.groupBody, flags, str)
+  of nkAtomicGroup:
+    leadBytes(node.atomicBody, flags, str)
   of nkFlagGroup:
     node.flagBody == nil or
       leadBytes(node.flagBody, flags + node.flagsOn - node.flagsOff, str)
@@ -3762,7 +3806,8 @@ proc leadBytes(node: Node, flags: RegexFlags, str: var string): bool =
       if child.kind == nkFlagGroup and child.flagBody == nil:
         cur = cur + child.flagsOn - child.flagsOff
       elif child.kind in
-          {nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp}:
+          {nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp} or
+          consumesNothing(child):
         discard
       elif not leadBytes(child, cur, str):
         return false
@@ -3778,15 +3823,16 @@ proc leadStringShort(ast: Node, flags: RegexFlags): bool =
   discard leadBytes(ast, flags, str)
   str.len < 2
 
-proc leadLiteral(
-    ast: Node, flags: RegexFlags, fc: FirstCharInfo, literalScan: bool
-): RequiredLiteral =
+proc leadLiteral(ast: Node, flags: RegexFlags, fc: FirstCharInfo): RequiredLiteral =
   ## The string every match begins with, for the scan to look for whole
   ## ([Regex.leadLit]): two bytes or more, where the scan would look for its
-  ## first byte alone (``fcByte``) at every byte offset (``literalScan``).
+  ## first byte alone (``fcByte``).  Whatever ``literalScan`` says: where it
+  ## is false (Oniguruma's optimizer picks a later string) the scan still
+  ## looks for this one, in its second form ([Regex.altScan]), and walks
+  ## characters only past a hit inside one.
   ## Under ``rfLineMode`` too, where the scan inside a line looks for it
   ## (notes/GREP_WORKLOAD.md §3.28).
-  if not literalScan or fc.kind != fcByte:
+  if fc.kind != fcByte:
     return
   var str = ""
   discard leadBytes(ast, flags, str)
@@ -5739,12 +5785,22 @@ proc expandStringRepeat(node: Node) =
   if body == nil:
     return
   var runes: seq[Rune]
+  var partedLen = 0
   case body.kind
   of nkLiteral:
     runes = @[body.rune]
   of nkEscapedLiteral:
     runes = @[body.escapedRune]
   of nkString:
+    # Oniguruma writes out a repeat of one string node, not of a list
+    # (``(?:(?:f)o){2}``).  Written out here all the same, for the matcher
+    # and the search hints, with ``runCopyLen`` for [hasLiteralPrefix],
+    # which reads the repeat Oniguruma keeps.  A repeat of such a string
+    # stays: one copy's length is all the mark holds.
+    if body.runCopyLen > 0:
+      return
+    if body.runParted:
+      partedLen = body.bytes.len
     runes = body.runes
   else:
     return
@@ -5759,6 +5815,8 @@ proc expandStringRepeat(node: Node) =
   for _ in 1 .. node.quantMin:
     all.add runes
   node[] = newStringNode(all)[]
+  node.runFromRepeat = true
+  node.runCopyLen = uint8(partedLen)
 
 proc tuneRepeats(node: Node, expand: bool) =
   ## Bring every repeat into the shape Oniguruma compiles it in, innermost
@@ -6540,6 +6598,18 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     requiredByte.prefix = {}
   let leadAnchors = leadAnchorSet(ast, finalFlags)
   let semiEnd = semiEndAnchored(ast)
+  # [anchorDMax] parts from [maxByteLen] only over an absent operator.
+  let semiEndDMax =
+    if p.sawAbsent:
+      anchorDMax(ast, finalFlags)
+    else:
+      maxByteLen(ast, finalFlags)
+  # ``\z`` counts as anchored only where the jump can land: unbounded, the
+  # scan would start where it does anyway, and ``semiEndAnchored`` turns off
+  # the region and the look-behind skip ([searchScan]).  ``\Z`` keeps main's
+  # rule; ``(?<=q)\w+\z`` searched without the skip took twice main's time.
+  let endBuf = not semiEnd and semiEndDMax >= 0 and endBufAnchored(ast)
+  let semiEndJump = semiEnd or endBuf
   let literalScan = hasLiteralPrefix(ast, finalFlags)
   # The scan's, under ``rfLineMode`` too, where the scan inside each line
   # looks for it.  The hints below still get none in line mode, so their gates
@@ -6547,7 +6617,14 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # before this string reached line mode, and line mode's choices stay the
   # ones measured.  Given it, ``ab\s+(?i:todo)`` would weigh its fold string
   # against ``ab``'s rate and might refuse it; untried.
-  let scanLead = leadLiteral(ast, finalFlags, firstChar, literalScan)
+  # Where ``literalScan`` is false only the scan's second form
+  # ([Regex.altScan]) steps past a hit inside a character, and ``rfCrlf``
+  # line mode has none: it walks characters by the first byte instead.
+  let scanLead =
+    if literalScan or rfCrlf notin finalFlags:
+      leadLiteral(ast, finalFlags, firstChar)
+    else:
+      RequiredLiteral()
   let leadLit =
     if rfLineMode in finalFlags:
       RequiredLiteral()
@@ -6598,13 +6675,9 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     requiredByte = requiredByte,
     requiredLit = requiredLit,
     lineLit = lineLit,
-    semiEndAnchored = semiEnd,
-    # [anchorDMax] parts from [maxByteLen] only over an absent operator.
-    semiEndDMax =
-      if p.sawAbsent:
-        anchorDMax(ast, finalFlags)
-      else:
-        maxByteLen(ast, finalFlags),
+    semiEndAnchored = semiEndJump,
+    semiEndBuf = endBuf,
+    semiEndDMax = semiEndDMax,
     levelBackrefs = levelBackrefs,
     wholeCalled = called.len > 0 and called[0],
     leadRun =
@@ -6630,7 +6703,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       finalFlags,
       requiredByte,
       regionPath,
-      firstChar.kind != fcAnchorStart and not semiEnd and not literalScan and
+      firstChar.kind != fcAnchorStart and not semiEndJump and not literalScan and
         regionFold.kind == rlNone,
     ),
     regionFold = regionFold,
@@ -6638,6 +6711,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     leadIsLine =
       rfLineMode in finalFlags and scanLead.kind == rlString and lineRun == nil and
       not prefixLines and lineLit.kind == rlString and lineLit.str == scanLead.str,
+    altScan = regionFold.kind != rlNone or scanLead.kind == rlString and not literalScan,
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime
