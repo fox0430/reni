@@ -2798,8 +2798,9 @@ proc requiredByteRegion(
     result.regionOk = true
     result.prefix = prefix
 
-proc chainPush(ch: RegionChain, accept: set[uint8], lo, hi: int): bool =
-  ## Append the element left of the last one, or false where the chain ends:
+proc chainPush(ch: RegionChain | LeadChain, accept: set[uint8], lo, hi: int): bool =
+  ## Append the element past the last one (left of it in a [RegionChain],
+  ## right of it in a [LeadChain]), or false where the chain ends:
   ## full, or a variable element this one may stand next to would no longer
   ## have its width decided by the bytes, its set sharing a byte with this
   ## one's.  Past an element that may be empty, the one beyond it may stand
@@ -2871,6 +2872,101 @@ proc chainLeft(node: Node, flags: RegexFlags, ch: RegionChain): bool =
     node.quantMax == node.quantMin
   else:
     false
+
+proc leadPush(ch: var LeadChain, accept: set[uint8], lo, hi: int): bool =
+  ## [chainPush] onto ``ch``, made on the first element: most patterns end
+  ## the walk before one.
+  if ch == nil:
+    ch = LeadChain()
+  chainPush(ch, accept, lo, hi)
+
+proc chainRight(node: Node, flags: RegexFlags, ch: var LeadChain): bool =
+  ## Add what ``node`` consumes to the chain, left to right: [chainLeft]
+  ## mirrored.  False where the chain ends inside it (what was added still
+  ## holds).  What consumes nothing adds nothing.
+  if node == nil:
+    return false
+  case node.kind
+  of nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType:
+    var a: AcceptSet
+    if not regionAccept(node, flags, a):
+      return false
+    leadPush(ch, a.ascii, 1, 1)
+  of nkString:
+    for r in node.runes:
+      # [regionAccept]'s reading of a literal: a letter under folding stands
+      # for its ASCII case closure, and one past ASCII ends the chain.
+      var bs: set[uint8]
+      if int32(r) >= 0x80 or not addRune(bs, int32(r), flags):
+        return false
+      if not leadPush(ch, bs * AllAsciiBytes, 1, 1):
+        return false
+    true
+  of nkConcat:
+    for c in node.children:
+      if not chainRight(c, flags, ch):
+        return false
+    true
+  of nkGroup:
+    chainRight(node.groupBody, flags, ch)
+  of nkCapture:
+    chainRight(node.captureBody, flags, ch)
+  of nkNamedCapture:
+    chainRight(node.namedCaptureBody, flags, ch)
+  of nkAtomicGroup:
+    chainRight(node.atomicBody, flags, ch)
+  of nkFlagGroup:
+    # One without a body switches the flags for what follows it, which the
+    # walk does not carry.
+    node.flagBody != nil and
+      chainRight(node.flagBody, flags + node.flagsOn - node.flagsOff, ch)
+  of nkAnchor, nkLookaround:
+    true
+  of nkQuantifier:
+    let body = node.quantBody
+    if body == nil:
+      return false
+    if body.kind in {nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}:
+      var a: AcceptSet
+      if not regionAccept(body, flags, a):
+        return false
+      return leadPush(ch, a.ascii, node.quantMin, node.quantMax)
+    if node.quantMin < 1:
+      return false
+    # The first ``quantMin`` iterations stand right after what precedes.
+    for _ in 1 .. node.quantMin:
+      let before = (if ch == nil: 0 else: ch.len)
+      if not chainRight(body, flags, ch):
+        return false
+      if ch == nil or ch.len == before:
+        break
+    node.quantMax == node.quantMin
+  else:
+    false
+
+proc leadChainOf(ast: Node, flags: RegexFlags, region: RegionChain): LeadChain =
+  ## [LeadChain] of what every match consumes first, or nil where it holds
+  ## fewer than two elements (one is the first-byte scan's, or
+  ## ``leadLeaf``'s) or none of variable width: fixed bytes are what the
+  ## prefix scan and the lead string look for, ahead of any start.  Nil
+  ## too where it reads no further than the required byte ``region`` ends
+  ## at (``\w+\s*=``): the scan starts from that chain's start, which has
+  ## read the same bytes, and the check would refuse next to nothing.
+  var ch: LeadChain = nil
+  discard chainRight(ast, flags, ch)
+  if ch == nil:
+    return nil
+  # A last element that may be empty decides nothing.
+  while ch.len > 0 and ch.elems[ch.len - 1].min == 0:
+    dec ch.len
+  if ch.len < 2:
+    return nil
+  if region != nil and region.complete and ch.len <= region.len + 1:
+    return nil
+  for j in 0 ..< ch.len:
+    if ch.elems[j].min != ch.elems[j].max:
+      return ch
+  nil
 
 proc chainPath(
     node: Node, flags: RegexFlags, ch: RegionChain, path: seq[int32], depth: int
@@ -6799,6 +6895,14 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
         (d.at, d.at2) = rareBytes(d.bytes)
       d.handoff = d.active and not holdsSearchBegin(ast)
       d
+  let regionChain = regionChainOf(
+    ast,
+    finalFlags,
+    requiredByte,
+    regionPath,
+    firstChar.kind != fcAnchorStart and not semiEndJump and not literalScan and
+      regionFold.kind == rlNone,
+  )
   result = initRegex(
     pattern = pattern,
     ast = ast,
@@ -6835,14 +6939,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     lineRun = lineRun,
     leadLit = scanLead,
     # Under the conditions [searchScan] turns its region off on, no chain.
-    regionChain = regionChainOf(
-      ast,
-      finalFlags,
-      requiredByte,
-      regionPath,
-      firstChar.kind != fcAnchorStart and not semiEndJump and not literalScan and
-        regionFold.kind == rlNone,
-    ),
+    regionChain = regionChain,
     regionFold = regionFold,
     regionScan = regionScan,
     leadIsLine =
@@ -6853,6 +6950,11 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       distExact.active,
     distExact = distExact,
     lineEnd = lineEndFloor(ast, finalFlags, semiEndDMax),
+    leadChain =
+      if firstChar.kind == fcAnchorStart:
+        nil
+      else:
+        leadChainOf(ast, finalFlags, regionChain),
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime
