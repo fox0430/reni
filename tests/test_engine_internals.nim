@@ -1015,8 +1015,7 @@ suite "a case-sensitive literal is compared as bytes":
     # steps back to the lead.  With the loop, ``(?<=.)[ab]xy`` found 2..5 on
     # "\xE2\x82bxy", where libonig 6.9.10 finds nothing.
     for p in [
-      "(?<=.)[ab]xy", "(?<=\\W)[ab]xy", "(?<=.)(?:b|c)xy", "(?<=Q).the",
-      "[ab]x(?<=x)y",
+      "(?<=.)[ab]xy", "(?<=\\W)[ab]xy", "(?<=.)(?:b|c)xy", "(?<=Q).the", "[ab]x(?<=x)y"
     ]:
       check not re(p).distExact.active
     check re("[ab]xy").distExact.active
