@@ -2,6 +2,8 @@ import std/[unittest, strutils, options, unicode, importutils, times]
 
 import ../reni
 import ../reni/engine {.all.}
+import ../reni/dist_scan {.all.}
+import ../reni/fold_scan
 import ../reni/types
 import ../reni/unicode_utils
 
@@ -267,6 +269,35 @@ suite "the \\Z jump never skips a start position":
     check re("(?y{w}).\\Z").semiEndDMax == 4
     check search("क्षि", re("(?y{g}).\\Z")).matchSpan == 9 .. 12
     check search("क्षि", re("(?y{w}).\\Z")).matchSpan == 9 .. 12
+
+  test "a class of ASCII members and \\h are one byte wide":
+    # As Oniguruma's ``anchor_dmax`` reads them.  Measured 4, the jump
+    # started on the stray lead, whose sequence covered the match (libonig
+    # 6.9.10's answers).
+    check re("[a-z]\\Z").semiEndDMax == 1
+    check re("[[:ascii:]]\\Z").semiEndDMax == 1
+    check re("\\h\\Z").semiEndDMax == 1
+    check re("[^a]\\Z").semiEndDMax == 4
+    check re("[aé]\\Z").semiEndDMax == 4
+    check re("(?i)[ab]\\Z").semiEndDMax > 1
+    check re("(?iI)[ab]\\Z").semiEndDMax == 1
+    check search("\xF0a", re("[a-z]\\Z")).matchSpan == 1 .. 2
+    check search("\xF0abo", re("[ab]o\\z")).matchSpan == 2 .. 4
+    check search("ab\x81fofooo\xF0o", re("[ab]?\\z")).matchSpan == 11 .. 11
+    check search("x\xC3\xA9\x01 \xC3\x01b", re("\\x01\\h\\Z")).matchSpan == 6 .. 8
+    check search("x\xE9a", re("$(?:a{0}|(?=a)\\h$(?!x))\\Z")).matchSpan == 3 .. 3
+
+  test "an anchor in a repeat that runs at least once is the end":
+    # Oniguruma keeps the body's anchors for a lower bound of 1 or more, and
+    # jumps; walked, the truncated last character stepped past the end.
+    for p in ["(\\z){2}", "(\\Z){1,3}", "(\\z)+", "(?:(\\z)){1,2}"]:
+      check re(p).semiEndAnchored or re(p).semiEndBuf
+      check search("a\xC3", re(p)).matchSpan == 2 .. 2
+    check search("\xC3", re("(?!x)(?!x)(\\z){2}")).matchSpan == 1 .. 1
+    check search("\xF0\xE9b", re("\\K(?!x)(\\Z){1,3}")).matchSpan == 3 .. 3
+    check not re("(\\z)?").semiEndAnchored
+    check not re("(\\z)?").semiEndBuf
+    check not re("(\\z){0,2}").semiEndBuf
 
 suite "caseFoldBytesAt folds as Oniguruma's mbc_case_fold does":
   # Rows read off libonig 6.9.10's ``ONIGENC_MBC_CASE_FOLD`` for UTF-8: the
@@ -793,7 +824,8 @@ suite "a case-sensitive literal is compared as bytes":
 
   test "a list keeps the string Oniguruma rates best, not the leading one":
     # A later string at a fixed distance wins (``oo`` over ``f``), and
-    # Oniguruma steps over characters to it: no start inside ``\xE9``.
+    # Oniguruma steps ``dmin`` characters to the first place it may sit,
+    # which jumps past the ``oo`` at 2: no start inside ``\xE9``.
     for p in [
       "()f|f(o|p)foobar", "()f|f(?=foo)o?", "(f)(o(o))|()(f)f+", "()f|f(?:(?:f)o){2}",
       "(?:f)(?:(?:f)o){2}|()f", "((f)(o(o)))", "()((f)(o(o)))", "(\\b)?f((?>o)\\x6f)",
@@ -830,25 +862,120 @@ suite "a case-sensitive literal is compared as bytes":
     check search("\xC3foo", re("(?:fo|f\u00E9)o(?:(?=o)o)o{2}|(?=f)(?:fo|f\u00E9)")).matchSpan ==
       1 .. 3
 
-  test "a lead string a character scan looks for":
-    # Oniguruma rates the later ``longstring`` best, so the scan walks
-    # characters; it still looks for the leading ``foo`` whole, and steps
-    # past a hit inside a character to the next start the walk reaches.
-    # libonig 6.9.10 finds 1..15 on the malformed subject: it searches for
-    # ``longstring`` at its distance and tries the starts inside ``\xE9``'s
-    # span, which the character walk steps over.  The answers below are
-    # this scan's; the distance search (``fix/dist-exact-scan``) gives
-    # Oniguruma's.
+  test "a later string is searched for at its distance, as Oniguruma does":
+    # Oniguruma rates the later ``longstring`` best, 4 bytes past the start,
+    # and tries the start 4 bytes before a hit, at a character head by the
+    # continuation bits around it: the ``f`` inside ``\xE9``'s bytes is one.
     let r = re("foo(?:a|b)longstring")
     check not r.literalScan
-    check r.leadLit.kind == rlString
-    check r.altScan
+    check r.distExact.active and r.distExact.bytes == "longstring"
+    check (r.distExact.dmin, r.distExact.dmax) == (4, 4)
     check search("xx fooalongstring", r).matchSpan == 3 .. 17
-    check search("\xE9fooalongstring fooblongstring", r).matchSpan == 16 .. 30
+    check search("\xE9fooalongstring fooblongstring", r).matchSpan == 1 .. 15
     var spans: seq[string]
     for m in findAll("\xE9fooalongstring fooblongstring fooalongstring", r):
       spans.add($m.matchSpan.a & ".." & $m.matchSpan.b)
-    check spans == @["16..30", "31..45"]
+    check spans == @["1..15", "16..30", "31..45"]
+    # Each answer below is libonig 6.9.10's.
+    check search("\xE9fofoobar", re("f(o|p)foobar")).matchSpan == 1 .. 9
+    check search("\xC3abcefghij", re("ab[cd]efghij")).matchSpan == 1 .. 10
+    check search("\xE9fopxyzabc", re("fo(o|p)xyzabc")).matchSpan == 1 .. 10
+    check search("\xC3foofoobar", re("f(?:o|p)ofoobar")).matchSpan == 1 .. 10
+    check search("\xC3foo", re("(?:f|g)oo")).matchSpan == 1 .. 4
+    check search("\xC3foo", re("[f]oo")).matchSpan == 1 .. 4
+    check search("\xE9foo", re("f?o")).matchSpan == 1 .. 3
+    check search("\xE9\nabcefgh", re("^ab(c|d)efgh")).matchSpan == 2 .. 9
+    # The step of ``dmin`` characters from the scan position jumps past a
+    # hit a character walk would try: ``oo`` at 2, one past ``\xE9``'s start.
+    check not search("\xE9foo", re("[f]oo")).found
+    check not search("\xE9foo", re("[f]x?oo")).found
+    check search("\xE9fooo", re("[f]o?oo")).matchSpan == 1 .. 5
+    # The required-byte region moves the loop only where its chain lands on
+    # the stop and no hit stands off the chain past it: from 2 the step
+    # 2 -> 3 -> 7 jumps the ``o`` at 6 that the loop from 1 finds.
+    check search("b\x80o\xF0abo", re("(?:ab|cd)o")).matchSpan == 4 .. 7
+
+  test "a POSIX or property class of ASCII members is one byte wide":
+    # Oniguruma builds these as classes of one-byte members, so a string
+    # after one sits one byte in.  Measured 1..4 bytes, the window opened
+    # on the stray ``\xF0`` at 3, whose declared length stepped past the
+    # start at 6.  libonig 6.9.10's answers.
+    for p in [
+      "\\p{ASCII}xy", "\\P{^ASCII}xy", "[[:ascii:]]xy", "[[:xdigit:]]xy",
+      "\\p{XDigit}xy", "\\p{AHex}xy", "[\\w&&\\p{ASCII}]xy",
+    ]:
+      let r = re(p)
+      check r.distExact.active and (r.distExact.dmin, r.distExact.dmax) == (1, 1)
+    check search("b\xE9-\xF0-x-xy\xF0", re("\\p{ASCII}xy")).matchSpan == 6 .. 9
+    check search("b\xE9-\xF0-x-xy\xF0", re("\\P{^ASCII}xy")).matchSpan == 6 .. 9
+    check search("b\xE9-\xF0-x-axy\xF0", re("\\p{AHex}xy")).matchSpan == 7 .. 10
+    check search("b\xE9-\xF0-x-axy\xF0", re("[[:xdigit:]]xy")).matchSpan == 7 .. 10
+    check search("b\xE9-\xF0-x-axy\xF0", re("[\\w&&\\p{ASCII}]xy")).matchSpan == 7 .. 10
+    check search("x\xF0\xF0\xE2\xE2b!x", re("[[:ascii:]]!x")).matchSpan == 5 .. 8
+    check search("\xE9aaxbcdef", re("a[[:ascii:]]bcdef")).matchSpan == 2 .. 9
+    # A negation of every character past ASCII, nested, holds ASCII members
+    # only.  It still takes a stray ``\x80``, so it gets no byte map.
+    check re("[\\w&&[^\\p{^ASCII}]]xy").distExact.dmax == 1
+    check search("x\x80\x80-\xE9\xF0  yxy\xC3y\xE2", re("[\\w&&[^\\p{^ASCII}]]xy")).matchSpan ==
+      8 .. 11
+    check search(
+      "\xF0 \xE2\xC3xaxy\xF0\xE2a", re("[\\x00-\\x7f&&\\w][\\w&&[^\\p{^ASCII}]]xy")
+    ).matchSpan == 4 .. 8
+    check search("\x80", re("[^\\p{^ASCII}]")).matchSpan == 0 .. 1
+    # The rest of the POSIX classes and the properties reach past ASCII.
+    check re("[[:alpha:]]xy").distExact.dmax == 4
+    check re("\\p{Greek}xy").distExact.dmax == 4
+    check re("[[:^ascii:]]xy").distExact.dmax == 4
+    check re("\\P{ASCII}xy").distExact.dmax == 4
+
+  test "a byte map that rates above the string walks characters":
+    # ``[f]`` at 0..0 rates 200/6 = 33 against the one-byte ``o`` 1..2 bytes
+    # in at 60 * 500 / 1000 = 30: Oniguruma looks for ``f`` by a character
+    # walk (``map_search``), which never lands inside ``\xE9``.
+    for (p, subject) in [
+      ("[f]o?o", "\xE9foo"),
+      ("[f]o??o", "\xE9foo"),
+      ("[f](?:o|)o", "\xE9foo"),
+      ("[f]x?o", "\xE9fxo"),
+      ("(?:f|\\bf)o?o", "\xE9foo"),
+    ]:
+      check not search(subject, re(p)).found
+    # A map past the start is searched for at its distance as a string is.
+    let r = re("..[f]")
+    check r.distExact.isMap and r.distExact.map == {uint8('f')}
+    # A map of a rare control character beats a string at the start too:
+    # ``\x01`` rates 200/1, at 0..0 or 1..1 (``a[\x01]``).  Each answer
+    # below is libonig 6.9.10's.
+    for (p, subject) in [
+      ("\\x01", "\xC3\x01"),
+      ("()\\x01", "\xC3\x01"),
+      ("(?:)\\x01", "\xC3\x01"),
+      ("(\\b)?\\x01", "\xC3\x01"),
+      ("a[\\x01]", "\xE2a\x01"),
+      ("(?:)a[\\x01]", "\xE2a\x01"),
+    ]:
+      check not re(p).literalScan
+      check not search(subject, re(p)).found
+    # A longer string still wins.
+    check re("()\\x01\\x02\\x03\\x04").literalScan
+    check search("\xC3a\x01", re("()a\\x01")).matchSpan == 1 .. 3
+
+  test "a later string past an unbounded length still fills an empty slot":
+    # ``fo`` sits at an unbounded distance, but beats the ``[a-zA-Z]`` map,
+    # whose value is over 200 (``200 / value`` is 0): Oniguruma walks
+    # characters rather than looking for the map at 1..4.  libonig 6.9.10.
+    check not re(".[a-zA-Z]x*fo").distExact.active
+    check search("\xF0b\xF0\xA9\xA9xfoof", re(".[a-zA-Z]x*fo")).matchSpan == 4 .. 8
+    check search("\xC3\xE2\xE2\xC3Zfoofoo \xA9Z", re(".[a-zA-Z]x*foo")).matchSpan ==
+      6 .. 11
+
+  test "a one-byte distance string":
+    # Found by ``memchr``; ``findNeedle`` takes two bytes or more.  libonig
+    # 6.9.10's answers.
+    check re("..o").distExact.bytes == "o"
+    check search("\xE9xfoo", re("..o")).matchSpan == 0 .. 5
+    check search("xyzo", re("..o")).matchSpan == 1 .. 4
+    check not search("\xE9\xA9xo", re("..o")).found
 
   test "an absent function has no upper bound to the optimizer":
     # Oniguruma builds ``(?~)`` and ``(?~X)`` around a ``\O*`` loop, and the
@@ -861,14 +988,261 @@ suite "a case-sensitive literal is compared as bytes":
     check search("\xC0a\n", re("(?~|)a")).matchSpan == 1 .. 2
     check search("xa", re("(?~)a")).matchSpan == 1 .. 2
 
-  test "a lead string hit inside a character resumes the search past it":
-    # The scan walks characters and looks for the leading ``ab`` whole; a
-    # hit inside a character resumes the search past it, rather than trying
-    # every ``a`` before it, which once took quadratic time.  libonig 6.9.10
-    # finds 4001..4010, inside ``\xC3``'s span, as for ``longstring`` above;
-    # the speed is what this pins.
+  test "the distance search jumps to the starts a match can begin at":
+    # Starts the first byte or ``\G`` rules out are not tried, and the
+    # stretches between the allowed ones are jumped.  Each answer below is
+    # libonig 6.9.10's.
+    let r = re("[QZ].the")
+    check r.distExact.active and r.distExact.bytes == "the"
+    let filler = "where the other thing is said to be on the road ".repeat(2000)
+    check not search(filler, r).found
+    check search(filler & "Zxthe", r).matchSpan == filler.len .. filler.len + 5
+    check search("xx\xE3xQthe Zxthe", r).matchSpan == 9 .. 14
+    check search("xZxthe", re("\\G[QZ].the"), start = 1).matchSpan == 1 .. 6
+    check not search("xZxthe", re("\\G[QZ].the")).found
+    # The ``Q`` inside the bytes ``\xE3`` declares is a start the loop from
+    # 0 steps over: no jump lands on it.
+    for (p, subject) in [
+      ("[QZ].the", "xx\xE3Qxthe"), ("[QZ]th", "\xE3Qthe"), ("[QZ].the", "\xE3Qxthe")
+    ]:
+      check re(p).distExact.active
+      check not search(subject, re(p)).found
+    check search("\xE3Qxthe Zxth", re("[QZ].th")).matchSpan == 7 .. 11
+
+  test "a look-behind drops the distance search":
+    # The loop tries a start inside the bytes a stray lead declares, where
+    # reni's look-behind reads the byte before that start and Oniguruma's
+    # steps back to the lead.  With the loop, ``(?<=.)[ab]xy`` found 2..5 on
+    # "\xE2\x82bxy", where libonig 6.9.10 finds nothing.
+    for p in [
+      "(?<=.)[ab]xy", "(?<=\\W)[ab]xy", "(?<=.)(?:b|c)xy", "(?<=Q).the", "[ab]x(?<=x)y"
+    ]:
+      check not re(p).distExact.active
+    check re("[ab]xy").distExact.active
+    check re("(?=.)[ab]xy").distExact.active
+    for p in ["(?<=.)[ab]xy", "(?<=\\W)[ab]xy", "(?<=.)(?:b|c)xy"]:
+      check not search("\xE2\x82bxy", re(p)).found
+    # The character walk's answers, which libonig 6.9.10 gives too.
+    check search("\xE2\x82 bxy", re("(?<=.)[ab]xy")).matchSpan == 3 .. 6
+    check search("xQ\xE3the Qythe", re("(?<=Q).the")).matchSpan == 8 .. 12
+    check not search("\xE3Qxthe", re("(?<=Q).the")).found
+
+  test "an alternation branch read for its length alone":
+    # Merged away, a branch still drops the distance search where its
+    # lengths in Oniguruma may differ: ``(?i:st)`` also stands for ``\uFB06``.
+    # ``(?i:b)`` and ``\R`` keep it.  libonig 6.9.10's answers.
+    check not re("(?:|(?i:st))[fo]").distExact.active
+    check not re("(?:.|(?i:st))fo").distExact.active
+    check re("(?:.|(?i:b))fo").distExact.active
+    check re("(?:.|\\R)fo").distExact.active
+    check search("i\xF0ff\xC3\x9FBox\xE9", re("(?:|(?i:st))[fo]")).matchSpan == 7 .. 8
+    check not search("\xF0ff\xE2\xF0\xC4\xB0x", re("(?:\u00E9?|(?i:st))x")).found
+
+  test "a repeat that may be skipped is measured as an alternation branch":
+    # The walk gives up on ``(?i:st)`` without measuring it; read as 0..0,
+    # the later string was placed at the wrong distance.  The body is now
+    # read for its length alone, as a merged-away branch: ``(?i:st)`` drops
+    # the distance search, ``(?i:\u00E9)`` keeps it at Oniguruma's distance.
+    # libonig 6.9.10's answers.
+    check not re(".(?i:st)?x").distExact.active
+    check not re("[ab](?i:\u00DF)*xyz").distExact.active
+    check re("(?i:\u00E9)?\\wx").distExact.active
+    # Unbounded, the repeat ends the walk and keeps the string before it.
+    check re("(?:|a)xyz\\X*").distExact.active
+    check search("aazaSftb \xF0\x9Ftxyz\r\nxyz\xC3\x9Ffooy", re("(?:|a)xyz\\X*")).matchSpan ==
+      12 .. 26
+    check search("\xE9xyz\xE2\xC3\nSye\xCC\x81\xEF\xAC\x86xsst", re(".(?i:st)?x")).matchSpan ==
+      10 .. 16
+    check not search(
+      "\xEF\xAC\x86\xE1\xBA\xE2\xF0\x9Fyxyz\xF0\xE1", re("(?i:\u00E9)?\\wx")
+    ).found
+    check not search(
+      "xyz\xC3\xA9\xE2\x82xyzb\xF0\x9Fzssx\xC3axyzz\xE2\x84\xAA",
+      re("[ab](?i:\u00DF)*xyz"),
+      7,
+    ).found
+
+  test "a backreference drops the distance search":
+    # Unbounded in the port, bounded by its group in Oniguruma, which
+    # walks on past it to the later ``xyz``.  libonig 6.9.10's answers.
+    check not re("\\w(a?)[ab]\\1xyz").distExact.active
+    check not re("\\w(?<n>a?)[ab]\\k<n>xyz").distExact.active
+    check not re("(a)(?:|\\1)[ab]x").distExact.active
+    check search("\xE9aax\xC3aax", re("(a)(?:|\\1)[ab]x")).matchSpan == 1 .. 4
+    let s = "\xE1\xBA\xE2c\xE1\nxaxyz\naa\na\x80"
+    check search(s, re("\\w(a?)[ab]\\1xyz")).matchSpan == 4 .. 11
+    check search(s, re("\\w(?<n>a?)[ab]\\k<n>xyz")).matchSpan == 4 .. 11
+    check not search(
+      "\xE2\xC3\xE1\xBA\x9Exx\x80\xC3c\xC3\xA9\xE1\xBAabx", re("(a?)[ab]\\1[ab]x")
+    ).found
+
+  test "a pattern anchored at the end jumps there, not by the distance search":
+    let r = re("[ab]xyz\\z")
+    check not r.distExact.active
+    check search("bxyz ".repeat(1000) & "axyz", r).matchSpan == 5000 .. 5004
+
+  test "dense hits hand the search to the engine's scan":
+    # Past 16 rounds of the loop that advance less than 16 bytes each, the
+    # engine's scan takes the rest of the search; its match stands where the
+    # bytes up to it hold their chains, and past a malformed byte the loop
+    # runs on from just before it.  libonig 6.9.10's answers.
+    let r = re("f(o|p)foobar")
+    check r.distExact.active and r.distExact.handoff
+    check not re("\\Gf(o|p)foobar").distExact.handoff
+    check not re("(?:\\G|x)f(o|p)foobar").distExact.handoff
+    let pre = "xfoobar ".repeat(500)
+    check search(pre & "fofoobar \xE9fofoobar", r).matchSpan == 4000 .. 4008
+    check search(pre & "\xE9fofoobar", r).matchSpan == 4001 .. 4009
+    check search(pre & "\xE9\x80 fofoobar", r).matchSpan == 4003 .. 4011
+    check not search(pre & "\xE9foofoobar", r).found
+    var spans: seq[string]
+    for m in findAll(pre & "\xE9fofoobar " & pre & "fofoobar\xE9fofoobar", r):
+      spans.add($m.matchSpan.a & ".." & $m.matchSpan.b)
+    check spans == @["4001..4009", "8010..8018", "8019..8027"]
+
+  test "a refused hand-over leaves the loop its own steps":
+    # The engine's scan tried starts the loop never tries; charged to the
+    # loop's budget, counted from its start, they raised on a search that
+    # finds nothing.  libonig 6.9.10: none.
+    let r = re("[a-y]{1,5}!xy")
+    check r.distExact.active and r.distExact.handoff
+    let tail = "abcdefghijklmnopqrstuvwxy".repeat(60_000)
+    check not search("Z!xy".repeat(30) & "\xE9" & tail, r).found
+    check not search("Z!xy".repeat(30) & "Z" & tail, r).found
+
+  test "the hand-over steps over at most three continuation bytes":
+    # Kept off a character's middle, the checked stretch's end walked the
+    # whole run of continuation bytes past it, and every search of a loop
+    # before a long run paid its length: each of these 40 searches reaches
+    # the run within its first 4 KB.  libonig 6.9.10: the 40 matches.
+    let r = re("[ab]xyz\\s?q")
+    check r.distExact.active and r.distExact.handoff
+    let unit = "bxyz ".repeat(20) & "bxyzq"
+    let s = unit.repeat(40) & "\x80".repeat(10_000_000)
+    let t = cpuTime()
+    var n = 0
+    for m in findAll(s, r):
+      check m.matchSpan.a == n * unit.len + 100
+      inc n
+    check n == 40
+    check cpuTime() - t < 0.2
+
+  test "the hand-over's scan stops short of a malformed byte":
+    # A search after dense hits checks the chains ahead before it scans, and
+    # scans no start whose match it would refuse; scanned to its first
+    # match, each search of a loop read on to the subject's end, where a
+    # stray lead hid every match from the scan.  libonig 6.9.10's answers.
+    let r = re("[ab]xy")
+    check r.distExact.active and r.distExact.handoff
+    let ctx = newMatchContext()
+    var m: Match
+    let s = "cxy".repeat(20) & "axy"
+    searchFoldInto(ctx, s, r, m, 0, lastStart = 59)
+    check not m.found
+    searchFoldInto(ctx, s, r, m, 0, lastStart = 60)
+    check m.found and m.matchSpan == 60 .. 63
+    searchFoldInto(ctx, s, r, m, 0)
+    check m.found and m.matchSpan == 60 .. 63
+    var spans: seq[int]
+    for m in findAll(("cxy".repeat(20) & "\xE9axy").repeat(3), r):
+      spans.add m.matchSpan.a
+    check spans == @[61, 125, 189]
+
+  test "a limit the hand-over's scan raises leaves the search to the loop":
+    # The engine's scan tries every start in the ``abab`` stretch past the
+    # last hit, where the body runs out of steps; the loop tries only the
+    # starts in a hit's window, so the search raises no more after dense
+    # hits than after sparse ones.  libonig 6.9.10: none, then LIMIT when a
+    # hit's window covers the stretch.  ``.?`` before the string keeps the
+    # required-byte region off, which would hold the search in the loop.
+    let r = re("(?:(?:\\w|\\w\\w){1,4}){1,8}.?xyz")
+    check r.distExact.active and r.distExact.handoff
+    check not r.requiredByte.regionOk
+    for n in [1, 40]:
+      let pre = " -xyz".repeat(n) & "abab".repeat(500)
+      check not search(pre & "q", r, stepLimit = 100_000).found
+      expect RegexLimitError:
+        discard search(pre & "q-xyz", r, stepLimit = 100_000)
+
+  test "the hand-over's stretches share one step budget":
+    # Each stretch counts its own budget, and every one of these spends
+    # most of the limit on its ``abab`` run: summed against one budget from
+    # the hand-over's start, the take-over leaves the rest to the loop
+    # before the end.  With a budget a stretch, it scanned the whole subject
+    # and spent a limit for each stretch.
+    let r = re("(?:(?:\\w|\\w\\w){1,4}){1,8}.?xyz")
+    check r.distExact.active and r.distExact.handoff
+    var s = " ".repeat(70000)
+    for off in [0, 4096, 12288, 28672, 61440]:
+      for j in 0 ..< 12:
+        s[off + 10 + j] = (if j mod 2 == 0: 'a' else: 'b')
+    s.add "-!xyz"
+    let ctx = newMatchContext()
+    var m: Match
+    let resume =
+      takeOver(ctx, s, r, m, 0, 3_000_000, DefaultMaxRecursionDepth, false, {})
+    check not m.found and resume > 0 and resume < 61440
+    check not search(s, r, stepLimit = 3_000_000).found
+
+  test "the loop skips the starts the required-byte region rules out":
+    # Every ``!`` in the long stretch follows a ``-``, which the region chain
+    # rules out, so no start before the last ``!`` is tried, as the engine's
+    # scan skips them.  Without the region the loop tried each start of
+    # every hit's window and ran out of steps (libonig 6.9.10 does too).
+    let r = re("(?:(?:\\w|\\w\\w){1,4}){1,8}[.,]!xyz")
+    check r.distExact.active and r.requiredByte.regionOk
+    let s = "a!xyz".repeat(20) & "abababababababababab-!xyz ".repeat(40)
+    check not search(s, r).found
+    check search(s & "ab.!xyz", r).matchSpan == 1140 .. 1147
+
+  test "chainsHold reads chains as the scalar walk does":
+    proc model(s: string, first, last: int): bool =
+      var i = first
+      while i < last:
+        let b = s[i].uint8
+        if (b and 0xC0'u8) == 0x80'u8 or b >= 0xF5'u8:
+          return false
+        let n = encLen(b)
+        if i + n > last:
+          return false
+        for k in 1 ..< n:
+          if (s[i + k].uint8 and 0xC0'u8) != 0x80'u8:
+            return false
+        i += n
+      true
+
+    const pieces = [
+      "a", "fo ", "\u00E9", "\u65E5", "\u{1F600}", "\x80", "\xC3", "\xE6\x97",
+      "\xF0\x9F\x98", "\xF5", "\xF4\x80\x80\x80", "\xF7", "\xC0\x80", "\xFF",
+      "\xED\xA0\x80",
+    ]
+    var seed = 12345'u32
+    proc next(seed: var uint32, n: int): int =
+      seed = seed * 1103515245'u32 + 12345'u32
+      int((seed shr 8) mod uint32(n))
+
+    for round in 0 ..< 20000:
+      var s = ""
+      for k in 0 ..< next(seed, 24):
+        s.add pieces[next(seed, if next(seed, 4) == 0: pieces.len else: 5)]
+      let first =
+        if s.len == 0:
+          0
+        else:
+          next(seed, s.len + 1)
+      let last = first + next(seed, s.len - first + 1)
+      check chainsHold(s, first, last) == model(s, first, last)
+
+  test "a lead string a character scan looks for":
+    # Where the port does not follow Oniguruma's optimizer (a condition
+    # here), the scan walks characters and looks for the leading ``ab``
+    # whole; a hit inside a character resumes the search past it, rather
+    # than trying every ``a`` before it, which once took quadratic time.
+    # libonig 6.9.10 finds 4001..4010, a start inside ``\xC3``'s bytes,
+    # which the character walk steps over.  The answer below is this
+    # scan's; the speed is what this pins.
     let r = re("(ab)[cd]efghij(?(1)|)")
-    check not r.literalScan
+    check not r.literalScan and not r.distExact.active
     check r.leadLit.kind == rlString and r.altScan
     let subject = "a ".repeat(2000) & "\xC3abcefghij abcefghij"
     check search(subject, r).matchSpan == 4011 .. 4020
@@ -3313,10 +3687,11 @@ suite "the first-byte hint is a superset of what can start a match":
 
   test "the scan reaches the same first position a sweep does":
     # End to end, so a hint wrong for a reason other than the class bitmap
-    # shows up too.  The sweep steps with [nextScanPos] rather than a rule of
-    # its own: a position the scan never visits is not one it owes an answer
+    # shows up too.  The sweep steps the lead byte's declared length, as the
+    # scan does: a position the scan never visits is not one it owes an answer
     # at, though ``matchAt`` answers there anyway (``\w`` on "\x01\xF1\xA9x"
-    # matches the ``x`` the lead byte's declared length steps over).
+    # matches the ``x`` the lead byte's declared length steps over).  A step
+    # past a truncated last character leaves no start, not even the end.
     for pat in HintPatterns:
       let r = re(pat)
       var bad: seq[string]
@@ -3330,7 +3705,9 @@ suite "the first-byte hint is a superset of what can start a match":
             break
           if i == subject.len:
             break
-          i = nextScanPos(subject, i)
+          i += encLen(subject[i].uint8)
+          if i > subject.len:
+            break
         let m = search(subject, r)
         let scanned = if m.found: m.matchSpan.a else: -1
         if scanned != sweep:

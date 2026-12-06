@@ -24,9 +24,16 @@ proc searchFoldInto*(
     maxRecursionDepth: int = DefaultMaxRecursionDepth,
     sameSubject: bool = false,
     options: MatchOptions = {},
+    lastStart: int = int.high,
 ) =
   ## ``searchImplInto`` for a pattern with ``altScan``: a ``regionFold``, or
-  ## a lead string the scan walks characters for.
+  ## a lead string the scan walks characters for.  A ``distExact`` goes to
+  ## ``dist_scan``'s ``searchDistInto`` instead; the callers in ``api`` pick:
+  ## tested here, the branch cost a ``regionFold`` item +0.98% instructions.
+  ##
+  ## No start past ``lastStart`` is tried: ``dist_scan``'s hand-over stops
+  ## short of a malformed byte so.
   when not defined(release):
     assert regex.altScan
+  ctx.scanLastStart = lastStart
   searchImplBody(true)

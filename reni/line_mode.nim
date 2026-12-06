@@ -404,10 +404,11 @@ proc wellFormed(s: string, first, last: int): bool =
     inc i
   (st and 63) == 0
 
-proc nextMalformed(s: string, first, last: int): int =
-  ## Line mode: the first byte in ``[first, last)`` that is no part of a
-  ## well-formed UTF-8 sequence ([wellFormedLen]), or ``last`` when there is
-  ## none; a sequence ``last`` cuts short is malformed.  A malformed
+proc nextMalformed*(s: string, first, last: int): int =
+  ## Line mode, and ``dist_scan``'s hand-over: the first byte in
+  ## ``[first, last)`` that is no part of a well-formed UTF-8 sequence
+  ## ([wellFormedLen]), or ``last`` when there is none; a sequence ``last``
+  ## cuts short is malformed.  A malformed
   ## sequence reports its first byte only; the walk resumes after it, so
   ## each of its bytes is malformed in turn unless a well-formed sequence
   ## starts there.  ``first`` must not be inside a well-formed sequence.

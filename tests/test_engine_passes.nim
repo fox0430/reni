@@ -185,7 +185,9 @@ suite "a leading positive look-ahead's first byte":
           return $m.matchSpan
         if p >= subject.len:
           return "none"
-        p = nextScanPos(subject, p)
+        p += encLen(subject[p].uint8)
+        if p > subject.len:
+          return "none"
 
     var wrong: seq[string]
     for s in strings:
