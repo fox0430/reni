@@ -110,8 +110,7 @@ proc initDistCand(regex: Regex, start: int): DistCand =
   result.onlyAt = if akSearchBegin in regex.leadAnchors: start else: -1
   result.hitA = -1
   result.hitB = -1
-  result.any =
-    result.fc.kind in {fcByte, fcByteSet, fcLineStart} or result.onlyAt >= 0
+  result.any = result.fc.kind in {fcByte, fcByteSet, fcLineStart} or result.onlyAt >= 0
 
 proc candAt(c: DistCand, s: string, p: int): bool {.inline.} =
   ## Whether a match may start at ``p``.  Each test reads the byte a match
