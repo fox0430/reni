@@ -1660,6 +1660,134 @@ suite "a required byte's chain":
           for start in 0 .. s.len:
             check firstFrom(s, fast, start) == firstFrom(s, slow, start)
 
+suite "a lead chain":
+  # Where every match consumes runs of known bytes from its start
+  # ([LeadChain]), the scan reads them before entering the matcher and
+  # passes over a start they rule out; the same ``Regex`` without the chain
+  # enters the matcher there, so its answers are the reference.
+  proc withoutLead(r: Regex): Regex =
+    result = r
+    result.leadChain = nil
+
+  proc shape(pattern: string, flags: RegexFlags = {}): string =
+    let ch = re(pattern, flags).leadChain
+    if ch == nil:
+      return "nil"
+    for j in 0 ..< ch.len:
+      let e = ch.elems[j]
+      if j > 0:
+        result.add ' '
+      result.add $e.min & ".." & (if e.max < 0: "" else: $e.max)
+
+  test "which patterns read a chain":
+    check shape("[a-z]+[0-9]+[a-z]+") == "1.. 1.. 1.."
+    check shape("[0-9]+[a-z]+") == "1.. 1.."
+    check shape("[a-z]+[0-9]") == "1.. 1..1"
+    check shape("[a-z]*[0-9]") == "0.. 1..1"
+    check shape("\\w+\\s*=\\s*\\d+") == "1.. 0.. 1..1 0.. 1.."
+    check shape("(\\d+)[a-z]+") == "1.. 1.." # a capture consumes as its body
+    check shape("\\b\\d+(?=x)[a-z]+") == "1.. 1.." # zero-width items add nothing
+    check shape("x\\d{2,4}y") == "1..1 2..4 1..1"
+    check shape("(?:\\d+-){2}x") == "1.. 1..1 1.. 1..1 1..1"
+    check shape("[a-z]+\\d+\\w") == "1.. 1.." # \\w after \\d+ shares the digits
+    check shape("\\d+(?i)x") == "1.. 1..1" # the rest is the flag group's body
+    check shape("\\d+(?i:x)") == "1.. 1..1"
+    check shape("(?i)[a-z]+\\d") == "1.. 1..1" # the case closure, ſ and K past ASCII
+    check shape("[a-z]+|\\d+") == "nil" # an alternation ends it
+    check shape("[a-z]+[0-9]?") == "nil" # a last part that may be empty decides nothing
+    # Nothing past what the region chain from = has read.
+    check shape("\\w+\\s*=") == "nil"
+    check shape("\\w+=") == "nil"
+    check shape("(\\w+\\s+){3}\\w+\\(") == "nil"
+    # Fixed bytes only: the prefix scan's and the lead string's.
+    check shape("proc ") == "nil"
+    check shape("(?i)foo\\d") == "nil"
+    check shape("\\bfn\\b") == "nil"
+    check shape("\\w+_\\w+\\(") == "nil" # _ is in \\w: one element
+    check shape("^[a-z]+\\d") == "1.. 1..1" # ^ holds after every newline
+    check shape("\\A[a-z]+\\d") == "nil" # only one start to try
+    check shape("[a-z]+\\1()") == "nil"
+
+  test "leadChainAt reads the bytes from a start":
+    let ch = re("[a-z]+[0-9]+[a-z]").leadChain
+    proc at(s: string, p = 0): int =
+      leadChainAt(bytesOf(s), p, s.len, ch)
+
+    check at("ab1c") == -1
+    check at("abc d") == 3 # past the run of [a-z]
+    check at("abc") == 3 # the end of the subject
+    check at("ab12") == 2 # the second run is followed by no [a-z]
+    check at("1ab") == 0 # no [a-z] at all: the start itself
+    check at("x abc1d", 2) == -1
+    check at("ab\xC3\xA91c") == -1 # a run that may go on past ASCII
+    check at("ab1\xC3\xA9") == -1 # the last part may begin past ASCII
+    check at("\xC3\xA9") == -1
+    # Fixed-width parts before the first run: starts inside the run read
+    # the same run end, up to as many bytes before it as those parts take.
+    let ident = re("[a-z][a-z0-9]*\\s*=").leadChain
+    check leadChainAt(bytesOf("abc1 x"), 0, 6, ident) == 3
+    check leadChainAt(bytesOf("abc1 ="), 0, 6, ident) == -1
+    check leadChainAt(bytesOf("1bc"), 0, 3, ident) == 0
+    let fixed = re("x\\d{2,4}y").leadChain
+    check leadChainAt(bytesOf("x12345y"), 0, 7, fixed) == 0 # no run to pass
+    # One that may be empty and took nothing stands aside: the run after it
+    # is the one to pass.
+    for pat in ["[0-9]*[a-z]+[0-9]", "\\s*[a-z]+\\d", "[0-9]?[a-z]+[0-9]"]:
+      check leadChainAt(bytesOf("abc d"), 0, 5, re(pat).leadChain) == 3
+    check leadChainAt(bytesOf("1abc d"), 0, 6, re("[0-9]*[a-z]+[0-9]").leadChain) == 1
+      # past its own run
+    # Not past a fixed part after it: from 1, \w* takes "ab" and - holds.
+    check leadChainAt(bytesOf("-ab-c="), 0, 6, re("\\w*-\\w+=").leadChain) == 0
+
+  test "agree with entering the matcher at every start":
+    var r = initRand(20261206)
+    const
+      atoms = [
+        "[a-z]", "[0-9]", "\\d", "\\w", "\\s", "[ \\t]", "=", "x", "-", "[^a-z]",
+        "[a-zé]", "\\h", "[[:alpha:]]", "\\p{L}", "(?:ab)", "(\\d)", "\\b", "(?=\\d)",
+        "(?<=a)", "(?i:k)", "ss", "(?:x|y)", "\\K", "$", ".", "\\1",
+      ]
+      quants = ["", "", "+", "+", "*", "?", "{2}", "{1,3}", "+?", "++", "{2,}"]
+      pieces = [
+        "a", "bc", "k", "K", "s", "1", "23", " ", "\t", "=", "-", "x", "_", "\n", "é",
+        "日", "\xC5\xBF", "\xE2\x84\xAA", "\xC2\xA0", "\xE0", "\xF0", "\x80", "\r\n",
+      ]
+    var tested = 0
+    for round in 0 ..< 4000:
+      var p = ""
+      for _ in 0 .. 1 + r.rand(3):
+        p.add r.sample(atoms)
+        p.add r.sample(quants)
+      var flags: RegexFlags
+      if r.rand(3) == 0:
+        flags.incl rfIgnoreCase
+      if r.rand(3) == 0:
+        flags.incl rfLineMode
+      if r.rand(5) == 0:
+        flags.incl rfFindLongest
+      if r.rand(5) == 0:
+        flags.incl rfAsciiWord
+      var fast: Regex
+      try:
+        fast = re(p, flags)
+      except RegexError:
+        continue
+      if fast.leadChain == nil:
+        continue
+      inc tested
+      let slow = withoutLead(fast)
+      for _ in 0 ..< 6:
+        var s = ""
+        let size = r.rand(40)
+        while s.len < size:
+          s.add r.sample(pieces)
+        checkpoint p & " " & $flags & " " & s.escape
+        for start in 0 .. s.len:
+          check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+        let ctx = newMatchContext()
+        check spansOf(ctx, s, fast) == spansOf(ctx, s, slow)
+    check tested > 500
+
 suite "a required byte under (?i)":
   # A literal no other character folds to is still compared byte for byte
   # under (?i), so it is a required byte with a region and a chain before it

@@ -6131,7 +6131,9 @@ template searchScan(foldRegion: static bool) {.dirty.} =
   let leadRepeatNode {.cursor.} = nodeAt(ctx, ctx.leadRepeat)
   # Hoisted: one load instead of a field read per candidate.
   let hasLeadAnchors = ctx.leadAnchorsLen > 0
-  let hasPrefilter = leadLeafNode != nil or leadRepeatNode != nil or hasLeadAnchors
+  let hasPrefilter =
+    leadLeafNode != nil or leadRepeatNode != nil or hasLeadAnchors or
+    regex.leadChain != nil
   # [nextRepeatPairPos] answers the same refusal [leadRepeatHolds] does, eight
   # positions at a time, so it is on whenever that prefilter is.  Out under
   # ``fcAnchorStart``, whose only candidate is position 0 and which the skip
@@ -6418,6 +6420,15 @@ template searchScan(foldRegion: static bool) {.dirty.} =
           (hasLeadAnchors and not leadAnchorsHold(ctx)) or
           (leadLeafNode != nil and not leadLeafMatches(ctx, leadLeafNode)) or
           (leadRepeatNode != nil and not leadRepeatHolds(ctx, leadRepeatNode))
+        if not prefiltered and regex.leadChain != nil and startPos < subject.len:
+          # Refused by the bytes alone; past the first run's end where the
+          # chain says no start inside it can match either, as a failed
+          # attempt's ``leadRunEnd``.
+          let next =
+            leadChainAt(scanData(subject), startPos, subject.len, regex.leadChain)
+          if next >= 0:
+            prefiltered = true
+            ctx.leadRunEnd = next
         # Adaptive off switch: an accepted position costs a second character
         # test the matcher repeats anyway, so stay on well past break-even.
         # Halve (not reset) at capacity: keeps the recent ratio, bounds both
@@ -6467,7 +6478,7 @@ template searchScan(foldRegion: static bool) {.dirty.} =
     if not byteScan and ctx.leadRunEnd > startPos + 1:
       # A failed attempt refuted the continuation at every skipped start, so
       # jump to the run end. Byte scan excluded: it may land mid-character.
-      # Prefiltered positions never reach this (their branch clears the end).
+      # Prefiltered positions reach this only by the lead chain's end.
       startPos = ctx.leadRunEnd
     elif byteScan:
       startPos += 1

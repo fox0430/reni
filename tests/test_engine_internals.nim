@@ -2101,11 +2101,15 @@ suite "the step budget of a search":
     # first attempt was allowed, short of what the attempt at 30 may take.
     # A repeat of a sequence of runs takes each run's scan as the whole run,
     # so going on from a scan that stopped there would end ``[a-z]+`` early
-    # and start the match at 79.
+    # and start the match at 79.  Without the lead chain, which would
+    # refuse the starts on ``x`` by their bytes and leave no attempt there.
     let ctx = newMatchContext()
     var m: Match
     let subject = "x ".repeat(15) & "a".repeat(70) & "1 b2!"
-    let r = re("(?:[a-z]+\\d\\s*)+!")
+    var r = re("(?:[a-z]+\\d\\s*)+!")
+    privateAccess(Regex)
+    check r.leadChain != nil
+    r.leadChain = nil
     check searchIntoCtx(ctx, subject, r, m, stepLimit = 0)
     check m.boundaries[0] == 30 .. 105
     let reruns = ctx.stepReruns

@@ -995,7 +995,9 @@ suite "ReDoS protection (stepLimit)":
     # no digit ever follows it.
     const limit = 1_000_000
     let subject = "a".repeat(20_000) & "!"
-    for pattern in ["(?:a|b)*[!?]\\d", "(?:a|ab)*?[!?]\\d", "\\w*?[!?]\\d"]:
+    # ``(?:\w|b)*?``: the alternation keeps the bytes from deciding the
+    # start (``Regex.leadChain``); ``\w*?[!?]\d`` is refused by them below.
+    for pattern in ["(?:a|b)*[!?]\\d", "(?:a|ab)*?[!?]\\d", "(?:\\w|b)*?[!?]\\d"]:
       checkpoint pattern
       expect RegexLimitError:
         discard search(subject, re(pattern), stepLimit = limit)
@@ -1003,6 +1005,10 @@ suite "ReDoS protection (stepLimit)":
         discard searchBackward(subject, re(pattern), stepLimit = limit)
       # A single attempt is bounded by the limit alone, and fits in it.
       check not matchAt(subject, re(pattern), 0, stepLimit = limit).found
+    # Every match begins with a run of ``\w``, then ``!`` or ``?``, then a
+    # digit, which the bytes decide before any attempt: each start is refused
+    # by one walk, and the walk passes the whole run.
+    check not search(subject, re("\\w*?[!?]\\d"), stepLimit = limit).found
 
 suite "search with start position":
   test "search from middle of string":

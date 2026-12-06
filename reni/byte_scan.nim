@@ -1055,6 +1055,80 @@ proc chainRegion*(
       return floor
     q = cast[int](hit) -% cast[int](data)
 
+type
+  LeadChain* = ref LeadChainObj ## A [LeadChainObj] a ``Regex`` holds.
+
+  LeadChainObj* = object
+    ## What every match consumes first, read rightwards from its start:
+    ## ``elems[0]`` begins where the match does.  The rule [RegionChain]
+    ## holds, mirrored: each element but the last has a width the bytes
+    ## decide, a fixed one or a variable one whose set shares no byte with
+    ## the next element's (nor, past next ones that may be empty, with the
+    ## first beyond them that may not), so it takes the whole run of its
+    ## bytes.  The last may not be empty.  At least two elements.
+    len*: int
+    elems*: array[MaxChainElems, ChainElem]
+
+# Off: ``q`` stays below ``size`` where it reads, ``j`` below ``ch.len``.
+{.push checks: off.}
+
+proc leadChainAt*(
+    data: ptr UncheckedArray[char], p, size: int, ch: LeadChain
+): int {.noinline, raises: [].} =
+  ## -1 where the bytes from ``p`` may begin a match by ``ch``; else they
+  ## rule out a match at ``p``, and the result is the next start worth
+  ## trying, ``p`` or past it.  Past it where the first unbounded element
+  ## has only fixed-width ones before it, ``n`` bytes in all, or ones that
+  ## may be empty and took nothing right before it: a start ``s``
+  ## up to its run's end ``e`` less ``n`` reads those ``n`` bytes inside the
+  ## run (or is refused by them), then the same run to ``e``, shorter but
+  ## for the same refusal, and the same bytes past it.  A byte past ASCII
+  ## where an element reads is -1: it may begin a character of the
+  ## element's class.  Every byte read before it is a one-byte character,
+  ## ``p`` being a character's first byte or a position the matcher decodes
+  ## from as such.  Out of ``engine``'s translation unit and out of line, as
+  ## [chainRegion].
+  var q = p
+  var jump = p
+  var fixed = 0 ## Bytes the elements before the first unbounded one take.
+  var skipped = false ## Whether one that may be empty took nothing since.
+  for j in 0 ..< ch.len:
+    let e = addr ch.elems[j]
+    let lim =
+      if e.max < 0:
+        high(int)
+      else:
+        int(e.max)
+    var c = 0
+    while c < lim and q < size and uint8(data[q]) in e.accept:
+      inc q
+      inc c
+    if fixed >= 0:
+      if e.min == 0 and c == 0 and j + 1 < ch.len:
+        # Its set shares no byte with any element after it up to the first
+        # that may not be empty ([chainPush]), so where those read from
+        # ``s`` plus ``fixed`` inside the next run, it takes nothing there
+        # either.  Only the next unbounded element's run, though: past a
+        # fixed one the bytes may be another element's.
+        skipped = true
+      elif e.max < 0:
+        jump = max(p, q - fixed)
+        fixed = -1
+      elif e.min == e.max and not skipped:
+        fixed += c
+      else:
+        fixed = -1
+    if c < int(e.min):
+      # A byte past ASCII that stopped the run may begin a character of
+      # the class.  One that stopped an element that may be empty reaches
+      # the next element, and in the end the last, which may not be.
+      if q < size and uint8(data[q]) >= 0x80'u8:
+        return -1
+      return jump
+  -1
+
+{.pop.}
+
 const MaxFoldNeedle* = 16
   ## Longest needle [findFoldNeedle] takes: it compares a candidate whole,
   ## with no ``memmem`` to give up to, so its length bounds the work per

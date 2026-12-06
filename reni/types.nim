@@ -1504,6 +1504,11 @@ type
       ## Under ``rfLineMode``: how far left of its line's end a match may
       ## start, every match ending there ([lineEndFloor]).  Last, for the
       ## reason ``repeatCopies`` gives.
+    leadChain: LeadChain
+      ## What every match consumes first, as runs of byte sets
+      ## ([leadChainOf]), or nil.  The scan reads it before entering the
+      ## matcher at a start ([leadChainAt]), beside ``leadLeaf``.  Last, for
+      ## the reason ``repeatCopies`` gives.
 
   LineEndFloor* = object
     ## Line mode: where in a line's view a pattern that ends at ``$``, ``\Z``
@@ -1811,6 +1816,10 @@ proc altScan*(r: Regex): bool {.inline.} =
 proc distExact*(r: Regex): lent DistExact {.inline.} =
   r.distExact
 
+proc leadChain*(r: Regex): lent LeadChain {.inline.} =
+  ## **Internal API.**
+  r.leadChain
+
 proc active*(d: DistExact): bool {.inline.} =
   ## Whether the search runs ``dist_scan``'s loop for ``d``.
   d.isMap or d.bytes.len > 0
@@ -2110,6 +2119,7 @@ proc initRegex*(
     altScan: bool = false,
     distExact: DistExact = DistExact(),
     lineEnd: LineEndFloor = LineEndFloor(),
+    leadChain: LeadChain = nil,
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -2174,6 +2184,7 @@ proc initRegex*(
     altScan: altScan,
     distExact: distExact,
     lineEnd: lineEnd,
+    leadChain: leadChain,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =
