@@ -5175,6 +5175,178 @@ proc leadSkipRegion(
   prefix = bytes
   s
 
+type SetRegion = object
+  ## [setRegionWalk]'s state.  ``want``: the required set
+  ## ([requiredLiteral]'s ``rlSet``); ``prefix``: what every match may
+  ## consume before the source leaf, which consumes a byte of ``source``;
+  ## ``pair``: the one byte every match consumes right before it, or ``{}``
+  ## where there is none; ``seen``: nodes read into ``prefix`` so far, for
+  ## whether the source is the first a node consumes.
+  want, prefix, source, pair: set[uint8]
+  pairOpen, folded: bool
+  seen: int
+
+proc sourceLeaf(
+    node: Node, flags: RegexFlags, want: set[uint8], s: var set[uint8]
+): bool =
+  ## Whether ``node`` is a class or type that consumes one ASCII byte of
+  ## ``want``, its accept set in ``s``.  A character past ASCII refuses: the
+  ## scan reads one byte for it.
+  if node.kind notin {nkCharClass, nkCharType}:
+    return false
+  var a: AcceptSet
+  if not leafAccept(node, flags, a) or a.nonAscii != {} or a.ascii == {} or
+      not (a.ascii <= want):
+    return false
+  s = a.ascii
+  true
+
+proc lastByte(node: Node, flags: RegexFlags): set[uint8] =
+  ## The ASCII bytes of the one byte every match of ``node`` ends with, or
+  ## ``{}``: a leaf, alone or under a repeat that must run, that consumes
+  ## ASCII only.
+  var leaf = node
+  if node.kind == nkQuantifier:
+    if node.quantMin < 1 or node.quantMax == 0:
+      return
+    leaf = node.quantBody
+  if leaf == nil or
+      leaf.kind notin {nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}:
+    return
+  var a: AcceptSet
+  if leafAccept(leaf, flags, a) and a.nonAscii == {}:
+    result = a.ascii
+
+proc setRegionWalk(r: var SetRegion, node: Node, flags: RegexFlags): RegionStep =
+  ## [regionWalk] for a set: collect into ``r.prefix`` what every match may
+  ## consume before the first leaf on its mandatory path whose bytes lie in
+  ## ``r.want`` ([sourceLeaf]), and the byte before it into ``r.pair``.
+  if node == nil:
+    return rsRefuse
+  template walkBack(n: Node, f: RegexFlags): RegionStep =
+    inc r.seen
+    if consumable(n, f, r.prefix, r.folded): rsNone else: rsRefuse
+
+  case node.kind
+  of nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp:
+    rsNone # zero-width
+  of nkCharClass, nkCharType:
+    var s: set[uint8]
+    if sourceLeaf(node, flags, r.want, s):
+      r.source = s
+      r.pairOpen = true
+      return rsFound
+    walkBack(node, flags)
+  of nkLiteral, nkEscapedLiteral, nkString, nkAlternation:
+    walkBack(node, flags)
+  of nkFlagGroup:
+    if node.flagBody == nil:
+      rsRefuse # flags for the rest of the concatenation ([consumable])
+    else:
+      r.setRegionWalk(node.flagBody, flags + node.flagsOn - node.flagsOff)
+  of nkConcat:
+    for i, child in node.children.view:
+      let seen = r.seen
+      case r.setRegionWalk(child, flags)
+      of rsFound:
+        if r.pairOpen:
+          # The first thing this child consumes: the byte before it is the
+          # last one of the child before, past zero-width ones.
+          r.pairOpen = false
+          if r.seen == seen:
+            var j = i - 1
+            while j >= 0 and
+                node.children[j].kind in
+                {nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp}
+            :
+              dec j
+            if j >= 0:
+              r.pair = lastByte(node.children[j], flags)
+            else:
+              # First in this concatenation too: the enclosing one decides.
+              r.pairOpen = true
+        return rsFound
+      of rsRefuse:
+        return rsRefuse
+      of rsNone:
+        discard
+    rsNone
+  of nkGroup:
+    r.setRegionWalk(node.groupBody, flags)
+  of nkCapture:
+    r.setRegionWalk(node.captureBody, flags)
+  of nkNamedCapture:
+    r.setRegionWalk(node.namedCaptureBody, flags)
+  of nkAtomicGroup:
+    r.setRegionWalk(node.atomicBody, flags)
+  of nkQuantifier:
+    if node.quantMax == 0:
+      rsNone
+    elif node.quantMin >= 1:
+      # Mandatory: a leaf inside is in the first iteration.
+      let step = r.setRegionWalk(node.quantBody, flags)
+      if step != rsNone:
+        return step
+      walkBack(node.quantBody, flags)
+    else:
+      walkBack(node.quantBody, flags)
+  else:
+    rsRefuse
+
+proc setRegionScan(
+    ast: Node,
+    flags: RegexFlags,
+    req: RequiredLiteral,
+    fc: FirstCharInfo,
+    scan: PrefixScan,
+    lead: RequiredLiteral,
+    calls: bool,
+    prefix: var set[uint8],
+): PrefixScan =
+  ## The scan for the first leaf every match consumes a byte of the required
+  ## set ``req`` from (``[0-9]`` of ``[a-z]+[0-9]+[a-z]+``), where the region
+  ## has nothing else to start from: no required byte, no fold string, no
+  ## [leadSkipRegion].  Where every match consumes one ASCII byte right before
+  ## it (``[a-z]``), the scan looks for the two together.  What may come
+  ## before goes in ``prefix``.  Only where it leaves [FoldGain] times fewer
+  ## positions than the search's own scan ([startRate]); nil otherwise.
+  ## ``calls``: the parser saw a ``\g<…>``, which refuses as under
+  ## [leadSkipRegion].  The caller ([re]) has checked that ``req`` is an
+  ## ``rlSet`` and the region has no required byte or fold string.
+  ## (notes/GREP_WORKLOAD.md §3.30)
+  if calls or flags.folds or req.set * {0x80'u8 .. 0xFF'u8} != {}:
+    # A set past ASCII is no [sourceLeaf]'s: ``\s``, ``\w``.
+    return
+  let rate = startRate(fc, scan, lead)
+  if rate <= FoldStartRate or weightShare(req.set) * FoldGain >= rate:
+    # Checked before the walk, which every pattern with a required set would
+    # pay otherwise.
+    return
+  var r = SetRegion(want: req.set)
+  if r.setRegionWalk(ast, flags) != rsFound or r.folded:
+    return
+  var p = PrefixScan(len: 1)
+  p.sets[0] = r.source
+  if r.pair != {} and r.pair != AllAsciiBytes and setWeight(r.source) > PrefixMinWeight:
+    # A source no heavier than [PrefixMinWeight] is rare enough by itself:
+    # over 30 MB, ``[a-z]+[~^]`` took 4.2 ms by the pair and 2.5 by ``[~^]``.
+    p.len = 2
+    p.sets[0] = r.pair
+    p.sets[1] = r.source
+  for k in 0 ..< p.len:
+    p.scans[k] = initByteSetScan(p.sets[k])
+  if p.scans[p.len - 1].runs == 0 or p.scans[0].runs == 0:
+    if p.len == 1 or p.scans[1].runs == 0:
+      return
+    # The pair's first set is too wide for the block test: the source alone.
+    p.len = 1
+    p.sets[0] = r.source
+    p.scans[0] = p.scans[1]
+  if prefixRate(p) * FoldGain >= rate:
+    return
+  prefix = r.prefix
+  p
+
 proc prefixPicksLines(
     prefix: PrefixScan, lineLit: RequiredLiteral, flags: RegexFlags
 ): bool =
@@ -6783,7 +6955,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # 75 without it), but ``(?i)kick``, ``(?i)string``, ``(?i)filter`` and
   # ``(?i)select`` kept runs that took 102, 176, 235 and 113 ms where the
   # prefix takes 49, 129, 77 and 59.
-  let lineRun = lineRun(ast, finalFlags, lineLit, prefix, prefixLines, prefixBranched)
+  var lineRun = lineRun(ast, finalFlags, lineLit, prefix, prefixLines, prefixBranched)
   let leadScan = leadSetScan(firstChar, prefix)
   if regionFolded and prefix != nil and leadScan.runs > 0 and requiredByte.regionOk and
       scanRate(prefix) < weightShare({requiredByte.byte}):
@@ -6857,16 +7029,40 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     requiredByte.regionOk = true
     requiredByte.prefix = foldPrefix
   var skipPrefix: set[uint8]
-  let regionScan = leadSkipRegion(
+  var regionScan = leadSkipRegion(
     ast, finalFlags, requiredByte, regionFold, firstChar, prefix, leadLit, p.sawAhead,
     p.sawCall, firstCharCache, skipPrefix,
   )
+  var setRegion = false
+  when BlockScan:
+    # Without the block scan no prefix scan or line run is taken either
+    # ([matchPrefix], [lineRun]); the rates below were weighed on it.
+    if regionScan == nil and requiredLit.kind == rlSet and not requiredByte.valid and
+        regionFold.kind == rlNone:
+      # Tested here: the call alone cost every pattern 40 instructions.
+      regionScan = setRegionScan(
+        ast, finalFlags, requiredLit, firstChar, prefix, leadLit, p.sawCall, skipPrefix
+      )
+      setRegion = regionScan != nil
   if regionScan != nil:
-    # Nor a string: from what the leading repeats are followed by.  An
-    # empty ``rlSet``, a marker only: read the scan, never ``set``.
+    # Nor a string: from what the leading repeats are followed by, or from
+    # the required set ([setRegionScan]).  An empty ``rlSet``, a marker
+    # only: read the scan, never ``set``.
     regionFold = RequiredLiteral(kind: rlSet)
     requiredByte.regionOk = true
     requiredByte.prefix = skipPrefix
+    if setRegion and rfLineMode in finalFlags and lineRun == nil and not prefixLines and
+        regionScan.len == 2 and lineLit.kind == rlSet and
+        setWeight(lineLit.set) > PrefixMinWeight and
+        prefixRate(regionScan) < weightShare(lineLit.set):
+      # A required set's pair ([setRegionScan]) is in every matching line
+      # too.  Weighed as no rarer than the set alone, not [PrefixGain]
+      # times: the weights take its bytes apart, where a digit next to a
+      # letter is rarer than a digit, which data files hold runs of.  Of the
+      # GREP corpus's lines, ``[0-9]`` is in three in four, ``[a-z][0-9]``
+      # in one in thirty (notes/GREP_WORKLOAD.md §3.30).  Not over a set
+      # rare enough by itself ([PrefixMinWeight]), as [lineRun] refuses.
+      lineRun = regionScan
   when not defined(release):
     # The tree is final here: the matcher reads these marks as they stand.
     if folds:

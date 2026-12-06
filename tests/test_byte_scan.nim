@@ -1539,6 +1539,102 @@ suite "a region past leading repeats":
               check ctxFrom(fastCtx, s, fast, start) == ctxFrom(slowCtx, s, slow, start)
             check spansOf(fastCtx, s, fast) == spansOf(slowCtx, s, slow)
 
+suite "a region from the required set":
+  # Without a required byte, a fold string or leading repeats to start from,
+  # the scan walks back from the first leaf every match consumes a byte of
+  # the required set from, or from the byte every match consumes right
+  # before it and that leaf's together (notes/GREP_WORKLOAD.md §3.30).
+  proc regionLen(pattern: string, flags: RegexFlags = {}): int =
+    let r = re(pattern, flags)
+    if r.regionScan == nil:
+      return 0
+    check r.regionFold.kind == rlSet
+    check not r.requiredByte.valid
+    check r.requiredByte.regionOk
+    check r.regionChain == nil
+    r.regionScan.len
+
+  when BlockScan:
+    # Without the block scan the required set gives no region:
+    # [matchPrefix] and [lineRun] take no scan there either.
+    test "taken from the required set, with the byte before it":
+      check regionLen("[a-z]+[0-9]+[a-z]+") == 2
+      check regionLen("[a-z]+[0-9]") == 2
+      check regionLen("[a-z]+([0-9])") == 2
+      check regionLen("[a-z]+(?:[0-9][a-z])+") == 2
+      check regionLen("[a-z]+(?=[0-9])[0-9]") == 2
+      check regionLen("[a-z]+[0-9]", {rfLineMode}) == 2
+      let r = re("[a-z]+[0-9]+[a-z]+")
+      check r.regionScan.sets[0] == {uint8('a') .. uint8('z')}
+      check r.regionScan.sets[1] == {uint8('0') .. uint8('9')}
+      check r.requiredByte.prefix == {uint8('a') .. uint8('z')}
+      # Every matching line holds the pair.
+      check re("[a-z]+[0-9]+[a-z]+", {rfLineMode}).lineRun != nil
+
+    test "the set alone where nothing one byte wide comes right before it":
+      check regionLen("[A-Za-z_]\\w*[0-9]") == 1
+      check regionLen("[a-z]*[0-9]+[a-z]") == 1
+      check regionLen("\\w+[0-9]") == 1
+      check regionLen("(?:[a-z][a-z]|q)[0-9]") == 1
+      let p = re("[A-Za-z_]\\w*[0-9]").requiredByte.prefix
+      check {uint8('A'), uint8('_'), uint8('5'), 0xC3'u8} <= p
+      check uint8(' ') notin p
+      check re("[A-Za-z_]\\w*[0-9]", {rfLineMode}).lineRun == nil
+      # A set rare enough by itself (``PrefixMinWeight``) is looked for alone,
+      # and line mode does not pick its lines by a scan of it.
+      check regionLen("[a-z]+[~^]") == 1
+      check regionLen("[a-z]+[~^]", {rfLineMode}) == 1
+      check re("[a-z]+[~^]", {rfLineMode}).lineRun == nil
+
+  test "none where the set leads, is no ASCII leaf, or under folding":
+    check regionLen("[0-9]+[a-z]+") == 0
+    check regionLen("[a-z]+\\d") == 0
+    check regionLen("(?i)[a-z]+[0-9]") == 0
+    check regionLen("[a-z]+x[0-9]") == 0
+    check re("[a-z]+x[0-9]").requiredByte.valid
+    check regionLen("(?<n>[a-z]+)[0-9]\\g<n>") == 0
+    check regionLen("[a-z]+[0-9]?") == 0
+
+  test "agrees with every start tried":
+    const patterns = [
+      "[a-z]+[0-9]+[a-z]+", "[a-z]+[0-9]", "[A-Za-z_]\\w*[0-9]", "[a-z]+([0-9])",
+      "[a-z]+(?:[0-9][a-z])+", "[a-z]+(?=[0-9])[0-9]", "[a-z]*[0-9]+[a-z]", "\\w+[0-9]",
+      "(?:[a-z][a-z]|q)[0-9]", "[a-z]+?[0-9]", "[a-z]++[0-9]", "[a-z]{2,}[0-9]{2}",
+      "(?:[a-z]+[0-9])+", "[a-z ]+[0-9]", "[a-z]+(?<=[a-z])[0-9]", "[a-z]+\\b[0-9]",
+      "\\s+[0-9]+[a-z]", "(?>[a-z]+)[0-9]", "([a-z]+)[0-9]\\1", "[a-z]+(?:\\B[0-9])",
+      "^[a-z]+[0-9]", "[a-z]+[0-9]$", "(?:x|[a-z]+)[0-9]", ".[0-9]", "[^0-9]+[0-9]",
+      "[a-z]+[~^]",
+    ]
+    const atoms = [
+      "a", "b", "z", "Q", "_", "0", "7", "9", "a1", "ab12", " ", "  ", "\t", "\n",
+      "\r\n", "-", "~", "^", "\u0663", "\uFF11", "\xC0\xB0", "\xE0\x80\xB1", "\xC3",
+      "é", "\xA0",
+    ]
+    var r = initRand(20261206)
+    var taken = 0
+    for pattern in patterns:
+      for flags in [RegexFlags({}), {rfLineMode}]:
+        let fast = re(pattern, flags)
+        if fast.regionScan == nil:
+          continue
+        inc taken
+        var slow = withoutFoldRegion(fast)
+        slow.lineRun = nil
+        let fastCtx = newMatchContext()
+        let slowCtx = newMatchContext()
+        for round in 0 ..< 300:
+          var s = ""
+          for _ in 0 ..< r.rand(40):
+            s.add atoms[r.rand(atoms.high)]
+          for start in 0 .. s.len:
+            check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+            check ctxFrom(fastCtx, s, fast, start) == ctxFrom(slowCtx, s, slow, start)
+          check spansOf(fastCtx, s, fast) == spansOf(slowCtx, s, slow)
+    when BlockScan:
+      check taken >= 24
+    else:
+      check taken == 0
+
 suite "findNeedle":
   test "agrees with find, under sixteen starts and over":
     var r = initRand(20261202)
