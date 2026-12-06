@@ -5500,6 +5500,111 @@ proc lineTailSet(ast: Node, flags: RegexFlags): set[uint8] =
   else:
     {}
 
+proc tailRepeat(
+    node: Node,
+    flags: RegexFlags,
+    dx: var int,
+    leaf: var Node,
+    leafFlags: var RegexFlags,
+): bool =
+  ## Whether ``node`` ends with an unbounded repeat of one character class or
+  ## type, followed by nothing that consumes: ``leaf`` the class or type,
+  ## ``leafFlags`` the flags it is read under, and ``dx`` the most bytes what
+  ## stands before the repeat consumes.  Through flag groups (with a body),
+  ## groups and captures that are the whole or last of a concatenation, and
+  ## into the repeat's body the same way.  ``\s+$`` and ``foo(\s*)\b$``
+  ## qualify; ``(?:a|\s)+$``, ``\s+(?:$|x)`` and ``.*\s+$`` (``dx``
+  ## unbounded) do not.
+  var n = node
+  var f = flags
+  dx = 0
+  while true:
+    if n == nil:
+      return false
+    case n.kind
+    of nkFlagGroup:
+      if n.flagBody == nil:
+        return false
+      f = f + n.flagsOn - n.flagsOff
+      n = n.flagBody
+    of nkGroup:
+      n = n.groupBody
+    of nkCapture:
+      n = n.captureBody
+    of nkNamedCapture:
+      n = n.namedCaptureBody
+    of nkConcat:
+      var k = n.children.high
+      while k >= 0 and consumesNothing(n.children[k]):
+        dec k
+      if k < 0:
+        return false
+      for i in 0 ..< k:
+        let len = anchorDMax(n.children[i], f)
+        if len < 0:
+          return false
+        dx += len
+      n = n.children[k]
+    of nkQuantifier:
+      let (_, hi) = effectiveQuantBounds(n.quantMin, n.quantMax)
+      if hi >= 0:
+        return false
+      var b = n.quantBody
+      while b != nil and b.kind in {nkGroup, nkFlagGroup}:
+        if b.kind == nkGroup:
+          b = b.groupBody
+        elif b.flagBody == nil:
+          return false
+        else:
+          f = f + b.flagsOn - b.flagsOff
+          b = b.flagBody
+      if b == nil or b.kind notin {nkCharClass, nkCharType}:
+        return false
+      leaf = b
+      leafFlags = f
+      return true
+    else:
+      return false
+
+proc lineEndFloor(ast: Node, flags: RegexFlags, dmax: int): LineEndFloor =
+  ## Under ``rfLineMode``: the floor [LineEndFloor] states, where every match
+  ## ends at the line's end ([endsAtLineEnd]).  Sound because a line's
+  ## view holds no ``\n``: a start left of ``e - dx`` would consume more than
+  ## ``dx`` bytes before the end, or under ``run`` before the run's head,
+  ## past which only the tail repeat's characters stand.  Look-behinds and
+  ## ``\b`` read left of a start but consume nothing.
+  if rfLineMode notin flags or not endsAtLineEnd(ast):
+    return
+  var dx = 0
+  var leaf: Node = nil
+  var leafFlags: RegexFlags
+  if tailRepeat(ast, flags, dx, leaf, leafFlags):
+    var accept: set[uint8]
+    # ``leafRunAccepts`` refuses a class under ``(?i)``, which may take a
+    # character past ASCII by its fold (``(?i)[k]`` takes U+212A), and ``\X``
+    # and ``\R``, which are not one character.
+    if leafRunAccepts(leaf, leafFlags, accept):
+      # ``{}`` is "not known", not "none".
+      let leads = leafLeadBytes(leaf, leafFlags)
+      let ascii = leads != {} and leads * {0x80'u8 .. 0xFF'u8} == {}
+      # A character that takes every ASCII byte a view holds and may go past
+      # ASCII (``.``, ``[^;]`` without ``;`` in the line) walks back over the
+      # whole of an ASCII line to answer 0, or stops at its first byte past
+      # ASCII to answer 0: no floor, rather than a walk that costs as much
+      # as the scan it was to spare (``=.+$`` +93% Ir on long lines).
+      if ascii or ({0'u8 .. 0x7F'u8} - {'\n'.uint8}) - accept != {}:
+        let stop = ({0'u8 .. 0x7F'u8} - accept) + {0x80'u8 .. 0xFF'u8}
+        let scan = new ByteSetScan
+        scan[] = initByteSetScan(stop)
+        return LineEndFloor(
+          valid: true, dx: dx, run: true, runAscii: ascii, stopSet: stop, stopScan: scan
+        )
+      return
+  if dmax >= 0:
+    LineEndFloor(valid: true, dx: dmax)
+  else:
+    LineEndFloor()
+
 type LeadBehindStep = enum
   lbsNone ## Zero-width; the walk may look past it.
   lbsFound
@@ -6747,6 +6852,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       regionFold.kind != rlNone or scanLead.kind == rlString and not literalScan or
       distExact.active,
     distExact = distExact,
+    lineEnd = lineEndFloor(ast, finalFlags, semiEndDMax),
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime

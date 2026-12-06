@@ -8,6 +8,8 @@ import std/[algorithm, importutils, random, sequtils, strutils, unittest]
 import reni
 import reni/engine {.all.}
 import reni/line_mode {.all.}
+import reni/byte_scan
+from reni/types import LineEndFloor, `==`
 
 proc lm(pattern: string): Regex =
   re(pattern, {rfLineMode})
@@ -803,6 +805,142 @@ suite "rfLineMode: a line that ends as no match does is not searched":
         check spanOf(searchBackward(s, r, at)) == spanOf(searchBackward(s, plain, at))
     check tested > 500
     check hits > 1000
+
+proc floorOf(pattern: string, flags: RegexFlags = {}): LineEndFloor =
+  re(pattern, flags + {rfLineMode}).lineEnd
+
+suite "rfLineMode: a match that ends its line starts no further left than it can":
+  const space = {9'u8 .. 13'u8, 32'u8}
+
+  proc runFloor(dx: int, ascii: bool, accept: set[uint8]): LineEndFloor =
+    LineEndFloor(
+      valid: true,
+      dx: dx,
+      run: true,
+      runAscii: ascii,
+      stopSet: ({0'u8 .. 0x7F'u8} - accept) + {0x80'u8 .. 0xFF'u8},
+    )
+
+  proc shape(f: LineEndFloor): LineEndFloor =
+    ## ``f`` without its scan, which ``==`` compares by address; the scan
+    ## checked to be the set's.
+    if f.run:
+      check f.stopScan != nil
+      check f.stopScan[] == initByteSetScan(f.stopSet)
+    result = f
+    result.stopScan = nil
+
+  test "the floor's shape":
+    check floorOf(" $") == LineEndFloor(valid: true, dx: 1)
+    # ``maxByteLen`` reads any class or type as up to 4 bytes.
+    check floorOf("\\s$") == LineEndFloor(valid: true, dx: 4)
+    check floorOf("\\bend\\z") == LineEndFloor(valid: true, dx: 3)
+    check floorOf("\\s+$").shape == runFloor(0, false, space)
+    check floorOf("[ \\t]+$").runAscii
+    check not floorOf("\\w+$").runAscii
+    check floorOf("\\bend(\\s*)\\b$").shape == runFloor(3, false, space)
+    check floorOf("(?:x[ \\t]*?)\\Z").shape == runFloor(1, true, {9'u8, 32'u8})
+    check floorOf("a(?:\\s)++$").run
+
+  test "none where a match may end elsewhere or start anywhere":
+    for p in [
+      "a",
+      "a$|b",
+      "a(?:$|b)",
+      ".*\\s+$",
+      "(a)\\1$",
+      "(?~a)$",
+      "\\X+$",
+      "\\R+$",
+      "(?:a|\\s)+$",
+      "\\s+(?:$|x)",
+      "(?:\\s+$)?",
+      # The run takes every ASCII byte of a view and goes past ASCII: its
+      # walk could only answer 0.
+      "=.+$",
+      "x[^\\n]+$",
+      "(?s)x.+$",
+    ]:
+      checkpoint p
+      check not floorOf(p).valid
+    check not re(" $").lineEnd.valid
+    # A class under ``(?i)`` may take a character past ASCII by its fold:
+    # bounded only.
+    check floorOf("(?i)[k]+$") == LineEndFloor()
+    check floorOf("(?i)x[k]$").valid
+    check not floorOf("(?i)x[k]$").run
+    # Short of one ASCII byte, or ASCII only, the run still walks.
+    check floorOf("=[^;]+$").run
+    check floorOf("=[\\x00-\\x7F]+$").run
+
+  test "a run through U+3000 or NBSP is not cut at its first byte past ASCII":
+    let r = lm("x\\s+$")
+    check spanOf(search("ax \xE3\x80\x80 ", r)) == 1 .. 7
+    check spanOf(search("ax\xC2\xA0", r)) == 1 .. 4
+    check spanOf(search("ax\xC2\xA0 \nb", r)) == 1 .. 5
+    check not search("ax\xC3\xA9 ", r).found
+    let a = re("x\\s+$", {rfLineMode, rfAsciiSpace})
+    check not search("ax\xC2\xA0 ", a).found
+    check spanOf(search("ax  ", a)) == 1 .. 4
+    check spanOf(search("é x \r\n", lm("x\\s+$"))) == 3 .. 6
+    check spanOf(search("é x \r\n", re("x\\s+$", {rfLineMode, rfCrlf}))) == 3 .. 5
+
+  test "the answers are those of a search without the floor":
+    const
+      heads = [
+        "", "a", "\\b", "x", "\\w", "[ab]", "é", "日", "(a)", "(?<=a)", "\\K", "^",
+        "\\G", "(?i)k", "(?i:s)", "ab?", "\\d{2}", "(?:a|bc)", ".", "\\S", "\\h",
+      ]
+      tails = [
+        "\\s", "[ \\t]", "\\w", "[a-z]", "\\S", ".", "[^a]", "a", "\\d", "\\h",
+        "(?i)[k]", "[[:space:]]", "(?:\\s)", "\\p{Zs}", " ",
+      ]
+      quants = ["+", "*", "+?", "*?", "++", "{2,}", "", "?", "{1,3}"]
+      ends = ["$", "$", "\\z", "\\Z", "$\\b", "\\b$", "$(?!a)", "(?<= )$", "($)"]
+      pieces = [
+        "a", "b", "x", " ", " ", "  ", "\t", "k", "K", "1", "é", "日", "\xC2\xA0",
+        "\xE3\x80\x80", "\r", "\n", "\r\n", "\xE9", "\x80", "end", "s", "ſ",
+      ]
+    var rng = initRand(20261206)
+    var tested, hits = 0
+    for _ in 0 ..< 5000:
+      var p = rng.sample(heads)
+      if rng.rand(2) == 0:
+        p.add rng.sample(heads)
+      p.add rng.sample(tails) & rng.sample(quants) & rng.sample(ends)
+      var flags = {rfLineMode}
+      if rng.rand(2) == 0:
+        flags.incl rfIgnoreCase
+      if rng.rand(2) == 0:
+        flags.incl rfCrlf
+      if rng.rand(5) == 0:
+        flags.incl rfFindLongest
+      if rng.rand(5) == 0:
+        flags.incl rfAsciiSpace
+      var r: Regex
+      try:
+        r = re(p, flags)
+      except RegexError:
+        continue
+      if not r.lineEnd.valid:
+        continue
+      inc tested
+      var plain = r
+      plain.lineEnd = LineEndFloor()
+      for _ in 0 ..< 12:
+        var s = ""
+        for _ in 0 .. rng.rand(16):
+          s.add rng.sample(pieces)
+        checkpoint p & " " & $flags & " " & s.escape
+        let got = toSeq(s.findAll(r)).mapIt(it.boundaries)
+        hits += got.len
+        check got == toSeq(s.findAll(plain)).mapIt(it.boundaries)
+        let at = rng.rand(s.len)
+        check search(s, r, start = at).boundaries ==
+          search(s, plain, start = at).boundaries
+        check spanOf(searchBackward(s, r, at)) == spanOf(searchBackward(s, plain, at))
+    check tested > 1500
+    check hits > 3000
 
 suite "rfLineMode: matchAtIntoCtx under sameSubject":
   proc fullSpans(m: Match): seq[Span] =

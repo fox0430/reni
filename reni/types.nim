@@ -1500,6 +1500,40 @@ type
       ## (``literalScan`` false), stepping past a hit inside a character.  A
       ## form of its own so that the first is the code it was.  Last, for the
       ## reason ``repeatCopies`` gives.
+    lineEnd: LineEndFloor
+      ## Under ``rfLineMode``: how far left of its line's end a match may
+      ## start, every match ending there ([lineEndFloor]).  Last, for the
+      ## reason ``repeatCopies`` gives.
+
+  LineEndFloor* = object
+    ## Line mode: where in a line's view a pattern that ends at ``$``, ``\Z``
+    ## or ``\z`` ([endsAtLineEnd]) may start a match, all three holding at
+    ## the view's end alone.  The lowest start is ``e - dx``, ``e`` the
+    ## view's end, or under ``run`` the head of the run of the repeated
+    ## character the pattern ends with.  Starts from there to the view's
+    ## end are all still tried: the floor only drops those left of it.
+    ## ``\s+$`` starts at the run's head, where its first try holds;
+    ## ``' $'`` starts at the last byte.  ``matchAt`` and the backward
+    ## search do not read it.
+    valid*: bool
+      ## Whether there is a floor.  Off in a zero-initialized ``Regex``, where
+      ## ``dx`` 0 would read as "only at the end".
+    dx*: int ## How many bytes a match consumes before ``e`` at most.
+    run*: bool
+      ## The pattern ends with an unbounded repeat of one character, and
+      ## ``dx`` bounds what comes before it.  ``e`` is the head of the run
+      ## of such characters that ends the line.
+    runAscii*: bool
+      ## Under ``run``: the character is ASCII only, so a byte past ASCII ends
+      ## the run.  Otherwise such a byte leaves the run unknown, and the line
+      ## gets no floor.
+    stopSet*: set[uint8]
+      ## Under ``run``: the bytes the walk back stops at, the ASCII bytes
+      ## the character is not and every byte past ASCII.
+    stopScan*: ref ByteSetScan
+      ## Under ``run``: ``stopSet`` laid out for [rfindAnyByte].  Behind a
+      ## ref: held in place it made every ``Regex`` 258 bytes longer, and
+      ## every compile 0.37% more Ir in clearing and copying them.
 
   Span* = object
     ## Half-open byte range [a, b). `a` is the start (inclusive), `b` is
@@ -1758,6 +1792,10 @@ proc leadLit*(r: Regex): lent RequiredLiteral {.inline.} =
 
 proc leadIsLine*(r: Regex): bool {.inline.} =
   r.leadIsLine
+
+proc lineEnd*(r: Regex): lent LineEndFloor {.inline.} =
+  ## Borrowed, like [requiredByte].
+  r.lineEnd
 
 proc regionChain*(r: Regex): lent RegionChain {.inline.} =
   ## Borrowed, like [prefixScan].
@@ -2071,6 +2109,7 @@ proc initRegex*(
     leadIsLine: bool = false,
     altScan: bool = false,
     distExact: DistExact = DistExact(),
+    lineEnd: LineEndFloor = LineEndFloor(),
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -2134,6 +2173,7 @@ proc initRegex*(
     leadIsLine: leadIsLine,
     altScan: altScan,
     distExact: distExact,
+    lineEnd: lineEnd,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =
@@ -4849,9 +4889,10 @@ proc anchorDMax*(node: Node, flags: RegexFlags): int =
   else:
     maxByteLen(node, flags)
 
-proc endsAtAnchor(node: Node, anchor: AnchorKind): bool =
-  ## Whether every path through ``node`` ends with ``anchor``: a false
-  ## positive would skip start positions that can still match.  A list looks
+proc endsAtAnchor(node: Node, anchor: set[AnchorKind]): bool =
+  ## Whether every path through ``node`` ends with one of the anchors in
+  ## ``anchor``, any one being enough: a false positive would skip start
+  ## positions that can still match.  A list looks
   ## back through its trailing run of nodes that consume nothing, and takes
   ## the anchor anywhere in it, as Oniguruma's ``concat_opt_anc_info`` carries
   ## the left side's right anchors past a right side of length 0: ``\z$``,
@@ -4862,7 +4903,7 @@ proc endsAtAnchor(node: Node, anchor: AnchorKind): bool =
     return false
   case node.kind
   of nkAnchor:
-    node.anchor == anchor
+    node.anchor in anchor
   of nkConcat:
     for i in countdown(node.children.high, 0):
       let child = node.children[i]
@@ -4908,10 +4949,17 @@ proc semiEndAnchored*(node: Node): bool =
   ## nothing ([endsAtAnchor]) — because a false positive would skip start
   ## positions that can still match.  ``$`` is not
   ## included: Oniguruma gives it ``ANCHOR_END_LINE``, which gets no jump.
-  endsAtAnchor(node, akStringEndOrNewline)
+  endsAtAnchor(node, {akStringEndOrNewline})
+
+proc endsAtLineEnd*(node: Node): bool =
+  ## Whether every match of ``node`` ends at ``$``, ``\Z`` or ``\z``, as
+  ## [endsAtAnchor] reads it.  In line mode a clean line's view holds no
+  ## ``\n`` (nor, under ``rfCrlf``, the ``\r`` before it), so each of the
+  ## three holds at the view's end alone.
+  endsAtAnchor(node, {akLineEnd, akStringEnd, akStringEndOrNewline})
 
 proc endBufAnchored*(node: Node): bool =
   ## Whether every match of ``node`` has to end at ``\z``, the end of the
   ## subject: Oniguruma's ``ANCHOR_END_BUF``, which ``onig_search`` jumps to
   ## as it does to ``\Z`` (see [semiEndAnchored]), from the end alone.
-  endsAtAnchor(node, akStringEnd)
+  endsAtAnchor(node, {akStringEnd})
