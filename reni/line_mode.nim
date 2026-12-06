@@ -680,6 +680,31 @@ proc lineCandidate(s: string, regex: Regex, p: int): int =
   of fcNone, fcAnchorStart, fcLineStart:
     p
 
+proc lineFloorOf(s: Subject, f: LineEndFloor): int {.noinline.} =
+  ## The lowest start ``f`` leaves in the view ``s`` ([LineEndFloor]), 0 for
+  ## none.  The view is a clean line, or a stretch of one between malformed
+  ## bytes: either holds whole characters only.  A stretch that ends at a
+  ## malformed byte is cut there (``cutEnd``), so no anchor the floor
+  ## counts on holds at its end, and no start matches whatever the floor.
+  ## The run is walked back from the end to the last byte of ``stopSet``,
+  ## a block at a time: an ASCII byte there ends the run, and a byte past
+  ## ASCII ends it under ``runAscii``, else leaves it unknown.  A byte test
+  ## that stopped there would put the head right of a run that goes on
+  ## through U+3000 (``\s``), and lose starts.  Out of line: inlined, the
+  ## test in front of it cost every pattern without a floor in line mode.
+  var e = s.len
+  if f.run and e > 0:
+    let k = rfindAnyByte(s.data, 0, e, f.stopSet, f.stopScan[])
+    if k >= 0 and s[k].uint8 >= 0x80'u8 and not f.runAscii:
+      return 0
+    e = k + 1
+  result = e - f.dx
+  if result <= 0:
+    return 0
+  # Up to a character's head.
+  while result < s.len and (s[result].uint8 and 0xC0'u8) == 0x80'u8:
+    inc result
+
 proc scanLine(
     ctx: MatchContext,
     subject: Subject,

@@ -6074,6 +6074,13 @@ template searchScan(foldRegion: static bool) {.dirty.} =
     # ``onig_search`` resolves the anchors in one if/else chain, and ``\A``
     # wins over ``\Z``: an anchored pattern is only ever tried at ``start``.
     startPos = semiEndScanStart(subject, regex, start)
+  when subject isnot string:
+    # Line mode: no match starts left of the floor ([LineEndFloor]).  It only
+    # moves the start forward, so the pair cursors below hold.  Read here
+    # rather than passed in by ``line_mode``: a field or a store per line
+    # cost a pattern without a floor 12-16 instructions a call.
+    if regex.lineEnd.valid:
+      startPos = max(startPos, lineFloorOf(subject, regex.lineEnd))
   # Bound the loop by the next required byte, or under ``foldRegion`` the
   # next caseless string; off when anchors or literal scan bound it.
   let useRegion =
