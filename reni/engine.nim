@@ -284,8 +284,9 @@ type
       ## never dereferenced. Load-bearing: it also gates ``captures`` sizing,
       ## whose writes are unguarded, so ``boundAst`` must keep the address live.
     leadLeafTried: int32
-      ## Positions answered and refusals for ``leadLeafFor``. Outlives one
-      ## search since a ``findAll`` loop pays the cost a few positions at a time.
+      ## Positions answered and payoffs (refusals, and matches the lead chain
+      ## read whole) for ``leadLeafFor``. Outlives one search since a
+      ## ``findAll`` loop pays the cost a few positions at a time.
     leadLeafSkips: int32
     leadLeafOff: bool
       ## Whether the counters turned the prefilter off. Retried after
@@ -6271,6 +6272,23 @@ proc releaseBorrowed(ctx: MatchContext) {.inline.} =
   ctx.gatesLen = 0
   ctx.subject = Subject(data: nil, size: 0)
 
+proc chainAnswered(
+    ctx: MatchContext, ch: LeadChain, startPos, e: int
+): bool {.inline.} =
+  ## Whether the match the lead chain read whole, ``startPos`` to ``e``
+  ## ([leadChainAt]), is the answer: the machine would find it, and charge
+  ## ``wholeSteps`` plus its length, so where those fit under the limit it
+  ## is, and ``ctx`` is left as the attempt would leave it for
+  ## ``writeFoundAttempt``.  Where they do not, the attempt runs and raises,
+  ## or reruns under a lagging limit, as it would have.
+  let steps = ctx.steps + ch.wholeSteps + (e - startPos)
+  if steps > ctx.stepLimit:
+    return false
+  ctx.steps = steps
+  ctx.pos = e
+  ctx.keepStart = startPos
+  true
+
 template runAttempt(ctx: MatchContext, startPos, searchStart: int, attempt: untyped) =
   ## Run ``attempt``, the match tried at ``startPos``, and once more from the
   ## start if [stepLimitLagged] says the limit it raised on lagged its budget.
@@ -6664,6 +6682,7 @@ template searchScan(foldRegion: static bool) {.dirty.} =
     # Leading-prefix prefilter: a refused position cannot match. Restores the
     # inputs an attempt may have moved, as ``resetForPosition`` does.
     var prefiltered = false
+    var answered = false ## The lead chain read the whole match.
     if hasPrefilter:
       if ctx.leadLeafOff:
         dec ctx.leadLeafCool
@@ -6695,6 +6714,13 @@ template searchScan(foldRegion: static bool) {.dirty.} =
           if next >= 0:
             prefiltered = true
             ctx.leadRunEnd = next
+          elif next < -1 and chainAnswered(ctx, regex.leadChain, startPos, -2 - next):
+            answered = true
+            # Saves the attempt as a refusal does, so it pays off too:
+            # counted as wasted, back-to-back matches would turn the answers
+            # off.  Counted here, not with the refusals below, to keep a
+            # test off the path every accepted position takes.
+            inc ctx.leadLeafSkips
         # Adaptive off switch: an accepted position costs a second character
         # test the matcher repeats anyway, so stay on well past break-even.
         # Halve (not reset) at capacity: keeps the recent ratio, bounds both
@@ -6713,20 +6739,21 @@ template searchScan(foldRegion: static bool) {.dirty.} =
 
     if not prefiltered:
       prefilterDirty = true
-      var matched = false
-      runAttempt(ctx, startPos, start):
-        if findLongest:
-          # Find longest: try all match alternatives at this position.  The
-          # ckFindLongestRec frame mutates ``ctx.flBestMatch`` whenever a
-          # longer match is found and returns false to force backtracking.
-          # A rerun finds the same ones again, which leaves it as it was.
-          let fid = pushFrame(
-            ctx, Frame(kind: ckFindLongestRec, parent: TrueCont, flStartPos: startPos)
-          )
-          discard matchWithCont(ctx, regex.ast, fid)
-          ctx.framesLen = fid
-        else:
-          matched = matchNode(ctx, regex.ast)
+      var matched = answered
+      if not answered:
+        runAttempt(ctx, startPos, start):
+          if findLongest:
+            # Find longest: try all match alternatives at this position.  The
+            # ckFindLongestRec frame mutates ``ctx.flBestMatch`` whenever a
+            # longer match is found and returns false to force backtracking.
+            # A rerun finds the same ones again, which leaves it as it was.
+            let fid = pushFrame(
+              ctx, Frame(kind: ckFindLongestRec, parent: TrueCont, flStartPos: startPos)
+            )
+            discard matchWithCont(ctx, regex.ast, fid)
+            ctx.framesLen = fid
+          else:
+            matched = matchNode(ctx, regex.ast)
       if matched:
         writeFoundAttempt(ctx, m, startPos)
         return

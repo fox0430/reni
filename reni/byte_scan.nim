@@ -1201,6 +1201,12 @@ type
     ## bytes.  The last may not be empty.  At least two elements.
     len*: int
     elems*: array[MaxChainElems, ChainElem]
+    wholeSteps*: int
+      ## Above 0 where the elements are the whole pattern, item for item,
+      ## each set the very bytes its item takes ([chainWholeSteps]): a read
+      ## where every element stopped on an ASCII byte, its count or the
+      ## subject's end is then the match ([leadChainAt]), and the machine's
+      ## steps for it are these plus its length.
 
 # Off: ``q`` stays below ``size`` where it reads, ``j`` below ``ch.len``.
 {.push checks: off.}
@@ -1221,6 +1227,10 @@ proc leadChainAt*(
   ## ``p`` being a character's first byte or a position the matcher decodes
   ## from as such.  Out of ``engine``'s translation unit and out of line, as
   ## [chainRegion].
+  ##
+  ## -2 less the end where ``ch.wholeSteps`` is set and every element
+  ## stopped on an ASCII byte, its count or the subject's end: the bytes
+  ## then decide the whole match, ``p`` to that end.
   var q = p
   var jump = p
   var fixed = 0 ## Bytes the elements before the first unbounded one take.
@@ -1258,6 +1268,13 @@ proc leadChainAt*(
       if q < size and uint8(data[q]) >= 0x80'u8:
         return -1
       return jump
+  if ch.wholeSteps > 0:
+    # Every element took what it may: one stopped on a byte past ASCII
+    # left the rest nothing to read there, and the last, which may not be
+    # empty, would have refused above.  So only the last may have stopped
+    # on one, and only an unbounded one: a leaf stops at its one byte.
+    if ch.elems[ch.len - 1].max >= 0 or q >= size or uint8(data[q]) < 0x80'u8:
+      return -2 - q
   -1
 
 {.pop.}

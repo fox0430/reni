@@ -10,8 +10,10 @@ import reni
 import reni/byte_scan {.all.}
 import reni/compiler {.all.}
 import reni/types {.all.}
+import reni/engine {.all.}
 
 privateAccess(Regex)
+privateAccess(MatchContext)
 privateAccess(RunWalk)
 privateAccess(MatchPrefix)
 privateAccess(FoldFollow)
@@ -1918,12 +1920,12 @@ suite "a lead chain":
     proc at(s: string, p = 0): int =
       leadChainAt(bytesOf(s), p, s.len, ch)
 
-    check at("ab1c") == -1
+    check at("ab1c") == -2 - 4 # the whole match, read to its end
     check at("abc d") == 3 # past the run of [a-z]
     check at("abc") == 3 # the end of the subject
     check at("ab12") == 2 # the second run is followed by no [a-z]
     check at("1ab") == 0 # no [a-z] at all: the start itself
-    check at("x abc1d", 2) == -1
+    check at("x abc1d", 2) == -2 - 7
     check at("ab\xC3\xA91c") == -1 # a run that may go on past ASCII
     check at("ab1\xC3\xA9") == -1 # the last part may begin past ASCII
     check at("\xC3\xA9") == -1
@@ -1931,7 +1933,7 @@ suite "a lead chain":
     # the same run end, up to as many bytes before it as those parts take.
     let ident = re("[a-z][a-z0-9]*\\s*=").leadChain
     check leadChainAt(bytesOf("abc1 x"), 0, 6, ident) == 3
-    check leadChainAt(bytesOf("abc1 ="), 0, 6, ident) == -1
+    check leadChainAt(bytesOf("abc1 ="), 0, 6, ident) == -2 - 6
     check leadChainAt(bytesOf("1bc"), 0, 3, ident) == 0
     let fixed = re("x\\d{2,4}y").leadChain
     check leadChainAt(bytesOf("x12345y"), 0, 7, fixed) == 0 # no run to pass
@@ -1992,6 +1994,179 @@ suite "a lead chain":
         let ctx = newMatchContext()
         check spansOf(ctx, s, fast) == spansOf(ctx, s, slow)
     check tested > 500
+
+suite "a lead chain that reads the whole match":
+  # Where the chain is the whole pattern ([chainWholeSteps]), a read that
+  # ends on an ASCII byte is the match, answered without the matcher.  The
+  # same ``Regex`` with the chain but not ``wholeSteps`` enters the matcher
+  # there, so its answers, its steps and where a step limit raises are the
+  # reference.
+  proc withoutWhole(r: Regex): Regex =
+    result = r
+    let ch = LeadChain()
+    ch[] = r.leadChain[]
+    ch.wholeSteps = 0
+    result.leadChain = ch
+
+  proc wholeSteps(pattern: string, flags: RegexFlags = {}): int =
+    let ch = re(pattern, flags).leadChain
+    if ch == nil: -1 else: ch.wholeSteps
+
+  proc attempt(
+      ctx: MatchContext, s: string, r: Regex, start, limit: int
+  ): (bool, Span, int, bool) =
+    # The prefilter's off switch starts fresh: an answered position pays off
+    # where the matcher's match does not, so across searches the two
+    # contexts' switches part, and a refused position charges no steps.
+    # Within one search they keep step, as the answer ends it.
+    ctx.leadLeafTried = 0
+    ctx.leadLeafSkips = 0
+    ctx.leadLeafOff = false
+    var m: Match
+    try:
+      let found = searchIntoCtx(ctx, s, r, m, start, stepLimit = limit)
+      (found, (if found: m.matchSpan else: Span()), ctx.stepsUsed, false)
+    except RegexLimitError:
+      (false, Span(), ctx.stepsUsed, true)
+
+  proc agree(s: string, fast: Regex): bool =
+    let slow = withoutWhole(fast)
+    # A context each: the leading-leaf prefilter's off switch lives in it.
+    let (ca, cb) = (newMatchContext(), newMatchContext())
+    result = true
+    for limit in [DefaultStepLimit, 0, 1, 2, 3, 4, 5, 7, 9, 13, 21]:
+      for start in 0 .. s.len:
+        let a = attempt(ca, s, fast, start, limit)
+        let b = attempt(cb, s, slow, start, limit)
+        if a != b:
+          checkpoint s.escape & " from " & $start & " limit " & $limit & ": " & $a &
+            " vs " & $b
+          result = false
+
+  test "which patterns the chain answers whole":
+    check wholeSteps("\\w++\\s") == 3 # one for the sequence, two for the repeat
+    check wholeSteps("\\w+\\s") == 3
+    check wholeSteps("[a-z]+[0-9]+[a-z]+") == 7
+    check wholeSteps("[A-Za-z_][A-Za-z0-9_]*\\s*=") == 5
+    check wholeSteps("[a-z]*[0-9]") == 3
+    check wholeSteps("x[0-9]+y") == 3
+    check wholeSteps("[0-9]+[a-z]+", {rfAsciiWord}) == 5
+    check wholeSteps("[a-z]+\\d{2,}") == 5 # unbounded, whatever its least
+    # Bounded, lazy, a string, an anchor, a group, folding: the machine's.
+    check wholeSteps("x\\d{2,4}y") == 0
+    check wholeSteps("[a-z]+?\\d") == 0
+    check wholeSteps("[a-z]+\\d+(?:ab)") == 0
+    check wholeSteps("\\b[a-z]+\\d") == 0 # zero-width items add no element
+    check wholeSteps("([a-z]+)\\d") == 0
+    check wholeSteps("(?i)[a-z]+\\d") == 0
+    check wholeSteps("[a-z]+\\d", {rfIgnoreCase}) == 0
+    check wholeSteps("[a-z]+\\d", {rfFindLongest}) == 0
+    check wholeSteps("[a-z]+[0-9]+\\s*") == 0 # a last part that may be empty: dropped
+    check wholeSteps("\\p{L}+\\d") == -1 # no chain: \\p{L} decides no byte set
+
+  test "the answer, the steps and the raise agree with the matcher's":
+    const
+      patterns = [
+        "\\w++\\s", "\\w+\\s", "[a-z]+[0-9]+[a-z]+", "[A-Za-z_][A-Za-z0-9_]*\\s*=",
+        "[a-z]*[0-9]", "x[0-9]+y", "[a-z]+[0-9]", "\\d+\\.\\d+", "\\s+[a-z]+",
+      ]
+      subjects = [
+        "", "abc def\nghi ", "ab1c xy23z 9", "foo = 1; bar_2=x", "x123y x1 xy x9y",
+        "1.5 22.75 .5 3.", "abc\xC3\xA9 d", "ab1\xC3\xA9", "\xC3\xA9t\xC3\xA9 x", "abc",
+        "a b c d e f g h i j k l m n o p", "   \t x  y\n",
+      ]
+    for p in patterns:
+      let fast = re(p)
+      check fast.leadChain != nil and fast.leadChain.wholeSteps > 0
+      for s in subjects:
+        if not agree(s, fast):
+          checkpoint p
+          fail()
+
+  test "a long subject: the budget per byte and a lagging limit":
+    # Many matches in one search raise the limit by the bytes passed, so the
+    # answer is taken under a lagging limit too.
+    var s = ""
+    for i in 0 ..< 400:
+      s.add "word" & $(i mod 10) & " x "
+    for p in ["\\w++\\s", "[a-z]+[0-9]+\\s"]:
+      let fast = re(p)
+      let slow = withoutWhole(fast)
+      let (ca, cb) = (newMatchContext(), newMatchContext())
+      for limit in [DefaultStepLimit, 3, 8, 50]:
+        var start = 0
+        while start <= s.len:
+          let a = attempt(ca, s, fast, start, limit)
+          let b = attempt(cb, s, slow, start, limit)
+          check a == b
+          if not a[0] or a[3]:
+            break
+          start = a[1].b
+
+  test "back-to-back matches keep the answers on":
+    # An answered position pays off as a refused one does: counted as
+    # wasted, the prefilter's off switch, which outlives a search, would stop
+    # the answers after ``LeadLeafTrial`` searches that each match at once.
+    var s = ""
+    for i in 0 ..< 2000:
+      s.add "word" & $(i mod 10) & " "
+    for p in ["\\w++\\s", "[a-z]+[0-9]+\\s"]:
+      let r = re(p)
+      let ctx = newMatchContext()
+      var m: Match
+      var start = 0
+      var n = 0
+      while searchIntoCtx(ctx, s, r, m, start, sameSubject = true):
+        if ctx.leadLeafOff:
+          checkpoint p & " off after " & $n & " matches"
+          fail()
+          break
+        inc n
+        start = m.matchSpan.b
+      check n == 2000
+
+  test "random sequences agree with the matcher":
+    var r = initRand(20261208)
+    const
+      atoms = [
+        "[a-z]", "[0-9]", "\\d", "\\w", "\\s", "[ \\t]", "=", "x", "-", "[^a-z]", "\\h",
+        "[[:alpha:]]", "\\W", ".", "[^ \\n]",
+      ]
+      quants = ["", "", "+", "+", "*", "++", "*+", "{2,}"]
+      pieces = [
+        "a", "bc", "k", "K", "s", "1", "23", " ", "\t", "=", "-", "x", "_", "\n", "é",
+        "\xC5\xBF", "\xE2\x84\xAA", "\xC2\xA0", "\xE0", "\xF0", "\x80", "\r\n",
+      ]
+    var tested = 0
+    for round in 0 ..< 3000:
+      var p = ""
+      for _ in 0 .. 1 + r.rand(3):
+        p.add r.sample(atoms)
+        p.add r.sample(quants)
+      var flags: RegexFlags
+      if r.rand(3) == 0:
+        flags.incl rfLineMode
+      if r.rand(5) == 0:
+        flags.incl rfAsciiWord
+      if r.rand(5) == 0:
+        flags.incl rfMultiLine
+      var fast: Regex
+      try:
+        fast = re(p, flags)
+      except RegexError:
+        continue
+      if fast.leadChain == nil or fast.leadChain.wholeSteps == 0:
+        continue
+      inc tested
+      for _ in 0 ..< 4:
+        var s = ""
+        let size = r.rand(30)
+        while s.len < size:
+          s.add r.sample(pieces)
+        if not agree(s, fast):
+          checkpoint p & " " & $flags
+          fail()
+    check tested > 300
 
 suite "a required byte under (?i)":
   # A literal no other character folds to is still compared byte for byte
