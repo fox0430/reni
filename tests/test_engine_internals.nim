@@ -3830,6 +3830,28 @@ suite "a whole pattern that is one greedy run of a leaf":
             (false, -1, ctx.steps, -1, true)
           else:
             (found, ctx.pos, ctx.steps, ctx.leadRunEnd, false)
+      let skipEnd = answers[0][3]
+      if not answers[0][0] and not answers[0][4] and answers[1][3] < 0 and skipEnd >= 0:
+        # A bounded repeat's failure lets the search jump to the run end,
+        # which the machine never offers: every start the jump passes over,
+        # stepping as the search does, must fail on the machine too.
+        var s =
+          if start < subject.len:
+            start + encLen(subject[start].uint8)
+          else:
+            skipEnd
+        while s < skipEnd and s <= subject.len:
+          resetForRegex(
+            ctx, subject, addr r, DefaultStepLimit, DefaultMaxRecursionDepth
+          )
+          resetForPosition(ctx, s, s)
+          if matchWithCont(ctx, node, TrueCont):
+            inc bad
+            echo pattern,
+              " on ", subject.escape, " from ", start, ": jumps to ", skipEnd,
+              " past a match from ", s
+          s += (if s < subject.len: encLen(subject[s].uint8) else: 1)
+        answers[0][3] = -1
       if answers[0] != answers[1]:
         inc bad
         echo pattern,
@@ -3867,7 +3889,11 @@ suite "a whole pattern that is one greedy run of a leaf":
       ("\\W+", {}, true),
       ("[\xC3\xA9a-c]+", {}, true),
       ("\\X+", {}, true),
+      ("\\X{2,3}", {}, true),
       ("\\R+", {}, true),
+      ("\\R{2}", {}, true),
+      ("k{2,3}", {rfIgnoreCase}, true),
+      ("\\p{L}{3,5}", {}, true),
       ("\xC3\xA9+", {}, true),
       ("a+", {}, true),
       (".+", {rfMultiLine}, true),
@@ -3912,6 +3938,9 @@ suite "a whole pattern that is one greedy run of a leaf":
       # Circled letters (So, Other_Alphabetic), a combining mark, Latin-1
       # superscript digits, a non-Alphabetic So.
       "\xE2\x92\xB6\xE2\x93\x90a\xCC\x81\xC2\xB2\xC2\xB3\xE2\x98\x83b",
+      # CR LF runs, and a cluster a start inside it would split.
+      "\r\n\r\n\n\r\r\nx",
+      "e\xCC\x81e\xCC\x81\xCC\x81x",
     ]
     var bad = 0
     for (p, flags, takes) in cases:

@@ -5787,14 +5787,28 @@ proc runPastAscii(
     if e == limit:
       return count
 
-template leafRepeatRun(ctx: MatchContext, node: Node, count: var int): bool =
+template soleRunSkips(body: Node): bool =
+  ## Whether a single-way leaf reads one character a repetition, so that a
+  ## run of it from a start inside an earlier run is that run's tail.  A
+  ## grapheme cluster can split differently from inside.  A string could
+  ## line up differently too; no parsed pattern makes one the body of a root
+  ## repeat (``(?:aab){2}`` parses to the string itself, ``(?:aab){2,}``
+  ## keeps the group), so its exclusion is defensive.
+  body.kind != nkString and
+    not (body.kind == nkCharType and body.charType == ctGraphemeCluster)
+
+template leafRepeatRun(
+    ctx: MatchContext, node: Node, count: var int, sole: static bool = false
+): bool =
   ## A greedy or possessive repeat of a single-way leaf, run as its first
   ## answer, the longest: true with ``ctx.pos`` past it and ``count`` its
   ## repetitions, or false with ``ctx.pos`` back where it began.  The same
   ## steps as ``runMachine``'s repeat arms: one for the repeat, one per
   ## repetition, one for the repetition that fails unless ``qmax`` stopped
   ## the run.  Shared by
-  ## [soleRunAnswer] and [concatAnswer].
+  ## [soleRunAnswer] (``sole``) and [concatAnswer].  With ``sole`` a run
+  ## short of ``quantMin`` also records its end in ``ctx.leadRunEnd`` for the
+  ## search to jump to, which holds only when the repeat is the whole pattern.
   block:
     let body {.cursor.} = node.quantBody
     inc ctx.steps
@@ -5841,6 +5855,16 @@ template leafRepeatRun(ctx: MatchContext, node: Node, count: var int): bool =
     if ctx.leadRunEnd < 0 and node.id == ctx.leadRun:
       ctx.leadRunEnd = ctx.pos
     if count < node.quantMin:
+      when sole:
+        # The whole pattern is this repeat, so it failed by running out of
+        # characters before ``quantMin``.  A start inside the run reads one
+        # character a repetition (``soleRunSkips``) and stops where this run
+        # did, with fewer: it fails too, so the search may jump to the end,
+        # as past a refuted ``leadRun``.  An unbounded repeat that is a
+        # ``leadRun`` has set it above; one that is not (``\R+``, which
+        # ``leadSimpleRepeat`` refuses) sets it here, as a bounded one does.
+        if ctx.leadRunEnd < 0 and soleRunSkips(body):
+          ctx.leadRunEnd = ctx.pos
       ctx.pos = startPos
       false
     else:
@@ -5853,7 +5877,7 @@ proc soleRunAnswer(ctx: MatchContext, node: Node): bool =
   # A greedy repeat of a single-way leaf: with nothing after it, its first
   # answer, the longest run, is the answer, so no choice is left behind.
   var count: int
-  leafRepeatRun(ctx, node, count)
+  leafRepeatRun(ctx, node, count, sole = true)
 
 proc concatAnswer(ctx: MatchContext, node: Node): bool =
   ## ``matchWithCont`` under ``TrueCont`` for a sequence ``markConcatAnswer``
