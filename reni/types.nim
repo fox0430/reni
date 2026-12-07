@@ -507,8 +507,8 @@ type
       negated*: bool
       bracketClass*: bool ## true when from [...] syntax (enables case-fold matching)
       solePropOk*: bool
-        ## ``atoms`` is one ``\p{...}`` or ``\P{...}`` written outside ``[...]``:
-        ## nothing to walk, nothing to fold, so the matcher asks
+        ## ``atoms`` is one ``\p{...}`` or ``\P{...}`` written outside ``[...]``,
+        ## not negated: nothing to walk, nothing to fold, so the matcher asks
         ## [matchUnicodeProp] directly.  Filled in by the compiler; the default
         ## ``false`` is the general path.
       asciiSetOk*: bool

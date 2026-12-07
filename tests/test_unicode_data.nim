@@ -1,6 +1,7 @@
 import std/[strutils, unittest, unicode]
 import pkg/unicodedb/[casing, properties, scripts]
 import reni/[types, unicode_utils, unicode_props_data]
+import reni/unicode_utils {.all.} as uuAll
 import ./unicode_sets_data
 
 suite "Unicode data alignment":
@@ -22,6 +23,27 @@ suite "Unicode data alignment":
         "--download <unicodedb's UCD version> <dir>"
     )
     check assigned == UnicodeAssignedCodePoints
+
+  test "reni's category and script reads are unicodedb's":
+    # ``unicode_utils`` reads both off unicodedb's tables, past its API.
+    for cp in 0 .. 0x10FFFF:
+      let r = Rune(cp)
+      if uuAll.unicodeCategory(r) != properties.unicodeCategory(r) or
+          uuAll.scriptOf(r) != int(scripts.unicodeScript(r)):
+        checkpoint("U+" & toHex(cp, 6))
+        fail()
+        break
+
+  test "every Other_Alphabetic character is Mn, Mc or So":
+    # ``isWordChar`` and ``isAlphaChar`` search the Other_Alphabetic ranges
+    # only inside these categories.
+    for cp in 0 .. 0x10FFFF:
+      let r = Rune(cp)
+      if uuAll.isOtherAlphabetic(r) and
+          properties.unicodeCategory(r) notin uuAll.OtherAlphabeticCats:
+        checkpoint("U+" & toHex(cp, 6))
+        fail()
+        break
 
   test "the property tables come from the same UCD release":
     # All three files come out of one run of tools/gen_unicode_tables.py.

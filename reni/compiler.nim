@@ -1858,8 +1858,10 @@ proc annotateTree(
   of nkCharClass:
     # A bare ``\p{...}``: one atom, no fold variant, nothing past the first
     # element.  Read the shape off here so [classAdvance] need not.
+    # Not negated either: a bare class never is, but [solePropCharEnd] reads
+    # the atom alone, so the guard keeps that true in release builds too.
     node.solePropOk =
-      not node.bracketClass and node.atoms.len == 1 and
+      not node.bracketClass and not node.negated and node.atoms.len == 1 and
       node.atoms[0].kind in {ccUnicodeProp, ccNegUnicodeProp}
     # The shape reader first; [exactAsciiClassSet] only for what it gives up
     # on -- a ``\p{...}``, a nested class, an intersection.  Asking every atom
