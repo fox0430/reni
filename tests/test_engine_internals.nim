@@ -3783,3 +3783,142 @@ suite "a group whose body cannot change the flags":
     # began with, not the ones its body switched on.
     check search("aBAB", re(r"(?:(?i)ab)(?:x|AB)")).matchSpan == 0 .. 4
     check not search("abab", re(r"(?:(?i)ab)(?:x|AB)")).found
+
+suite "a whole pattern that is one greedy run of a leaf":
+  # ``matchNode`` answers such a pattern with ``soleRunAnswer`` and never
+  # enters the machine.  Both are run here from every start, and must agree
+  # on the answer, the end, the steps charged, the lead-run end, and where a
+  # step limit raises.
+  proc compare(
+      pattern: string,
+      flags: set[RegexFlag],
+      subject: string,
+      stepLimit: int,
+      bad: var int,
+  ): bool =
+    ## Whether ``pattern`` takes the fast path; ``bad`` counts the starts the
+    ## two answers differ from.  A ``check`` in here would print a failure
+    ## without failing the test.
+    privateAccess(MatchContext)
+    var r = re(pattern, flags)
+    let node = r.ast
+    if node.kind != nkQuantifier or node.quantKind != qkGreedy:
+      return false
+    let ctx = newMatchContext(r.captureCount)
+    resetForRegex(ctx, subject, addr r, stepLimit, DefaultMaxRecursionDepth)
+    if not ctx.isSingleWayLeaf(node.quantBody):
+      return false
+    for start in 0 .. subject.len:
+      var answers: array[2, (bool, int, int, int, bool)]
+      for side in 0 .. 1:
+        resetForRegex(ctx, subject, addr r, stepLimit, DefaultMaxRecursionDepth)
+        resetForPosition(ctx, start, start)
+        ctx.steps = 0
+        var raised = false
+        var found = false
+        try:
+          found =
+            if side == 0:
+              soleRunAnswer(ctx, node)
+            else:
+              matchWithCont(ctx, node, TrueCont)
+        except RegexLimitError:
+          raised = true
+        answers[side] =
+          if raised:
+            # ``pos`` is undefined after a raise, on both sides.
+            (false, -1, ctx.steps, -1, true)
+          else:
+            (found, ctx.pos, ctx.steps, ctx.leadRunEnd, false)
+      if answers[0] != answers[1]:
+        inc bad
+        echo pattern,
+          " on ",
+          subject.escape,
+          " from ",
+          start,
+          " limit ",
+          stepLimit,
+          ": ",
+          answers[0],
+          " vs ",
+          answers[1]
+    true
+
+  test "the answer agrees with the machine's":
+    # Flags go in as compile options: a leading ``(?i)`` makes the root a
+    # flag group, which never takes the path.  ``takes`` pins which entries
+    # reach it, so one that stops reaching it fails here, not silently.
+    const cases: seq[(string, set[RegexFlag], bool)] = @[
+      ("[^ \\n]+", {}, true),
+      ("[0-9]+", {}, true),
+      ("\\w+", {}, true),
+      ("\\w{4,8}", {}, true),
+      ("\\w{2,}", {}, true),
+      ("[a-z]{0,3}", {}, true),
+      ("[a-z]*", {}, true),
+      ("\\p{L}+", {}, true),
+      ("\\p{Han}+", {}, true),
+      ("[[:alpha:]]+", {}, true),
+      (".+", {}, true),
+      ("[^a]*", {}, true),
+      ("\\d{3}", {}, true),
+      ("\\s+", {}, true),
+      ("\\W+", {}, true),
+      ("[\xC3\xA9a-c]+", {}, true),
+      ("\\X+", {}, true),
+      ("\\R+", {}, true),
+      ("\xC3\xA9+", {}, true),
+      ("a+", {}, true),
+      (".+", {rfMultiLine}, true),
+      ("k+", {rfIgnoreCase}, true),
+      ("[a-z]+", {rfIgnoreCase}, false),
+      ("[a-z]+", {rfIgnoreCaseAscii}, true),
+      ("a+", {rfIgnoreCaseAscii}, true),
+      ("\\w+", {rfAsciiWord}, true),
+      ("\\d+", {rfAsciiDigit}, true),
+      ("\\s+", {rfAsciiSpace}, true),
+      ("[[:alpha:]]+", {rfAsciiPosix}, true),
+      ("(?i)k+", {}, false),
+      ("(?m).+", {}, false),
+    ]
+    const subjects = [
+      "", "abc def", "ab1 22 333 4444\n55555", "\xC3\xA9t\xC3\xA9 x",
+      "\xE4\xB8\xAD\xE6\x96\x87abc \xE4\xB8\xAD", "\xF0a\x80bc \xC3",
+      "KkK\xE2\x84\xAA k", "a\r\nb\n\nc", "\xC3\xA9\xC3\xA9a\xC3\xA9 ", "aaaaaaaaaa",
+      "   \t x", "\xC2\xA0\xD9\xA3\xE2\x80\xA8x",
+    ]
+    var bad = 0
+    for (p, flags, takes) in cases:
+      var took = false
+      for s in subjects:
+        for limit in [DefaultStepLimit, 1, 2, 3, 5, 8]:
+          if compare(p, flags, s, limit, bad):
+            took = true
+      if took != takes:
+        echo p, " ", flags, ": takes the fast path: ", took
+      check took == takes
+    check bad == 0
+
+  test "matchNode takes the fast path for the bench's class runs":
+    # The machine opens a choice for the run and ``soleRunAnswer`` none, so
+    # ``choicesPeak`` after a match tells which of the two ``matchNode`` ran.
+    privateAccess(MatchContext)
+    proc peak(r: var Regex, viaMatchNode: bool): int =
+      let ctx = newMatchContext(r.captureCount)
+      resetForRegex(ctx, "abc1 d", addr r, DefaultStepLimit, DefaultMaxRecursionDepth)
+      resetForPosition(ctx, 0, 0)
+      ctx.choicesPeak = 0
+      let found =
+        if viaMatchNode:
+          matchNode(ctx, r.ast)
+        else:
+          matchWithCont(ctx, r.ast, TrueCont)
+      doAssert found
+      ctx.choicesPeak
+
+    for p in ["[^ \\n]+", "[a-z0-9]+", "\\w+", "\\w{4,8}", "[[:alnum:]]+", "\\p{L}+"]:
+      var r = re(p)
+      check peak(r, viaMatchNode = true) == 0
+      # The control: the machine does leave the mark on the same match.
+      check peak(r, viaMatchNode = false) > 0
