@@ -2143,6 +2143,22 @@ proc classAdvance(ctx: MatchContext, node: Node, variant: int): int =
       anyMatch
   if matched: next else: -1
 
+proc solePropCharEnd(ctx: MatchContext, node: Node): int {.inline.} =
+  ## [classAdvance] of a bare ``\p{...}`` class at a byte past ASCII before
+  ## ``ctx.subjectEnd``: the same answer without the paths such a lead byte
+  ## never takes.  A stray byte or an overlong form goes the long way.
+  let start = ctx.pos
+  var code: int32
+  var next: int
+  if not decodeChar(ctx, start, code, next):
+    return -1
+  if code < 0x80 or next - start == 1:
+    return classAdvance(ctx, node, 0)
+  let hit =
+    matchUnicodeProp(Rune(code), node.atoms[0].prop, ctx.flags) ==
+    (node.atoms[0].kind == ccUnicodeProp)
+  if hit: next else: -1
+
 template isSingleWayLeaf(ctx: MatchContext, node: Node): bool =
   ## Whether ``node`` matches at most one way here; see [LeafGate].
   if ctx.gates != nil and ctx.flags == ctx.boundFlags:
@@ -2168,7 +2184,9 @@ proc leafRunEnd(ctx: MatchContext, accept: set[uint8], limit: int): int {.inline
   ## ``limit``. A byte outside the set ends the run, not the repeat: the
   ## caller's per-repetition loop carries on from here.
   var p = ctx.pos
-  while p < limit and ctx.subject[p].uint8 in accept:
+  while p < limit:
+    if ctx.subject[p].uint8 notin accept:
+      break
     inc p
   p
 
@@ -5707,6 +5725,67 @@ template leafAnswer(ctx: MatchContext, node: Node): bool =
       ctx.pos = e
     e >= 0
 
+proc runPastAscii(
+    ctx: MatchContext, body: Node, accept: set[uint8], qmax: int, count0: int
+): int {.noinline.} =
+  ## [leafRepeatRun]'s run from a byte past ASCII at ``ctx.pos``: each
+  ## character past ASCII one repetition as ``leafAnswer`` runs it, without
+  ## its dispatch, and each ASCII stretch a run as [leafRunSpan] takes it.
+  ## The repetitions, ``count0`` on entry, so far; negated and less one
+  ## when a repetition failed, its step charged, and as they are at the
+  ## end, ``qmax`` or the budget, which the caller's loop answers.  Out of
+  ## line, and with nothing passed back by address:
+  ## in [soleRunAnswer] the loop cost the ASCII class bench items +1.7..+4.9%
+  ## ``Ir``.  A single-way class has the plain way alone (``classFoldsApply``
+  ## does not hold), and the only kinds a byte set decides are classes and
+  ## types.
+  var count = count0
+  while true:
+    # Characters past ASCII, back to a run at an ASCII byte; the end and
+    # ``qmax`` are the run's to find.
+    while true:
+      inc ctx.steps
+      if ctx.steps > ctx.stepLimit:
+        raise newException(RegexLimitError, "match step limit exceeded")
+      let n =
+        if body.kind == nkCharClass:
+          if body.solePropOk:
+            solePropCharEnd(ctx, body)
+          else:
+            classAdvance(ctx, body, 0)
+        else:
+          charTypeAdvance(ctx, body.charType)
+      if n < 0:
+        return -count - 1
+      ctx.pos = n
+      inc count
+      if n >= ctx.subjectEnd or ctx.subject[n].uint8 < 0x80 or
+          (qmax >= 0 and count >= qmax):
+        break
+    let limit = ctx.leafRunLimit(
+      if qmax < 0:
+        qmax
+      else:
+        qmax - count
+    )
+    let e = leafRunEnd(ctx, accept, limit)
+    let span = e - ctx.pos
+    count += span
+    ctx.pos = e
+    var refused = false
+    if e < limit and ctx.subject[e].uint8 < 0x80:
+      # As in [leafRepeatRun]: the refused byte's repetition is charged.
+      ctx.steps += span + 1
+      refused = true
+    else:
+      ctx.steps += span
+    if ctx.steps > ctx.stepLimit:
+      raise newException(RegexLimitError, "match step limit exceeded")
+    if refused:
+      return -count - 1
+    if e == limit:
+      return count
+
 template leafRepeatRun(ctx: MatchContext, node: Node, count: var int): bool =
   ## A greedy or possessive repeat of a single-way leaf, run as its first
   ## answer, the longest: true with ``ctx.pos`` past it and ``count`` its
@@ -5743,6 +5822,14 @@ template leafRepeatRun(ctx: MatchContext, node: Node, count: var int): bool =
       # run raises before moving it and whose repetitions after.
       if ctx.steps > ctx.stepLimit:
         raise newException(RegexLimitError, "match step limit exceeded")
+      if e < limit and not stopped:
+        # A byte past ASCII stopped the run.
+        let c = runPastAscii(ctx, body, accept, qmax, count)
+        if c < 0:
+          stopped = true
+          count = -c - 1
+        else:
+          count = c
     while not stopped and (qmax < 0 or count < qmax):
       let before = ctx.pos
       if not leafAnswer(ctx, body):

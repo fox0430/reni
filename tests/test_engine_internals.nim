@@ -3881,12 +3881,37 @@ suite "a whole pattern that is one greedy run of a leaf":
       ("[[:alpha:]]+", {rfAsciiPosix}, true),
       ("(?i)k+", {}, false),
       ("(?m).+", {}, false),
+      # Runs past ASCII: ``qmax`` reached between two such characters, a
+      # negated property, a bracket class, Alpha's Other_Alphabetic.
+      ("\\p{L}{2,3}", {}, true),
+      ("\\w{1,2}", {}, true),
+      ("\\P{L}+", {}, true),
+      ("\\p{^Han}+", {}, true),
+      ("[\\p{L}\\d]+", {}, true),
+      ("\\p{Alpha}+", {}, true),
+      ("[[:^alpha:]]+", {}, true),
     ]
     const subjects = [
-      "", "abc def", "ab1 22 333 4444\n55555", "\xC3\xA9t\xC3\xA9 x",
-      "\xE4\xB8\xAD\xE6\x96\x87abc \xE4\xB8\xAD", "\xF0a\x80bc \xC3",
-      "KkK\xE2\x84\xAA k", "a\r\nb\n\nc", "\xC3\xA9\xC3\xA9a\xC3\xA9 ", "aaaaaaaaaa",
-      "   \t x", "\xC2\xA0\xD9\xA3\xE2\x80\xA8x",
+      "",
+      "abc def",
+      "ab1 22 333 4444\n55555",
+      "\xC3\xA9t\xC3\xA9 x",
+      "\xE4\xB8\xAD\xE6\x96\x87abc \xE4\xB8\xAD",
+      "\xF0a\x80bc \xC3",
+      "KkK\xE2\x84\xAA k",
+      "a\r\nb\n\nc",
+      "\xC3\xA9\xC3\xA9a\xC3\xA9 ",
+      "aaaaaaaaaa",
+      "   \t x",
+      "\xC2\xA0\xD9\xA3\xE2\x80\xA8x",
+      # Han, kana, punctuation and ASCII mixed; an overlong and a stray
+      # byte between characters past ASCII; a character the end cuts.
+      "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9Eab\xE3\x81\x82\xE3\x80\x81x\xE4\xB8\xAD",
+      "\xE4\xB8\xAD\xC1\x81\xE4\xB8\xAD\x80\xE4\xB8\xADa",
+      "\xE4\xB8\xAD\xE4\xB8",
+      # Circled letters (So, Other_Alphabetic), a combining mark, Latin-1
+      # superscript digits, a non-Alphabetic So.
+      "\xE2\x92\xB6\xE2\x93\x90a\xCC\x81\xC2\xB2\xC2\xB3\xE2\x98\x83b",
     ]
     var bad = 0
     for (p, flags, takes) in cases:

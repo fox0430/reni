@@ -15,7 +15,7 @@ import ../bench/bench_common
 proc main() =
   let args = commandLineParams()
   if args.len < 1:
-    quit("usage: profile_item <item-label> [lines] [passes]")
+    quit("usage: profile_item <label | category/label> [lines] [passes]")
   let label = args[0]
   let lines =
     if args.len > 1:
@@ -31,7 +31,7 @@ proc main() =
   var item: Bench
   var found = false
   for b in Benchmarks:
-    if b.label == label:
+    if b.label == label or b.category & "/" & b.label == label:
       item = b
       found = true
       break

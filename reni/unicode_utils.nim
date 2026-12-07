@@ -7,6 +7,8 @@ import pkg/unicodedb/segmentation except wordBreakProp
 import pkg/unicodedb/types as udbTypes except unicodeTypes
 # All four are wrapped below with a guard against non-code-points.
 import pkg/unicodedb/properties except unicodeCategory
+import pkg/unicodedb/properties_data as udbPropsData
+import pkg/unicodedb/scripts_data as udbScriptsData
 import pkg/unicodedb/casing except simpleCaseFold
 
 import types, unicode_props_data
@@ -690,10 +692,27 @@ proc isCodePoint*(r: Rune): bool {.inline.} =
   int32(r) >= 0'i32 and int32(r) <= MaxCodePoint
 
 proc unicodeCategory(r: Rune): UnicodeCategory {.inline.} =
+  ## ``properties.unicodeCategory`` read straight off its tables: the call,
+  ## its ``doAssert`` and the copy of the whole property row cost the run of
+  ## a ``\p{L}`` class 40-odd instructions a character.
   if r.isCodePoint:
-    properties.unicodeCategory(r)
+    let cp = int(r)
+    let base =
+      int(udbPropsData.propsOffsets[cp div udbPropsData.blockSize]) *
+      udbPropsData.blockSize
+    let idx = udbPropsData.propsIndices[base + cp mod udbPropsData.blockSize]
+    UnicodeCategory(udbPropsData.propsData[idx][0])
   else:
     ctgCn
+
+proc scriptOf(r: Rune): int {.inline.} =
+  ## ``scripts.unicodeScript`` of a code point, read straight off its tables
+  ## for the same reason as [unicodeCategory].
+  let cp = int(r)
+  let base =
+    int(udbScriptsData.typesIndices[cp div udbScriptsData.blockSize]) *
+    udbScriptsData.blockSize
+  int(udbScriptsData.typesData[base + cp mod udbScriptsData.blockSize])
 
 proc unicodeTypes(r: Rune): int {.inline.} =
   if r.isCodePoint:
@@ -780,6 +799,12 @@ template rangesOf(s: untyped): untyped =
   # typed template argument.
   PropertyRanges.toOpenArray(s.first, s.last - 1)
 
+const OtherAlphabeticCats = ctgMn + ctgMc + ctgSo
+  ## Every category an Other_Alphabetic code point has (a test walks them
+  ## all).  A caller that has the category asks [isOtherAlphabetic] only
+  ## inside it: the range search is the costliest part of ``\w`` on the
+  ## punctuation that ends a run.
+
 proc isOtherAlphabetic(r: Rune): bool {.inline.} =
   let cp = int32(r)
   # The set starts at U+0345, so everything below it (all of ASCII) is out.
@@ -790,7 +815,7 @@ proc isOtherAlphabetic(r: Rune): bool {.inline.} =
 proc isAlphaChar*(r: Rune, cat: UnicodeCategory): bool {.inline.} =
   ## Oniguruma/POSIX Alpha: Unicode Alphabetic = L ∪ Nl ∪ Other_Alphabetic.
   ## Takes an already-resolved category to avoid a second lookup.
-  cat in ctgL or cat == ctgNl or isOtherAlphabetic(r)
+  cat in ctgL or cat == ctgNl or (cat in OtherAlphabeticCats and isOtherAlphabetic(r))
 
 proc isAlphaChar*(r: Rune): bool {.inline.} =
   isAlphaChar(r, unicodeCategory(r))
@@ -814,8 +839,9 @@ proc isWordChar*(r: Rune, asciiOnly: bool, latin1Digits = true): bool {.inline.}
   let cat = unicodeCategory(r)
   # Same set as Alpha ∪ M ∪ Nd ∪ Pc, but ordered so the Other_Alphabetic
   # range search stays the last resort instead of running for every M/Nd/Pc.
+  # Only So is left of [OtherAlphabeticCats] once M is in.
   cat in ctgL or cat in ctgM or cat == ctgNd or cat == ctgPc or cat == ctgNl or
-    isOtherAlphabetic(r)
+    (cat == ctgSo and isOtherAlphabetic(r))
 
 proc isDigitChar*(r: Rune, asciiOnly: bool): bool {.inline.} =
   ## \d: Decimal digit
@@ -1328,7 +1354,7 @@ proc matchUnicodeProp*(r: Rune, p: UniProp, flags: RegexFlags = {}): bool =
   of upRanges:
     inRangeTable(int32(r), rangesOf((first: p.rangeFirst, last: p.rangeLast)))
   of upScript:
-    r.isCodePoint and int(unicodeScript(r)) == int(p.scriptId)
+    r.isCodePoint and scriptOf(r) == int(p.scriptId)
 
 proc graphemeBreakProp*(r: Rune): GcbProp =
   let cp = int32(r)
