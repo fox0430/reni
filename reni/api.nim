@@ -640,12 +640,15 @@ proc scanNextIn(
     # so an answer left behind cannot come back.  The span alone is the key --
     # telling two attempts over it apart by their captures would yield it
     # twice, which is two replacements at one position.
-    if m.boundaries[0] == sc.prevReported:
+    # Field by field: ``==`` on two ``Span`` objects is system's generic
+    # one, an out-of-line call.
+    let reported = m.boundaries[0]
+    if reported.a == sc.prevReported.a and reported.b == sc.prevReported.b:
       if not sc.advancePast(subject, consumed, stepOver = true, lineMode):
         sc.finished = true
         return false
       continue
-    sc.prevReported = m.boundaries[0]
+    sc.prevReported = reported
     # Step past this match now rather than at the top of the next call, so
     # ``scanPos`` is true while the caller still holds the match.  Running off
     # the subject here ends the scan; this match is still handed over.

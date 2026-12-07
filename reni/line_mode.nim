@@ -1533,9 +1533,5 @@ proc matchAtLinesInto*(
   let rel = pos - a
   resetForPosition(ctx, rel, rel)
   if matchNode(ctx, regex.ast):
-    ctx.capturesDirty = true
-    ctx.captures[0] = span(rel, ctx.pos)
-    if ctx.keepStart != rel:
-      ctx.captures[0].a = min(ctx.keepStart, ctx.pos)
-    writeFoundCopy(m, ctx.captures, ctx.groupSlots, rel)
+    writeFoundAttempt(ctx, m, rel)
     shiftMatch(m, a)
