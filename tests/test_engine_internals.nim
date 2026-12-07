@@ -4023,10 +4023,11 @@ suite "a whole pattern that is a sequence the matcher answers in place":
       ("\\w+?\\s", {}, false),
     ]
     const subjects = [
-      "", "proc procs xproc", "foo(bar) x", "abc def\nghi", "a\nb", "\xC3\xA9t\xC3\xA9 x",
-      "\xE4\xB8\xAD\xE6\x96\x87abc \xE4\xB8\xAD", "\xF0a\x80bc \xC3", "KkK\xE2\x84\xAA k",
-      "a\r\nb\n\nc", "x12 x3a 1.5 .", "aaaaaaaaaa", "   \t x", "ab1 22 333 4444\n55555",
-      "stra\xC3\x9Fe ssx", "abc_d(e", "\xC2\xA0\xD9\xA3\xE2\x80\xA8x",
+      "", "proc procs xproc", "foo(bar) x", "abc def\nghi", "a\nb",
+      "\xC3\xA9t\xC3\xA9 x", "\xE4\xB8\xAD\xE6\x96\x87abc \xE4\xB8\xAD",
+      "\xF0a\x80bc \xC3", "KkK\xE2\x84\xAA k", "a\r\nb\n\nc", "x12 x3a 1.5 .",
+      "aaaaaaaaaa", "   \t x", "ab1 22 333 4444\n55555", "stra\xC3\x9Fe ssx", "abc_d(e",
+      "\xC2\xA0\xD9\xA3\xE2\x80\xA8x",
     ]
     var bad = 0
     for (p, flags, takes) in cases:
