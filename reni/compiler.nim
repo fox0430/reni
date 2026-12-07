@@ -7196,6 +7196,8 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   result.setClassFolds(buildClassFolds(result.ast, result.nodes, result.flags))
   # Same numbering, same flags: an element names its leaf by ``NodeId``.
   buildSeqRuns(result.nodes, result.flags)
+  # The flags every attempt starts from, as for the gates.
+  markConcatAnswer(result.ast, result.flags)
   # Same numbering: a repeat's frame names its body by ``NodeId``.  Oniguruma
   # skips it too when nothing reads a group.
   if p.sawGroupRead and captureCount > 0:

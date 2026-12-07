@@ -391,6 +391,13 @@ type
         ## letter M: no literal to ``rfSmartCase``.
     of nkConcat:
       children*: seq[Node]
+      concatAnswer*: bool
+        ## Raised by ``markConcatAnswer`` on a whole pattern the matcher
+        ## answers item by item without the machine: anchors, leaf
+        ## look-aheads, single-way leaves and greedy or possessive repeats
+        ## of them, nothing but anchors after a greedy repeat (and not ``\B``
+        ## or ``\<`` there).  Derived under
+        ## ``Regex.flags``, which every attempt starts from.
     of nkAlternation:
       alternatives*: seq[Node]
       altFirst*: seq[FirstCharInfo]

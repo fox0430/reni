@@ -468,3 +468,52 @@ proc buildSeqRuns*(nodes: seq[Node], flags: RegexFlags) =
       if elems[j].emin >= 1:
         consumes = true
     node.quantSeqOk = ok and consumes
+
+const ConcatAnswerAnchors = {
+  akLineBegin, akLineEnd, akStringBegin, akStringEnd, akStringEndOrNewline,
+  akWordBoundary, akNotWordBoundary, akWordBegin, akWordEnd,
+}
+  ## The anchors ``concatAnswer`` admits: tests of the position alone, which
+  ## write nothing (not ``\K``) and read no grapheme mode.
+
+proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
+  ## Raise ``Node.concatAnswer`` on ``ast`` when it is a sequence every item
+  ## of which the matcher answers in place with no choice left, under
+  ## ``flags``: an anchor of ``ConcatAnswerAnchors``, a look-ahead whose
+  ## body is one leaf, a single-way leaf, or a greedy or possessive repeat
+  ## of one.  A greedy repeat leaves a choice, and a failure after one goes
+  ## back to the machine, which pays the run twice.  So after one only the
+  ## anchors whose failure still costs less than the machine's backtracking
+  ## alone: ``\b`` rarely fails at the end of a longest run (``\w+\b``),
+  ## and ``$``, ``\z``, ``\Z``, ``^`` and ``\A`` fail at most of them yet
+  ## are kept on purpose (``\w+$`` on a line of words: half main's time).
+  ## Not ``\B`` or ``\<``, which fail there on every run of word characters
+  ## and give back what the machine would not (``\w+\B`` 1.8x main), nor a
+  ## leaf, which fails often (``".*"``).
+  if ast == nil or ast.kind != nkConcat or ast.children.len < 2:
+    return
+  const Leaves = {nkString, nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}
+  var afterGreedy = false
+  for child in ast.children.view:
+    case child.kind
+    of nkAnchor:
+      if child.anchor notin ConcatAnswerAnchors or
+          afterGreedy and child.anchor in {akNotWordBoundary, akWordBegin}:
+        return
+    of nkLookaround:
+      if afterGreedy or child.lookKind notin {lkAhead, lkNegAhead} or
+          child.lookBody == nil or child.lookBody.kind notin Leaves:
+        return
+    of Leaves:
+      if afterGreedy or not singleWayLeaf(child, flags):
+        return
+    of nkQuantifier:
+      let body {.cursor.} = child.quantBody
+      if afterGreedy or child.quantKind == qkLazy or body == nil or
+          body.kind notin Leaves or not singleWayLeaf(body, flags):
+        return
+      if child.quantKind == qkGreedy:
+        afterGreedy = true
+    else:
+      return
+  ast.concatAnswer = true

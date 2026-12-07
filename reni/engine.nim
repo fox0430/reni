@@ -2176,7 +2176,10 @@ template leafRunLimit(ctx: MatchContext, qmax: int): int =
   ## Where a leaf's ASCII run from ``ctx.pos`` must stop: ``qmax``
   ## repetitions (``qmax < 0`` is unbounded), the subject end, or one byte
   ## past what the step budget can pay for, so the limit bounds the work and
-  ## not only the verdict.  Shared by [leafRunSpan] and [soleRunAnswer],
+  ## not only the verdict.  One exception: a sequence [concatAnswer] hands
+  ## back to the machine has its run charged once but read twice, so an
+  ## attempt may do up to twice the work its steps show.  Shared by
+  ## [leafRunSpan] and [leafRepeatRun],
   ## whose step charges must raise at the same count.
   block:
     var limit =
@@ -2197,7 +2200,7 @@ template leafRunSpan(ctx: MatchContext, node: Node, qmax: int): int =
   ## repetitions (``qmax < 0`` is unbounded), or 0 when no byte set decides
   ## ``node``. ``ctx.pos`` is left to the caller; the steps are not -- one is
   ## charged per repetition, as ``matchWithCont`` charges them, so the same
-  ## count raises on the same inputs.  [soleRunAnswer] charges the same way;
+  ## count raises on the same inputs.  [leafRepeatRun] charges the same way;
   ## keep the two in step.
   ##
   ## A template, not a proc: both repeat arms go through here on the hot path,
@@ -3798,14 +3801,19 @@ proc matchNodeRecursive(ctx: MatchContext, node: Node, cont: ContId): bool =
     raiseAssert "runMachine drives this node kind itself: " & $node.kind
 
 proc soleRunAnswer(ctx: MatchContext, node: Node): bool {.noinline, gcsafe.}
+proc concatAnswer(ctx: MatchContext, node: Node): bool {.noinline, gcsafe.}
 
 proc matchNode(ctx: MatchContext, node: Node): bool {.inline.} =
   # A whole pattern that is one greedy repeat of a single-way leaf is answered
-  # without the machine.  Here and not in ``matchWithCont``; see
-  # [soleRunAnswer] for what the arm cost there.
+  # without the machine, and so is a sequence ``markConcatAnswer`` marked,
+  # which [concatAnswer] hands back to the machine, from the start, when a
+  # greedy repeat would have to give some back.  Here and not in
+  # ``matchWithCont``; see [soleRunAnswer] for what the arm cost there.
   if node.kind == nkQuantifier and node.quantKind == qkGreedy and
       ctx.isSingleWayLeaf(node.quantBody):
     return soleRunAnswer(ctx, node)
+  if node.kind == nkConcat and node.concatAnswer:
+    return concatAnswer(ctx, node)
   matchWithCont(ctx, node, TrueCont)
 
 proc writeFoundCopy(
@@ -5679,7 +5687,7 @@ proc runMachine(
 
 template leafAnswer(ctx: MatchContext, node: Node): bool =
   ## ``matchWithCont`` for a leaf under ``TrueCont``: one step, then the leaf's
-  ## first way.  A template so [soleRunAnswer] repeats a leaf without calling
+  ## first way.  A template so [leafRepeatRun] repeats a leaf without calling
   ## back into ``matchWithCont``: the recursion lost gcc's split of that proc,
   ## +3% Ir on the ``".*?"`` bench item.
   block:
@@ -5699,54 +5707,122 @@ template leafAnswer(ctx: MatchContext, node: Node): bool =
       ctx.pos = e
     e >= 0
 
+template leafRepeatRun(ctx: MatchContext, node: Node, count: var int): bool =
+  ## A greedy or possessive repeat of a single-way leaf, run as its first
+  ## answer, the longest: true with ``ctx.pos`` past it and ``count`` its
+  ## repetitions, or false with ``ctx.pos`` back where it began.  The same
+  ## steps as ``runMachine``'s repeat arms: one for the repeat, one per
+  ## repetition, one for the repetition that fails unless ``qmax`` stopped
+  ## the run.  Shared by
+  ## [soleRunAnswer] and [concatAnswer].
+  block:
+    let body {.cursor.} = node.quantBody
+    inc ctx.steps
+    if ctx.steps > ctx.stepLimit:
+      raise newException(RegexLimitError, "match step limit exceeded")
+    let qmax = node.quantMax
+    let startPos = ctx.pos
+    count = 0
+    var stopped = false
+    var accept: set[uint8]
+    if leafRunAccepts(ctx, body, accept):
+      # The run as [leafRunSpan] takes it, plus the early stop below.
+      let limit = ctx.leafRunLimit(qmax)
+      let e = leafRunEnd(ctx, accept, limit)
+      count = e - ctx.pos
+      ctx.pos = e
+      if e < limit and ctx.subject[e].uint8 < 0x80:
+        # Stopped on an ASCII byte ``accept`` refuses, which the leaf's
+        # own advance refuses too: charge the repetition that fails on it
+        # without running it.
+        ctx.steps += count + 1
+        stopped = true
+      else:
+        ctx.steps += count
+      # ``pos`` is undefined after a raise, here as in the machine, whose
+      # run raises before moving it and whose repetitions after.
+      if ctx.steps > ctx.stepLimit:
+        raise newException(RegexLimitError, "match step limit exceeded")
+    while not stopped and (qmax < 0 or count < qmax):
+      let before = ctx.pos
+      if not leafAnswer(ctx, body):
+        break
+      if ctx.pos == before:
+        break # zero-width: a single-way leaf cannot vary, so stop
+      inc count
+    if ctx.leadRunEnd < 0 and node.id == ctx.leadRun:
+      ctx.leadRunEnd = ctx.pos
+    if count < node.quantMin:
+      ctx.pos = startPos
+      false
+    else:
+      true
+
 proc soleRunAnswer(ctx: MatchContext, node: Node): bool =
   ## ``matchWithCont`` for a greedy repeat of a single-way leaf under
   ## ``TrueCont``.  Out of line: as an arm in ``matchWithCont`` it cost the
   ## other bench items +0.4..+6% Ir (notes/BENCH_SLOW_ITEMS.md).
   # A greedy repeat of a single-way leaf: with nothing after it, its first
   # answer, the longest run, is the answer, so no choice is left behind.
-  # The same steps as ``runMachine``'s ``chSimpleRepeat`` arm: one for
-  # the repeat, one per repetition.
-  let body {.cursor.} = node.quantBody
+  var count: int
+  leafRepeatRun(ctx, node, count)
+
+proc concatAnswer(ctx: MatchContext, node: Node): bool =
+  ## ``matchWithCont`` under ``TrueCont`` for a sequence ``markConcatAnswer``
+  ## raised ``concatAnswer`` on, item by item as the machine runs it, with
+  ## the same steps: one for the sequence, then each item's.  Every item
+  ## answers in place and leaves no choice but a greedy repeat; a failure
+  ## after one that could give some back goes to the machine, from the
+  ## start and with the steps put back, so it charges what it alone would:
+  ## the first pass goes unbilled, bounded by the same budget (see
+  ## [leafRunLimit]).
+  # Out of line, as [soleRunAnswer].
+  let startPos = ctx.pos
+  let startSteps = ctx.steps
+  let startRunEnd = ctx.leadRunEnd
   inc ctx.steps
   if ctx.steps > ctx.stepLimit:
     raise newException(RegexLimitError, "match step limit exceeded")
-  let qmax = node.quantMax
-  let startPos = ctx.pos
-  var count = 0
-  var stopped = false
-  var accept: set[uint8]
-  if leafRunAccepts(ctx, body, accept):
-    # The run as [leafRunSpan] takes it, plus the early stop below.
-    let limit = ctx.leafRunLimit(qmax)
-    let e = leafRunEnd(ctx, accept, limit)
-    count = e - ctx.pos
-    ctx.pos = e
-    if e < limit and ctx.subject[e].uint8 < 0x80:
-      # Stopped on an ASCII byte ``accept`` refuses, which the leaf's
-      # own advance refuses too: charge the repetition that fails on it
-      # without running it.
-      ctx.steps += count + 1
-      stopped = true
+  var giveBack = false ## A greedy repeat behind holds more than its minimum.
+  # ``view``: a ``for`` over the variant's seq copies it ([ORC cursor]).
+  for child in node.children.view:
+    var ok: bool
+    case child.kind
+    of nkAnchor:
+      # ``runMachine``'s ``nkAnchor`` arm, for ``ConcatAnswerAnchors``.
+      inc ctx.steps
+      if ctx.steps > ctx.stepLimit:
+        raise newException(RegexLimitError, "match step limit exceeded")
+      ok =
+        case child.anchor
+        of akWordBoundary:
+          matchWordBoundary(ctx)
+        of akNotWordBoundary:
+          not (matchWordBoundary(ctx) or ctx.cut and atCut(ctx))
+        else:
+          anchorHolds(ctx, child.anchor)
+    of nkLookaround:
+      # The leaf-body arms of ``lkAhead`` and ``lkNegAhead``.
+      inc ctx.steps
+      if ctx.steps > ctx.stepLimit:
+        raise newException(RegexLimitError, "match step limit exceeded")
+      ok = leafBodyMatchesHere(ctx, child.lookBody) == (child.lookKind == lkAhead)
+    of nkQuantifier:
+      var count: int
+      ok = leafRepeatRun(ctx, child, count)
+      if ok and child.quantKind == qkGreedy and count > child.quantMin:
+        giveBack = true
     else:
-      ctx.steps += count
-    # ``pos`` is undefined after a raise, here as in the machine, whose
-    # run raises before moving it and whose repetitions after.
-    if ctx.steps > ctx.stepLimit:
-      raise newException(RegexLimitError, "match step limit exceeded")
-  while not stopped and (qmax < 0 or count < qmax):
-    let before = ctx.pos
-    if not leafAnswer(ctx, body):
-      break
-    if ctx.pos == before:
-      break # zero-width: a single-way leaf cannot vary, so stop
-    inc count
-  if ctx.leadRunEnd < 0 and node.id == ctx.leadRun:
-    ctx.leadRunEnd = ctx.pos
-  if count < node.quantMin:
-    ctx.pos = startPos
-    return false
-  return true
+      ok = leafAnswer(ctx, child)
+    if not ok:
+      if giveBack:
+        ctx.pos = startPos
+        ctx.steps = startSteps
+        ctx.leadRunEnd = startRunEnd
+        return matchWithCont(ctx, node, TrueCont)
+      ctx.pos = startPos
+      return false
+  true
 
 proc matchWithCont(ctx: MatchContext, node: Node, cont: ContId): bool =
   ## Match ``node``, then run ``cont``. Leaves answer here so possessive,
