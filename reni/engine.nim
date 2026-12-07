@@ -6633,8 +6633,8 @@ proc searchImplInto*(
   ## In-place variant of ``searchImpl``: writes into ``m``, reusing
   ## ``ctx``'s buffers and ``m.boundaries``' capacity across calls.
   ## ``ctx`` must be caller-owned and single-threaded.  ``sameSubject`` is
-  ## for a scan whose next attempt runs over the same string; it is passed
-  ## on to ``resetForRegex``.
+  ## for a scan, or a promised ``searchIntoCtx``, whose next search runs
+  ## over the same string; it is passed on to ``resetForRegex``.
   ##
   ## The whole subject is one subject here: an ``rfLineMode`` pattern goes to
   ## [searchLinesInto] instead, and the caller picks.  Routing it from here

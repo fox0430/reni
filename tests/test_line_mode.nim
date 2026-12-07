@@ -1177,3 +1177,86 @@ suite "rfLineMode: matchAtIntoCtx under sameSubject":
       check matchAtIntoCtx(ctx, s, r, m, pos = pos, sameSubject = true) == want.found
       if want.found:
         check m.matchSpan == want.matchSpan
+
+  test "searchIntoCtx keeps the promise as matchAtIntoCtx does":
+    # Promised searches and attempts mixed on one context, under line mode
+    # and not, over the leading-string, fold and distance scans as well.
+    var rng = initRand(20261207)
+    let pieces = [
+      "a", "b", "_", " ", "\n", "\r\n", "\r", "日", "é", "\xE9", "\xC3", "\x80",
+      "\xF0\x9F", "foo", "bar", "ß",
+    ]
+    let patterns = [
+      "\\w+",
+      "^\\w",
+      "\\b\\w+\\b",
+      "(?<=a)b",
+      "$",
+      "\\s*",
+      "b|$",
+      "(a)|(\\W)",
+      "foo|bar",
+      "(?i)foo",
+      "a.b",
+      "foo.*bar",
+      "",
+      # Bounded sequence repeats: their region memo is kept across promised
+      # searches with or without line mode.
+      "(?:[a-z][0-9]){1,3}",
+      "(?:\\w+\\s+){2,}",
+    ]
+    var regexes: seq[Regex]
+    for p in patterns:
+      regexes.add re(p)
+      regexes.add re(p, {rfLineMode})
+      regexes.add re(p, {rfLineMode, rfCrlf})
+    var tested, hits = 0
+    for round in 0 ..< 300:
+      var s = ""
+      for _ in 0 ..< rng.rand(1 .. 30):
+        s.add pieces[rng.rand(pieces.high)]
+      let ctx = newMatchContext(2)
+      var m: Match
+      var started = false
+      for _ in 0 .. s.len:
+        let r = regexes[rng.rand(regexes.high)]
+        let pos = rng.rand(s.len)
+        let attempt = rng.rand(2) == 0
+        checkpoint s.escape & " at " & $pos & " attempt " & $attempt & " " & r.pattern
+        let want =
+          if attempt:
+            matchAt(s, r, pos = pos)
+          else:
+            search(s, r, start = pos)
+        if attempt:
+          discard matchAtIntoCtx(ctx, s, r, m, pos = pos, sameSubject = started)
+        else:
+          discard searchIntoCtx(ctx, s, r, m, start = pos, sameSubject = started)
+        started = true
+        check m.found == want.found
+        check fullSpans(m) == fullSpans(want)
+        inc tested
+        if want.found:
+          inc hits
+    check tested > 3000
+    check hits > 1000
+
+  test "a promised search reads the memo a matchAt left":
+    privateAccess(MatchContext)
+    let s = "axb\nc\ndd"
+    let r = lm(".+")
+    let ctx = newMatchContext(0)
+    var m: Match
+    check matchAtIntoCtx(ctx, s, r, m, pos = 0)
+    check m.matchSpan == 0 .. 3
+    check ctx.lineMemoStart == 0
+    check ctx.lineMemoEnd == 3
+    # White box: shorten the kept line.  The promised search takes its end
+    # from the memo; one without the promise forgets it and reads the line.
+    ctx.lineMemoEnd = 2
+    check searchIntoCtx(ctx, s, r, m, start = 1, sameSubject = true)
+    check m.matchSpan == 1 .. 2
+    ctx.lineMemoEnd = 2
+    check searchIntoCtx(ctx, s, r, m, start = 1)
+    check m.matchSpan == 1 .. 3
+    check ctx.lineMemoEnd == 3

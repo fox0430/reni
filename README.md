@@ -131,15 +131,18 @@ counts the whole call, not each line. Under a pattern whose matches all end
 with their line, such as `(a+)+$`, both searches also skip a line whose last
 byte no match ends with, and so cannot run into the step limit in it. `matchAt`
 always makes its attempt, and can. Scan with `findAll` or a
-`MatchScanner`: they keep the line they are in. A loop of `searchIntoCtx`
-or `searchBackwardIntoCtx` reads to both ends of the line holding its
+`MatchScanner`: they keep the line they are in. A loop of
+`searchBackwardIntoCtx` reads to both ends of the line holding its
 position on every call, so walking one long line that way takes quadratic
-time. So does a loop of `matchAtIntoCtx`, unless it passes
+time. So does a loop of `searchIntoCtx` or `matchAtIntoCtx`, unless it passes
 `sameSubject = true` on every call after the first: that promises the
 subject is the string the last call on the context read, unchanged, and the
 call then reuses what that one found out about the line. Any call on the
 context without the promise drops what was kept, every `scanNext` of a
-scanner without `rfLineMode` among them. Such a loop also cannot step past
+scanner without `rfLineMode` among them. For `searchIntoCtx` the promise
+counts without `rfLineMode` too: it also reuses how far a bounded repeat of
+a sequence, such as `(?:[a-z][0-9]){1,3}`, was found to run, and checks
+only the buffer's address for that. Such a loop also cannot step past
 an empty match with `nextRunePos`: past a malformed lead byte it steps the
 length that byte declares, and skips the starts inside, the start of the
 next line among them.
