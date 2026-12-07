@@ -572,11 +572,7 @@ proc searchDistInto*(
         runAttempt(ctx, s, start):
           matched = matchNode(ctx, regex.ast)
         if matched:
-          ctx.capturesDirty = true
-          ctx.captures[0] = span(s, ctx.pos)
-          if ctx.keepStart != s:
-            ctx.captures[0].a = min(ctx.keepStart, ctx.pos)
-          writeFoundCopy(m, ctx.captures, ctx.groupSlots, s)
+          writeFoundAttempt(ctx, m, s)
           return
         # ``msa.skip_search``: a failed attempt refuted the leading run.
         if ctx.leadRunEnd > s + 1:

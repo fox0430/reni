@@ -225,6 +225,11 @@ type
     groupDepthDirty: bool
       ## true when some ``groupRecursionDepth[i]`` may be non-zero. Only
       ## subexpression recursion ever increments one.
+    calloutsDirty: bool
+      ## true when ``calloutCounters`` may hold a tag, letting
+      ## ``resetForPosition`` skip ``Table.len``, an out-of-line call, on
+      ## every attempt.  Set wherever a counter is written; the undo that
+      ## deletes one runs after such a write.  Debug builds assert this.
     frames: seq[Frame]
       ## Frame buffer; live length is ``framesLen``. Never shrinks, so push/pop
       ## avoids destructors. Stale entries own nothing, under every memory
@@ -3753,6 +3758,7 @@ proc matchNodeRecursive(ctx: MatchContext, node: Node, cont: ContId): bool =
       if cur >= node.maxCount:
         return false
       ctx.calloutCounters[tag] = cur + 1
+      ctx.calloutsDirty = true
       let ok = runCont(ctx, cont)
       if not ok:
         ctx.calloutCounters[tag] = cur # backtrack
@@ -3761,6 +3767,7 @@ proc matchNodeRecursive(ctx: MatchContext, node: Node, cont: ContId): bool =
       let tag = node.countTag
       let cur = ctx.calloutCounters.getOrDefault(tag, 0)
       ctx.calloutCounters[tag] = cur + 1
+      ctx.calloutsDirty = true
       let ok = runCont(ctx, cont)
       if not ok:
         ctx.calloutCounters[tag] = cur # backtrack
@@ -4958,6 +4965,7 @@ proc runMachine(
             ucoExisted: ctx.calloutCounters.hasKey(node.maxTag),
           )
           ctx.calloutCounters[node.maxTag] = cur + 1
+          ctx.calloutsDirty = true
           mode = mCont
       of nkCalloutCount:
         # Same as MAX without the limit.
@@ -4969,6 +4977,7 @@ proc runMachine(
           ucoExisted: ctx.calloutCounters.hasKey(node.countTag),
         )
         ctx.calloutCounters[node.countTag] = cur + 1
+        ctx.calloutsDirty = true
         mode = mCont
       of nkCalloutCmp:
         # Pure counter predicate; no state or frame.
@@ -6042,8 +6051,13 @@ proc resetForPosition(ctx: MatchContext, startPos: int, searchStart: int) =
     for i in 0 ..< ctx.captureStacks.len:
       ctx.captureStacks[i].setLen(0)
     ctx.captureStacksDirty = false
-  if ctx.calloutCounters.len > 0:
+  if ctx.calloutsDirty:
     ctx.calloutCounters.clear()
+    ctx.calloutsDirty = false
+  else:
+    when not defined(release):
+      assert ctx.calloutCounters.len == 0,
+        "a calloutCounters write did not set calloutsDirty"
   ctx.graphemeMode = gmNone
 
 proc writeFoundCopy(m: var Match, captures: seq[Span], n, startChar: int) {.inline.} =
@@ -6057,9 +6071,26 @@ proc writeFoundCopy(m: var Match, captures: seq[Span], n, startChar: int) {.inli
   ## ``captures[0].a`` off it in either direction -- see ``Match.startChar``.
   m.found = true
   m.startChar = startChar
-  m.boundaries.setLen(n)
+  # ``setLen`` is an out-of-line call even to the length it already has,
+  # which over a scan's matches it mostly does.
+  if m.boundaries.len != n:
+    m.boundaries.setLen(n)
   for i in 0 ..< n:
     m.boundaries[i] = captures[i]
+
+proc writeFoundAttempt(ctx: MatchContext, m: var Match, startPos: int) {.inline.} =
+  ## Fill ``m`` with what the attempt at ``startPos`` matched: its groups
+  ## out of ``ctx.captures``, its span from ``ctx.pos`` and ``keepStart``.
+  ## The span goes into ``m`` alone: written into ``captures[0]`` it set
+  ## ``capturesDirty``, and the next attempt cleared the whole vector.
+  ## Every found path goes through here, so after a search or a match
+  ## ``captures[0]`` never holds the match: read it from ``m``.
+  when not defined(release):
+    assert ctx.groupSlots >= 1, "writeFoundAttempt: no slot for the match span"
+  writeFoundCopy(m, ctx.captures, ctx.groupSlots, startPos)
+  m.boundaries[0] = span(startPos, ctx.pos)
+  if ctx.keepStart != startPos:
+    m.boundaries[0].a = min(ctx.keepStart, ctx.pos)
 
 proc writeNotFound(m: var Match) {.inline.} =
   m.found = false
@@ -6534,12 +6565,7 @@ template searchScan(foldRegion: static bool) {.dirty.} =
         else:
           matched = matchNode(ctx, regex.ast)
       if matched:
-        ctx.capturesDirty = true
-        ctx.captures[0] = span(startPos, ctx.pos)
-        if ctx.keepStart != startPos:
-          ctx.captures[0].a = min(ctx.keepStart, ctx.pos)
-        # Copy into m so that ctx.captures stays usable across calls.
-        writeFoundCopy(m, ctx.captures, ctx.groupSlots, startPos)
+        writeFoundAttempt(ctx, m, startPos)
         return
 
     # Advance to the next candidate start position: one byte under the byte
@@ -6625,11 +6651,7 @@ template searchBackwardScan() {.dirty.} =
       matched = matchNode(ctx, regex.ast)
 
     if matched:
-      ctx.capturesDirty = true
-      ctx.captures[0] = span(startPos, ctx.pos)
-      if ctx.keepStart != startPos:
-        ctx.captures[0].a = min(ctx.keepStart, ctx.pos)
-      writeFoundCopy(m, ctx.captures, ctx.groupSlots, startPos)
+      writeFoundAttempt(ctx, m, startPos)
       return
 
     if startPos == 0:
@@ -6650,12 +6672,18 @@ template searchImplBody(foldRegion: static bool) {.dirty.} =
     assert rfLineMode notin regex.flags, "searchLinesInto takes a line-mode pattern"
   defer:
     releaseBorrowed(ctx)
+    # Emptied here rather than up front, where a scan's next match then
+    # grew it back: two out-of-line ``setLen`` calls a match.  A raise
+    # leaves ``m`` not found too.
+    if not m.found and m.boundaries.len > 0:
+      m.boundaries.setLen(0)
   let findLongest = rfFindLongest in regex.flags
   if findLongest:
     ctx.flBestLen = -1
     ctx.flBestMatch.found = false
     ctx.flBestMatch.boundaries.setLen(0)
-  writeNotFound(m)
+  m.found = false
+  m.startChar = -1
   ctx.steps = 0
   if callLimitRefuses(regex, maxRecursionDepth):
     noteScratchUsage(ctx)
@@ -6830,11 +6858,7 @@ proc matchAtImplInto*(
   resetForRegex(ctx, subject, unsafeAddr regex, stepLimit, maxRecursionDepth)
   resetForPosition(ctx, pos, pos)
   if matchNode(ctx, regex.ast):
-    ctx.capturesDirty = true
-    ctx.captures[0] = span(pos, ctx.pos)
-    if ctx.keepStart != pos:
-      ctx.captures[0].a = min(ctx.keepStart, ctx.pos)
-    writeFoundCopy(m, ctx.captures, ctx.groupSlots, pos)
+    writeFoundAttempt(ctx, m, pos)
 
 proc matchAtImpl*(
     subject: string,
