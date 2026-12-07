@@ -3922,3 +3922,140 @@ suite "a whole pattern that is one greedy run of a leaf":
       check peak(r, viaMatchNode = true) == 0
       # The control: the machine does leave the mark on the same match.
       check peak(r, viaMatchNode = false) > 0
+
+suite "a whole pattern that is a sequence the matcher answers in place":
+  # ``matchNode`` answers a sequence ``markConcatAnswer`` raised
+  # ``concatAnswer`` on with ``concatAnswer`` and enters the machine only
+  # when a greedy repeat would have to give some back.  Both are run here
+  # from every start, and must agree on the answer, the end, the steps
+  # charged, the lead-run end, and where a step limit raises.
+  proc compare(
+      pattern: string,
+      flags: set[RegexFlag],
+      subject: string,
+      stepLimit: int,
+      bad: var int,
+  ): bool =
+    ## Whether ``pattern`` takes the fast path; ``bad`` counts the starts the
+    ## two answers differ from.
+    privateAccess(MatchContext)
+    var r = re(pattern, flags)
+    let node = r.ast
+    if node.kind != nkConcat or not node.concatAnswer:
+      return false
+    let ctx = newMatchContext(r.captureCount)
+    for start in 0 .. subject.len:
+      var answers: array[2, (bool, int, int, int, bool)]
+      for side in 0 .. 1:
+        resetForRegex(ctx, subject, addr r, stepLimit, DefaultMaxRecursionDepth)
+        resetForPosition(ctx, start, start)
+        ctx.steps = 0
+        var raised = false
+        var found = false
+        try:
+          found =
+            if side == 0:
+              concatAnswer(ctx, node)
+            else:
+              matchWithCont(ctx, node, TrueCont)
+        except RegexLimitError:
+          raised = true
+        answers[side] =
+          if raised:
+            (false, -1, ctx.steps, -1, true)
+          else:
+            # ``pos`` after a failure is the machine's leftover, which no
+            # caller reads: every attempt starts by setting it.
+            (found, (if found: ctx.pos else: -1), ctx.steps, ctx.leadRunEnd, false)
+      if answers[0] != answers[1]:
+        inc bad
+        echo pattern,
+          " on ",
+          subject.escape,
+          " from ",
+          start,
+          " limit ",
+          stepLimit,
+          ": ",
+          answers[0],
+          " vs ",
+          answers[1]
+    true
+
+  test "the answer agrees with the machine's":
+    # ``takes`` pins which entries reach the path, so one that stops reaching
+    # it fails here, not silently.
+    const cases: seq[(string, set[RegexFlag], bool)] = @[
+      ("\\b(?!proc)\\w+\\b", {}, true),
+      ("\\w++\\s", {}, true),
+      ("\\w+(?=\\()", {}, true),
+      ("\\w+\\s", {}, true),
+      ("\\b\\w+\\b", {}, true),
+      ("\\w+\\b", {}, true),
+      ("\\w+\\B", {}, false),
+      ("\\B\\w+", {}, true),
+      ("\\bresult\\b", {}, true),
+      ("\\w+$", {}, true),
+      ("^\\w+", {}, true),
+      ("\\A\\w+\\z", {}, true),
+      ("\\w+\\Z", {}, true),
+      ("a\\w{2,4}\\b", {}, true),
+      ("x\\d+\\b", {}, true),
+      ("(?=a)\\w+", {}, true),
+      ("(?!a)\\w+\\B", {}, false),
+      ("\\w+\\<", {rfWordBeginEnd}, false),
+      ("\\w+\\>", {rfWordBeginEnd}, true),
+      ("[a-z]+[0-9]", {}, true),
+      ("\\d*\\.", {}, true),
+      ("\\p{L}+\\b", {}, true),
+      ("\\w+\\b", {rfAsciiWord}, true),
+      ("\\<\\w+\\>", {rfWordBeginEnd}, true),
+      ("\\bk\\w+", {rfIgnoreCase}, true),
+      ("\\b[a-z]+\\b", {rfIgnoreCase}, false),
+      ("(?=\xC3\x9F)\\w+", {rfIgnoreCase}, true),
+      ("\\w+(?!x)", {}, false),
+      ("\".*\"", {}, false),
+      ("\".*?\"", {}, false),
+      ("a\\Kb", {}, false),
+      ("(\\w)+x", {}, false),
+      ("\\w+(?<=a)", {}, false),
+      ("\\w{2}\\w", {}, false),
+      ("\\w+?\\s", {}, false),
+    ]
+    const subjects = [
+      "", "proc procs xproc", "foo(bar) x", "abc def\nghi", "a\nb", "\xC3\xA9t\xC3\xA9 x",
+      "\xE4\xB8\xAD\xE6\x96\x87abc \xE4\xB8\xAD", "\xF0a\x80bc \xC3", "KkK\xE2\x84\xAA k",
+      "a\r\nb\n\nc", "x12 x3a 1.5 .", "aaaaaaaaaa", "   \t x", "ab1 22 333 4444\n55555",
+      "stra\xC3\x9Fe ssx", "abc_d(e", "\xC2\xA0\xD9\xA3\xE2\x80\xA8x",
+    ]
+    var bad = 0
+    for (p, flags, takes) in cases:
+      var took = false
+      for s in subjects:
+        for limit in [DefaultStepLimit, 1, 2, 3, 5, 8, 13]:
+          if compare(p, flags, s, limit, bad):
+            took = true
+      if took != takes:
+        echo p, " ", flags, ": takes the fast path: ", took
+      check took == takes
+    check bad == 0
+
+  test "matchNode takes the fast path for the bench's sequences":
+    privateAccess(MatchContext)
+    proc peak(r: var Regex, viaMatchNode: bool): int =
+      let ctx = newMatchContext(r.captureCount)
+      resetForRegex(ctx, "abc d", addr r, DefaultStepLimit, DefaultMaxRecursionDepth)
+      resetForPosition(ctx, 0, 0)
+      ctx.choicesPeak = 0
+      let found =
+        if viaMatchNode:
+          matchNode(ctx, r.ast)
+        else:
+          matchWithCont(ctx, r.ast, TrueCont)
+      doAssert found
+      ctx.choicesPeak
+
+    for p in ["\\b(?!proc)\\w+\\b", "\\w++\\s"]:
+      var r = re(p)
+      check peak(r, viaMatchNode = true) == 0
+      check peak(r, viaMatchNode = false) > 0
