@@ -2970,6 +2970,49 @@ proc leadChainOf(ast: Node, flags: RegexFlags, region: RegionChain): LeadChain =
       return ch
   nil
 
+proc chainWholeSteps(ast: Node, flags: RegexFlags, ch: LeadChain): int =
+  ## [LeadChainObj.wholeSteps]: where ``ast`` is a sequence of one-byte
+  ## leaves and unbounded greedy or possessive repeats of them, one element
+  ## each, every element's set the ASCII bytes its leaf takes, the steps
+  ## the machine charges for a match beyond its length: one for the
+  ## sequence, one per leaf, and per repeat one for it, one per repetition
+  ## and one for the repetition that fails (no ``qmax`` stops it).  A leaf
+  ## takes one byte, a repetition one, so they sum to the length.  Else 0.
+  ##
+  ## Each repeat takes its whole run: the next element's set shares no byte
+  ## with it ([chainPush]), so the machine's first answer, the run's end,
+  ## is the one the rest goes on from, and giving some back would not help.
+  ## Not under ``(?L)``, whose scan wants every answer.
+  if ch == nil or ast == nil or ast.kind != nkConcat or ast.children.len != ch.len or
+      rfFindLongest in flags:
+    return 0
+  var repeats = 0
+  for i in 0 ..< ast.children.len:
+    var leaf {.cursor.} = ast.children[i]
+    if leaf.kind == nkQuantifier:
+      if leaf.quantKind == qkLazy or leaf.quantMax >= 0:
+        return 0
+      inc repeats
+      leaf = leaf.quantBody
+    if leaf == nil or not singleWayLeaf(leaf, flags):
+      return 0
+    var accept: set[uint8]
+    case leaf.kind
+    of nkCharClass, nkCharType:
+      if not leafRunAccepts(leaf, flags, accept):
+        return 0
+    of nkLiteral, nkEscapedLiteral:
+      # Case folding may take a byte past ASCII for it (``k``, ``s``).
+      let r = if leaf.kind == nkLiteral: leaf.rune else: leaf.escapedRune
+      if int32(r) >= 0x80 or rfIgnoreCase in flags:
+        return 0
+      accept = {uint8(r)}
+    else:
+      return 0
+    if accept != ch.elems[i].accept:
+      return 0
+  1 + 2 * repeats
+
 proc chainPath(
     node: Node, flags: RegexFlags, ch: RegionChain, path: seq[int32], depth: int
 ): tuple[found, going: bool] =
@@ -7200,6 +7243,9 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   buildSeqRuns(result.nodes, result.flags)
   # The flags every attempt starts from, as for the gates.
   markConcatAnswer(result.ast, result.flags)
+  if result.leadChain != nil:
+    result.leadChain.wholeSteps =
+      chainWholeSteps(result.ast, result.flags, result.leadChain)
   # Same numbering: a repeat's frame names its body by ``NodeId``.  Oniguruma
   # skips it too when nothing reads a group.
   if p.sawGroupRead and captureCount > 0:
