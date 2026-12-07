@@ -481,8 +481,9 @@ proc forgetLine*(ctx: MatchContext) {.inline.} =
 proc lineMemoFor(ctx: MatchContext, s: string, sameSubject: bool): bool {.inline.} =
   ## Line mode: whether the line memo describes ``s``: the buffer of the last
   ## line search's match or ``matchAt`` attempt on ``ctx``.  Only a promised
-  ## call (``sameSubject``: a scan's, or ``matchAtIntoCtx``'s) may say so;
-  ## each call without the promise forgot it ([forgetLine]).
+  ## call (``sameSubject``: a scan's, ``searchIntoCtx``'s or
+  ## ``matchAtIntoCtx``'s) may say so; each call without the promise forgot
+  ## it ([forgetLine]).
   sameSubject and s.len > 0 and ctx.lineMemoLen == s.len and
     ctx.lineMemoData == cast[pointer](unsafeAddr s[0])
 

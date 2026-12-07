@@ -33,13 +33,27 @@ proc searchIntoCtx*(
     stepLimit: int = DefaultStepLimit,
     maxRecursionDepth: int = DefaultMaxRecursionDepth,
     options: MatchOptions = {},
+    sameSubject: bool = false,
 ): bool {.discardable.} =
   ## Allocation-reusing search.  Writes the result into ``m`` and reuses
   ## ``ctx``'s scratch buffers, so after the first call the matcher itself
   ## allocates nothing.  ``ctx`` must not be shared across threads.
   ##
+  ## ``sameSubject`` promises that ``subject`` is the string the last call on
+  ## ``ctx`` read, with not a byte of it changed since, as each search of a
+  ## ``MatchScanner`` after its first does.  The search then reads what that
+  ## call kept about ``subject``.  Under ``rfLineMode`` that is the line it
+  ## tried, as ``matchAtIntoCtx`` documents, checked by the buffer's address
+  ## and length.  With or without the flag it is also how far a bounded
+  ## repeat of a sequence, such as ``(?:[a-z][0-9]){1,3}``, was found to
+  ## run, checked by the buffer's address alone; so unlike for
+  ## ``matchAtIntoCtx`` the promise counts for every pattern.  Any regex may
+  ## have made the last call.  A broken promise gives wrong answers.  Any
+  ## call on ``ctx`` that runs without the promise drops what was kept.
+  ##
   ## Returns ``m.found`` for ``if searchIntoCtx(...): ...`` usage.
-  forgetLine(ctx)
+  if not sameSubject:
+    forgetLine(ctx)
   if start < 0 or start > subject.len:
     raise newException(ValueError, "start index out of range: " & $start)
   if rfLineMode in regex.flags:
@@ -52,6 +66,7 @@ proc searchIntoCtx*(
       stepLimit = stepLimit,
       maxRecursionDepth = maxRecursionDepth,
       options = options,
+      sameSubject = sameSubject,
     )
   elif regex.altScan:
     if regex.distExact.active:
@@ -64,6 +79,7 @@ proc searchIntoCtx*(
         stepLimit = stepLimit,
         maxRecursionDepth = maxRecursionDepth,
         options = options,
+        sameSubject = sameSubject,
       )
     else:
       searchFoldInto(
@@ -75,6 +91,7 @@ proc searchIntoCtx*(
         stepLimit = stepLimit,
         maxRecursionDepth = maxRecursionDepth,
         options = options,
+        sameSubject = sameSubject,
       )
   else:
     searchImplInto(
@@ -86,6 +103,7 @@ proc searchIntoCtx*(
       stepLimit = stepLimit,
       maxRecursionDepth = maxRecursionDepth,
       options = options,
+      sameSubject = sameSubject,
     )
   m.found
 

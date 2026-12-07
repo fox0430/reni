@@ -34,6 +34,25 @@ suite "the public API is what the README documents":
     check m.found
     check m.boundaries[0] == 3 .. 6
 
+  test "searchIntoCtx and matchAtIntoCtx share one proc type":
+    # Callers pick one of the two by a flag, as matter does.
+    for anchored in [false, true]:
+      let probe = if anchored: matchAtIntoCtx else: searchIntoCtx
+      let ctx = newMatchContext(0)
+      var m: Match
+      check probe(
+        ctx,
+        "xabc",
+        re("abc"),
+        m,
+        1,
+        DefaultStepLimit,
+        DefaultMaxRecursionDepth,
+        {},
+        false,
+      )
+      check m.boundaries[0] == 1 .. 4
+
   test "searchBackward finds the last match":
     let m = searchBackward("abcabc", re("abc"))
     check m.found
