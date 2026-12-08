@@ -4317,12 +4317,16 @@ suite "a whole pattern that is a sequence the matcher answers in place":
     privateAccess(MatchContext)
     const leaves = [
       "\\p{L}", "\\P{L}", "\\p{Han}", "\\p{Lu}", "[^a]", "[^\"]", "[\xC3\xA9]",
-      "[\\x{80}-\\x{10FFFF}]", "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", ".",
-      "\\h", "\\X", "[[:alpha:]]", "[a-z\xC3\x80-\xC3\xBF]",
+      "[\\x{80}-\\x{10FFFF}]", "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", ".", "\\h",
+      "\\X", "[[:alpha:]]", "[a-z\xC3\x80-\xC3\xBF]",
     ]
     const flagSets: seq[set[RegexFlag]] = @[
-      {}, {rfIgnoreCase}, {rfIgnoreCase, rfIgnoreCaseAscii}, {rfAsciiWord},
-      {rfAsciiDigit, rfAsciiSpace, rfAsciiPosix}, {rfMultiLine},
+      {},
+      {rfIgnoreCase},
+      {rfIgnoreCase, rfIgnoreCaseAscii},
+      {rfAsciiWord},
+      {rfAsciiDigit, rfAsciiSpace, rfAsciiPosix},
+      {rfMultiLine},
     ]
     const subjects = [
       "\xF0a\x80bc \xC3", "\xC0\x80\xC1\xBF\xE0\x80\x80\xF0\x80\x80\x80",
@@ -4358,8 +4362,9 @@ suite "a whole pattern that is a sequence the matcher answers in place":
               ctx.pos = p
               let long = pastAsciiEnd(ctx, body)
               if run != want or long != want:
-                echo leaf, " ", flags, " on ", s.escape, " at ", p, ": run ", run,
-                  " long ", long, " vs ", want
+                echo leaf,
+                  " ", flags, " on ", s.escape, " at ", p, ": run ", run, " long ",
+                  long, " vs ", want
               check run == want
               check long == want
               inc compared
