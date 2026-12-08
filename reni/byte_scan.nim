@@ -1207,9 +1207,166 @@ type
       ## where every element stopped on an ASCII byte, its count or the
       ## subject's end is then the match ([leadChainAt]), and the machine's
       ## steps for it are these plus its length.
+    farStops*: uint16
+      ## Bit ``k`` set where a read refused at element ``k`` rules out every
+      ## start before where it stopped, not only those in the first run
+      ## ([chainFarStops]).
+    scanRuns*: bool
+      ## Whether [leadChainAt] reads with [runsScan]: every element takes one
+      ## or more bytes, any number of them ([chainRunsOnly]), and the search
+      ## has no region to pass refused starts with, which is faster: neither
+      ## a required byte's nor a caseless string's (``regionFold``).  Off
+      ## under a literal scan too, which steps one byte past every refusal
+      ## whatever the read returns ([runsScan]).
+
+func chainRunsOnly*(ch: LeadChainObj): bool =
+  ## Whether every element takes one or more bytes, any number of them, so
+  ## that each reads a whole run; the last may take one byte instead.
+  for j in 0 ..< ch.len:
+    if ch.elems[j].min != 1:
+      return false
+    if ch.elems[j].max >= 0 and not (j == ch.len - 1 and ch.elems[j].max == 1):
+      return false
+  true
+
+func chainFarStops*(ch: LeadChainObj): uint16 =
+  ## [LeadChainObj.farStops].  For a refusal at element ``k``, at ``q``,
+  ## each element from 0 to ``k`` must take one or more bytes, any number
+  ## of them: the refusal took none (a byte its set refuses), and every
+  ## element before took a whole run, ``R_1`` to ``R_(k-1)`` after the
+  ## first, as each set shares no byte with the next one's.  A start inside
+  ## the first run reads the rest of it and the same runs after it.  One
+  ## inside ``R_i`` meets ``R_i`` to ``R_(k-1)`` with elements 0 to
+  ## ``k - i - 1``, then ``q`` with element ``k - i``: an element whose set
+  ## is the run's reads it whole, as before; one that shares no byte with
+  ## it takes nothing and refuses the start there (the run is not empty).
+  ## Where every run up to the first such one is met by its own set, and
+  ## ``q``, if reached, by element ``k``'s, each start before ``q`` is
+  ## refused, so ``q`` is the next start worth trying.  Every byte read was
+  ## ASCII: a byte past it ends a run only where the next element takes
+  ## nothing.
+  ##
+  ## ``(?:\w+\s+){3,}`` on ``let x = 1``: refused at ``=``, element 4;
+  ## the start at ``x`` would be refused there too.
+  for k in 1 ..< ch.len:
+    var ok = true
+    for j in 0 .. k:
+      if ch.elems[j].min != 1 or ch.elems[j].max >= 0:
+        ok = false
+        break
+    var i = 1
+    while ok and i < k:
+      var j = 0
+      while true:
+        let a = ch.elems[j].accept
+        let b = ch.elems[i + j].accept
+        if a == b:
+          if i + j == k:
+            break # refused at ``q`` by element ``k``'s set
+        elif i + j < k and a * b == {}:
+          break # refused inside ``R_(i+j)``
+        else:
+          ok = false
+          break
+        inc j
+      inc i
+    if ok:
+      result = result or (1'u16 shl k)
 
 # Off: ``q`` stays below ``size`` where it reads, ``j`` below ``ch.len``.
 {.push checks: off.}
+
+proc runsRead(
+    data: ptr UncheckedArray[char], p, size: int, ch: LeadChain
+): int {.inline, raises: [].} =
+  ## [leadChainAt]'s read where every element is a run, or the last one
+  ## byte ([chainRunsOnly]): no counts, no widths to add up.  A refusal at
+  ## the first element refuses ``p`` alone; past it, the first run's end,
+  ## as [leadChainAt] answers with no fixed width before an unbounded
+  ## element, or where it stopped by ``ch.farStops``.
+  var q = p
+  var firstEnd = p
+  template refused(j: int) =
+    if q < size and uint8(data[q]) >= 0x80'u8:
+      return -1
+    if ((ch.farStops shr j) and 1) != 0:
+      return q
+    return firstEnd
+
+  let last = ch.len - 1
+  for j in 0 ..< last:
+    let accept = addr ch.elems[j].accept
+    let start = q
+    while q < size and uint8(data[q]) in accept[]:
+      inc q
+    if q == start:
+      refused(j)
+    if j == 0:
+      firstEnd = q
+  # Out of the loop, so that the runs before it test no width.
+  let accept = addr ch.elems[last].accept
+  if ch.elems[last].max < 0:
+    let start = q
+    while q < size and uint8(data[q]) in accept[]:
+      inc q
+    if q == start:
+      refused(last)
+  elif q < size and uint8(data[q]) in accept[]:
+    inc q
+  else:
+    refused(last)
+  # As [leadChainAt]: only an unbounded last element may have stopped on a
+  # byte past ASCII.
+  if ch.wholeSteps > 0 and
+      (ch.elems[ch.len - 1].max >= 0 or q >= size or uint8(data[q]) < 0x80'u8):
+    return -2 - q
+  -1
+
+const ChainGapScan = 16
+  ## Bytes [leadChainAt] looks through for the next start after a refusal
+  ## before it hands the gap to the search's own scans, which read a rare
+  ## lead byte faster.
+
+proc runsScan(
+    data: ptr UncheckedArray[char], p, size: int, ch: LeadChain
+): int {.noinline, raises: [].} =
+  ## [runsRead] at ``p``; where it refuses ``p``, on to the next start whose
+  ## byte the first element takes, read there too, and so on, so that a
+  ## run of refused starts costs the search one call, not a pass of its
+  ## loop each.  A refusal's result is then the first start not refused:
+  ## one the chain reads through (the search reads it again and goes on),
+  ## a byte past ASCII, or one ``ChainGapScan`` bytes past the last
+  ## refusal's.  Every start skipped in between was refused: by the chain,
+  ## or by a byte the first element does not take, ASCII, so each was a
+  ## character's start.
+  ##
+  ## Not where the search has a required byte's region ([LeadChainObj.scanRuns]):
+  ## reading every start up to the next region cost ``(\w+)\s*=\s*(\w+)``
+  ## +55% instructions, and bounded by the region's end,
+  ## ``[A-Za-z_][A-Za-z0-9_]*\s*=`` +6%.
+  result = runsRead(data, p, size, ch)
+  if result < 0:
+    return
+  let lead = addr ch.elems[0].accept
+  var s = p
+  while true:
+    # A refusal of the start alone leaves it on an ASCII byte, the one the
+    # first element refused.
+    var t =
+      if result == s:
+        s + 1
+      else:
+        result
+    let gapEnd = min(size, t + ChainGapScan)
+    while t < gapEnd and uint8(data[t]) < 0x80'u8 and uint8(data[t]) notin lead[]:
+      inc t
+    if t >= gapEnd or uint8(data[t]) >= 0x80'u8:
+      return t
+    let r = runsRead(data, t, size, ch)
+    if r < 0:
+      return t
+    s = t
+    result = r
 
 proc leadChainAt*(
     data: ptr UncheckedArray[char], p, size: int, ch: LeadChain
@@ -1231,6 +1388,10 @@ proc leadChainAt*(
   ## -2 less the end where ``ch.wholeSteps`` is set and every element
   ## stopped on an ASCII byte, its count or the subject's end: the bytes
   ## then decide the whole match, ``p`` to that end.
+  ##
+  ## Where ``ch.scanRuns``, [runsScan] answers, which may go on past ``p``.
+  if ch.scanRuns:
+    return runsScan(data, p, size, ch)
   var q = p
   var jump = p
   var fixed = 0 ## Bytes the elements before the first unbounded one take.
