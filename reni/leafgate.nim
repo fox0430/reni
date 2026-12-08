@@ -479,42 +479,48 @@ const ConcatAnswerAnchors = {
 
 proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
   ## Raise ``Node.concatAnswer`` on ``ast`` when it is a sequence every item
-  ## of which the matcher answers in place with no choice left, under
-  ## ``flags``: an anchor of ``ConcatAnswerAnchors``, a look-ahead whose
-  ## body is one leaf, a single-way leaf, or a greedy or possessive repeat
-  ## of one.  A greedy repeat leaves a choice, and a failure after one goes
-  ## back to the machine, which pays the run twice.  So after one only the
-  ## anchors whose failure still costs less than the machine's backtracking
-  ## alone: ``\b`` rarely fails at the end of a longest run (``\w+\b``),
-  ## and ``$``, ``\z``, ``\Z``, ``^`` and ``\A`` fail at most of them yet
-  ## are kept on purpose (``\w+$`` on a line of words: half main's time).
-  ## Not ``\B`` or ``\<``, which fail there on every run of word characters
-  ## and give back what the machine would not (``\w+\B`` 1.8x main), nor a
-  ## leaf, which fails often (``".*"``).
+  ## of which the matcher answers in place, under ``flags``: an anchor of
+  ## ``ConcatAnswerAnchors``, a look-ahead whose body is one leaf, a
+  ## single-way leaf, or a greedy, possessive or lazy repeat of one.  At most
+  ## one repeat leaves a choice: a greedy one, or a lazy one the machine
+  ## would scan ([lazyScanAdvance]: a next leaf, no fold).  After it come
+  ## only the items whose failure it can answer by handing a repetition
+  ## back or taking one more: single-way leaves and anchors.  Not ``\B`` or
+  ## ``\<``, which fail at the end of every run of word characters and give
+  ## back what the machine would not (``\w+\B`` 1.8x main).
   if ast == nil or ast.kind != nkConcat or ast.children.len < 2:
     return
   const Leaves = {nkString, nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}
-  var afterGreedy = false
+  let folds = (flags * {rfIgnoreCase, rfIgnoreCaseAscii}).card != 0
+  var afterChoice = false
   for child in ast.children.view:
     case child.kind
     of nkAnchor:
       if child.anchor notin ConcatAnswerAnchors or
-          afterGreedy and child.anchor in {akNotWordBoundary, akWordBegin}:
+          afterChoice and child.anchor in {akNotWordBoundary, akWordBegin}:
         return
     of nkLookaround:
-      if afterGreedy or child.lookKind notin {lkAhead, lkNegAhead} or
+      if afterChoice or child.lookKind notin {lkAhead, lkNegAhead} or
           child.lookBody == nil or child.lookBody.kind notin Leaves:
         return
     of Leaves:
-      if afterGreedy or not singleWayLeaf(child, flags):
+      if not singleWayLeaf(child, flags):
         return
     of nkQuantifier:
       let body {.cursor.} = child.quantBody
-      if afterGreedy or child.quantKind == qkLazy or body == nil or
-          body.kind notin Leaves or not singleWayLeaf(body, flags):
+      if afterChoice or body == nil or body.kind notin Leaves or
+          not singleWayLeaf(body, flags):
         return
-      if child.quantKind == qkGreedy:
-        afterGreedy = true
+      case child.quantKind
+      of qkGreedy:
+        afterChoice = true
+      of qkLazy:
+        let next {.cursor.} = child.quantNextLeaf
+        if folds or next == nil or not singleWayLeaf(next, flags):
+          return
+        afterChoice = true
+      of qkPossessive:
+        discard
     else:
       return
   ast.concatAnswer = true

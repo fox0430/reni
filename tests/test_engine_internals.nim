@@ -4168,10 +4168,11 @@ suite "a lead test past ASCII read from the leaf's memo":
 
 suite "a whole pattern that is a sequence the matcher answers in place":
   # ``matchNode`` answers a sequence ``markConcatAnswer`` raised
-  # ``concatAnswer`` on with ``concatAnswer`` and enters the machine only
-  # when a greedy repeat would have to give some back.  Both are run here
-  # from every start, and must agree on the answer, the end, the steps
-  # charged, the lead-run end, and where a step limit raises.
+  # ``concatAnswer`` on with ``concatAnswer`` alone: its one greedy or lazy
+  # choice gives back or takes one more in place, without the machine.
+  # ``concatAnswer`` and the machine are run here from every start, and
+  # must agree on the answer, the end, the steps charged, the lead-run end,
+  # and where a step limit raises.
   proc compare(
       pattern: string,
       flags: set[RegexFlag],
@@ -4257,32 +4258,114 @@ suite "a whole pattern that is a sequence the matcher answers in place":
       ("\\b[a-z]+\\b", {rfIgnoreCase}, false),
       ("(?=\xC3\x9F)\\w+", {rfIgnoreCase}, true),
       ("\\w+(?!x)", {}, false),
-      ("\".*\"", {}, false),
-      ("\".*?\"", {}, false),
+      ("\".*\"", {}, true),
+      ("\".*?\"", {}, true),
+      ("\".*\"x", {}, true),
+      ("\".*?\"\\b", {}, true),
+      ("\"[^\"]*?\"", {}, true),
+      ("\".+\"", {}, true),
+      ("a.{2,5}?b", {}, true),
+      ("a.{2,5}b", {}, true),
+      ("\\w+x", {}, true),
+      ("\\w*\\d", {}, true),
+      ("\\w+a\\b", {}, true),
+      ("\\d+?5", {}, true),
+      ("x.*?\\b\\w", {}, true),
+      (".+?$", {}, false),
+      ("\\w+?\\w", {}, true),
+      ("\\p{L}+?\\s", {}, true),
+      ("\".*?\"", {rfIgnoreCase}, false),
+      ("\".*?(?=\")", {}, false),
+      ("\\w+\\w+", {}, false),
+      ("\\w+?\\w+", {}, false),
       ("a\\Kb", {}, false),
       ("(\\w)+x", {}, false),
       ("\\w+(?<=a)", {}, false),
-      ("\\w{2}\\w", {}, false),
-      ("\\w+?\\s", {}, false),
+      ("\\w{2}\\w", {}, true),
+      ("\\w+?\\s", {}, true),
     ]
     const subjects = [
       "", "proc procs xproc", "foo(bar) x", "abc def\nghi", "a\nb",
       "\xC3\xA9t\xC3\xA9 x", "\xE4\xB8\xAD\xE6\x96\x87abc \xE4\xB8\xAD",
       "\xF0a\x80bc \xC3", "KkK\xE2\x84\xAA k", "a\r\nb\n\nc", "x12 x3a 1.5 .",
       "aaaaaaaaaa", "   \t x", "ab1 22 333 4444\n55555", "stra\xC3\x9Fe ssx", "abc_d(e",
-      "\xC2\xA0\xD9\xA3\xE2\x80\xA8x",
+      "\xC2\xA0\xD9\xA3\xE2\x80\xA8x", "say \"hi\" and \"\xC3\xA9t\xC3\xA9\" end",
+      "\"a\"b\"c\"\n\"d", "\"\"\"x", "a12b a1234567b axb\xC3\xA9b",
+      "x5 15 555 \xE4\xB8\xAD5", "\"\xE0\"x\"\x80\"",
     ]
     var bad = 0
     for (p, flags, takes) in cases:
       var took = false
       for s in subjects:
-        for limit in [DefaultStepLimit, 1, 2, 3, 5, 8, 13]:
+        for limit in [DefaultStepLimit, 1, 2, 3, 5, 8, 13, 21, 34]:
           if compare(p, flags, s, limit, bad):
             took = true
       if took != takes:
         echo p, " ", flags, ": takes the fast path: ", took
       check took == takes
     check bad == 0
+
+  test "a give-back reads the ends the run read":
+    # ``concatRepEnds`` reads a greedy run's ends again three ways: an
+    # ASCII byte by the body's set, a class's or type's character past
+    # ASCII through ``wideEnd`` (the same ``WideMemo``), any other position
+    # with ``leadLeafEnd``.  A release build trusts these to agree with
+    # what the run read: a repetition that does not match again would
+    # store -1 and read before the subject.  So ``wideEnd`` and
+    # ``pastAsciiEnd`` are held to ``leadLeafEnd`` at every byte past
+    # ASCII, stray and overlong ones included, the memo cold and then warm.
+    privateAccess(MatchContext)
+    const leaves = [
+      "\\p{L}", "\\P{L}", "\\p{Han}", "\\p{Lu}", "[^a]", "[^\"]", "[\xC3\xA9]",
+      "[\\x{80}-\\x{10FFFF}]", "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", ".",
+      "\\h", "\\X", "[[:alpha:]]", "[a-z\xC3\x80-\xC3\xBF]",
+    ]
+    const flagSets: seq[set[RegexFlag]] = @[
+      {}, {rfIgnoreCase}, {rfIgnoreCase, rfIgnoreCaseAscii}, {rfAsciiWord},
+      {rfAsciiDigit, rfAsciiSpace, rfAsciiPosix}, {rfMultiLine},
+    ]
+    const subjects = [
+      "\xF0a\x80bc \xC3", "\xC0\x80\xC1\xBF\xE0\x80\x80\xF0\x80\x80\x80",
+      "\xF5\xFF\xFE\xF8\x88\x80\x80\x80", "\xE4\xB8", "\xE4\xB8\xAD\xE6\x96\x87",
+      "\xC3\x9F\xE1\xBA\x9E\xE2\x84\xAA\xC5\xBF", "\xF0\x9F\x98\x80\xF0\x9F",
+      "\xED\xA0\x80\xED\xBF\xBF", "\xC2\xA0\xD9\xA3\xE2\x80\xA8\xEF\xBC\x91",
+      "\xC3\x89t\xC3\xA9\xCC\x81", "\x80\xBF\xC2",
+    ]
+    var compared, memoed = 0
+    for leaf in leaves:
+      for flags in flagSets:
+        var r = re(leaf & "+", flags)
+        doAssert r.ast.kind == nkQuantifier
+        let body = r.ast.quantBody
+        let ctx = newMatchContext(r.captureCount)
+        resetForRegex(ctx, "", addr r, DefaultStepLimit, DefaultMaxRecursionDepth)
+        if not isSingleWayLeaf(ctx, body):
+          continue
+        # Past ``WideMemoAfter`` asks the memo is made; the subjects run
+        # twice over so the warm pass reads answers the memo recorded.
+        for round in 0 .. WideMemoAfter.int + 2:
+          for s in subjects:
+            resetForRegex(ctx, s, addr r, DefaultStepLimit, DefaultMaxRecursionDepth)
+            let memo = wideMemoFor(ctx, body)
+            if memo != nil:
+              inc memoed
+            for p in 0 ..< s.len:
+              if s[p].uint8 < 0x80:
+                continue
+              ctx.pos = p
+              let want = leadLeafEnd(ctx, body)
+              let run = wideEnd(ctx, body, memo)
+              ctx.pos = p
+              let long = pastAsciiEnd(ctx, body)
+              if run != want or long != want:
+                echo leaf, " ", flags, " on ", s.escape, " at ", p, ": run ", run,
+                  " long ", long, " vs ", want
+              check run == want
+              check long == want
+              inc compared
+    check compared > 0
+    # Pins that the warm pass read through a memo at all.
+    check memoed > 0
 
   test "matchNode takes the fast path for the bench's sequences":
     privateAccess(MatchContext)

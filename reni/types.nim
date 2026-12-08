@@ -394,9 +394,11 @@ type
       concatAnswer*: bool
         ## Raised by ``markConcatAnswer`` on a whole pattern the matcher
         ## answers item by item without the machine: anchors, leaf
-        ## look-aheads, single-way leaves and greedy or possessive repeats
-        ## of them, nothing but anchors after a greedy repeat (and not ``\B``
-        ## or ``\<`` there).  Derived under
+        ## look-aheads, single-way leaves and greedy, possessive or lazy
+        ## repeats of them.  At most one repeat leaves a choice, greedy or
+        ## lazy, and only single-way leaves and anchors come after it (not
+        ## ``\B`` or ``\<``); ``concatAnswer`` gives back or takes one more
+        ## itself, never handing over to the machine.  Derived under
         ## ``Regex.flags``, which every attempt starts from.
     of nkAlternation:
       alternatives*: seq[Node]
