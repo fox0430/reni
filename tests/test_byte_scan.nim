@@ -1917,6 +1917,11 @@ suite "a lead chain":
 
   test "leadChainAt reads the bytes from a start":
     let ch = re("[a-z]+[0-9]+[a-z]").leadChain
+    # The one read.  The search reads this chain so only under its required
+    # set's region, which needs the block scan ([setRegionScan]); under
+    # ``-d:reniNoBlockScan`` it has none and [runsScan] goes on past refused
+    # starts, as tested below.
+    ch.scanRuns = false
     proc at(s: string, p = 0): int =
       leadChainAt(bytesOf(s), p, s.len, ch)
 
@@ -1992,6 +1997,14 @@ suite "a lead chain":
     check at("a( \xC3\xA9 b c d ") == 3 # a byte past ASCII
     check at("a(" & "(".repeat(30) & "b c d ") == 2 + 15 # the gap left to the search
     check at("a b c ") == -1
+    # The chain the test above reads once, as a search without a region reads
+    # it: on past every start whose byte [a-z] refuses.
+    let runs = re("[a-z]+[0-9]+[a-z]").leadChain
+    runs.scanRuns = true
+    check leadChainAt(bytesOf("abc d"), 0, 5, runs) == 5 # d is refused too
+    check leadChainAt(bytesOf("ab12"), 0, 4, runs) == 4 # 1 and 2 by [a-z]
+    check leadChainAt(bytesOf("1ab"), 0, 3, runs) == 3
+    check leadChainAt(bytesOf("ab1c"), 0, 4, runs) == -2 - 4
     # Under a region, or with an element that is not a run: one read.
     check leadChainAt(bytesOf("a( b c=1"), 0, 8, re("[a-z]+ +[a-z]+=+").leadChain) == 1
     check leadChainAt(bytesOf("a( b c 1"), 0, 8, re("[a-z]+ +[a-z]+ ").leadChain) == 1
