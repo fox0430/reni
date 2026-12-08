@@ -1283,10 +1283,46 @@ type
     ## most one way -- which lets a greedy repeat scan forward, one int a
     ## repetition -- and which ASCII bytes a run of it consumes.  Neither asks
     ## about the position, so both are derived once per pattern; a reader whose
-    ## flags have left ``Regex.flags`` answers the long way instead.
+    ## flags have left ``Regex.flags`` answers the long way instead.  It also
+    ## carries the leaf's [WideMemo], which matching fills lazily: unlike the
+    ## rest, the gate is written after the pattern compiled.
     accept*: set[uint8] ## Bytes a run consumes, meaningful while ``runnable``.
     singleWay*: bool
     runnable*: bool
+    wide*: WideMemo
+      ## The leaf's answers on characters past ASCII, or ``nil`` until
+      ## ``wideAsked`` reaches ``WideMemoAfter``; see [WideMemo].  Written
+      ## while matching; a copy of the ``Regex`` shares the memo only if it
+      ## was made before the copy, since the gates are a value ``seq``.
+    wideAsked*: int32
+      ## Runs and lead tests that met a character past ASCII before ``wide``
+      ## was made.
+    pad: array[12, byte]
+      ## Up to 64 bytes, so a gate's address is a shift of its index: at 48
+      ## (34 before ``wide``) gcc multiplies, one more instruction in every
+      ## gate read in ``runMachine`` and ``soleRunAnswer`` (+0.07..+0.24%
+      ## ``Ir`` on bench items that never meet a character past ASCII).
+
+  WideRow* = object
+    ## Sixty-four code points of a [WideMemo], bit ``c and 63`` for ``c``.
+    known*: uint64 ## Set once the leaf has answered on the code point.
+    held*: uint64 ## Set when that answer took the character.
+
+  WideMemo* = ref WideMemoObj
+
+  WideMemoObj* = object
+    ## What a single-way class or type answered on a character of two or
+    ## three bytes, by its code point (U+0080..U+FFFF), filled in as a run
+    ## meets them.  The answer on such a character depends on its code point
+    ## and the flags alone -- not its length, not the position -- so it is
+    ## read back under the flags the [LeafGate] was derived for, which is
+    ## when the gate is read at all.  A page, 4096 code points, is allocated
+    ## the first time a run meets one of them: a search over a short subject
+    ## pays for the pages it touches, not the whole range, and none is made
+    ## before ``WideMemoAfter`` asks: a fresh pattern searching one short line
+    ## would spend more on the pages than it saves.  Matching fills it in,
+    ## which a [Regex] used by the thread that built it alone permits.
+    pages*: array[16, seq[WideRow]]
 
   ClassFold* = object
     ## What a class answers under ``(?i)`` without reading the subject,
@@ -1310,9 +1346,11 @@ type
     ## A compiled pattern, built by ``re``.  It belongs to the thread that
     ## built it: no other thread may use it, not even only to search with it
     ## and not even after that thread is done with it.  Matching touches the
-    ## reference counts of its tree, and under ``--mm:refc`` the tree lives
-    ## on the building thread's heap.  A thread that searches compiles its
-    ## own.
+    ## reference counts of its tree, fills the leaves' [WideMemo]s, and under
+    ## ``--mm:refc`` the tree lives on the building thread's heap.  A copy
+    ## (``var b = a``) is not independent: it shares the tree and the memos
+    ## made before the copy, so it stays on the same thread too.  A thread that searches compiles
+    ## its own.
     pattern: string
     ast: Node
     nodes: seq[Node]
@@ -1322,7 +1360,8 @@ type
       ## by ``initRegex``, so a ``Regex`` cannot exist with the two out of step.
     leafGates: seq[LeafGate]
       ## One entry per ``NodeId``, derived under ``flags`` when the pattern
-      ## compiled; see [LeafGate].  Empty on a ``Regex`` assembled without it,
+      ## compiled, apart from the [WideMemo] each one gains while matching;
+      ## see [LeafGate].  Empty on a ``Regex`` assembled without it,
       ## which only costs the matcher the derivation it does anyway.
     emptyStatus: seq[uint32]
       ## By the [NodeId] of a repeat's *body*, which its continuation frame
@@ -1637,6 +1676,12 @@ proc flags*(r: Regex): RegexFlags {.inline.} =
   ## a ``Regex`` whose flags were changed afterwards would report one thing and
   ## match under another.  Compile a second ``Regex`` instead.
   r.flags
+
+when sizeof(pointer) == 8:
+  # ``LeafGate.pad``'s reason: a gate a shift of its index from the table.
+  static:
+    doAssert sizeof(LeafGate) == 64,
+      "LeafGate is " & $sizeof(LeafGate) & " bytes, expected 64; see its pad"
 
 proc nodes*(r: Regex): lent seq[Node] {.inline.} =
   ## **Internal API.** The node table [NodeId]s index; see ``Regex.nodes``.

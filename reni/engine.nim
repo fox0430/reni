@@ -2284,6 +2284,8 @@ const LeadLeafCapacity = 256'i32
   ## Counter ceiling: both counters halve here, keeping the recent ratio
   ## without reaching the int32 limit.
 
+proc leadWideEnd(ctx: MatchContext, node: Node): int {.gcsafe, noinline.}
+
 proc leadLeafEnd(ctx: MatchContext, node: Node): int {.inline.} =
   ## End offset of the leaf matched at ``ctx.pos``, or -1. One character test,
   ## no writes. ``nkString`` tests the whole run; only the lazy scan reaches it.
@@ -2304,8 +2306,35 @@ proc leadLeafEnd(ctx: MatchContext, node: Node): int {.inline.} =
     raiseAssert "leadLeaf is not a leaf kind"
 
 proc leadLeafMatches(ctx: MatchContext, node: Node): bool {.inline.} =
-  ## Whether the leaf matches at ``ctx.pos``.
-  leadLeafEnd(ctx, node) >= 0
+  ## Whether the leaf matches at ``ctx.pos``: [leadLeafEnd], but a class at a
+  ## byte past ASCII asks its [WideMemo] ([leadWideEnd]).  For the search's
+  ## lead leaf; the lazy scan calls [leadLeafEnd] itself, as the class arm in
+  ## its case cost ``".*?"`` +1.2% ``Ir``.  The same arms as [leadLeafEnd]'s,
+  ## the class split out: a test in front of a call to it instead cost
+  ## ``\w++\s`` and ``(?:\w+\s+){3,}`` +1.1..+1.3%.  A debug build checks
+  ## each answer against [leadLeafEnd]'s, so the two cannot drift apart.
+  let e =
+    case node.kind
+    of nkLiteral, nkEscapedLiteral:
+      when not defined(release):
+        doAssert isSingleWayLeaf(ctx, node), "a lead leaf with a second way"
+      leafVariantAdvance(ctx, node, 0)
+    of nkCharClass:
+      when not defined(release):
+        doAssert isSingleWayLeaf(ctx, node), "a lead leaf with a second way"
+      if ctx.pos < ctx.subjectEnd and ctx.subject[ctx.pos].uint8 >= 0xC0'u8:
+        leadWideEnd(ctx, node)
+      else:
+        classAdvance(ctx, node, 0)
+    of nkCharType:
+      charTypeAdvance(ctx, node.charType)
+    of nkString:
+      stringAdvance(ctx, node)
+    else:
+      raiseAssert "leadLeaf is not a leaf kind"
+  when not defined(release):
+    doAssert e == leadLeafEnd(ctx, node), "leadLeafMatches left leadLeafEnd"
+  e >= 0
 
 proc leadRepeatHolds(ctx: MatchContext, node: Node): bool {.inline.} =
   ## Whether the leaf at ``ctx.pos`` is followed by the same bytes
@@ -2326,7 +2355,7 @@ proc lazyScanAdvance(
   ## on a false. One scan suffices since a single-way body has no second way
   ## per repetition.
   while true:
-    if ctx.pos < ctx.subjectEnd and leadLeafMatches(ctx, nextLeaf):
+    if ctx.pos < ctx.subjectEnd and leadLeafEnd(ctx, nextLeaf) >= 0:
       return true
     if maxRep >= 0 and count >= maxRep:
       return false
@@ -5726,6 +5755,109 @@ template leafAnswer(ctx: MatchContext, node: Node): bool =
       ctx.pos = e
     e >= 0
 
+template pastAsciiEnd(ctx: MatchContext, body: Node): int =
+  ## The end of a single-way class or type ``body`` at a byte past ASCII at
+  ## ``ctx.pos``, or -1, as ``leafAnswer`` finds it without its dispatch.
+  if body.kind == nkCharClass:
+    if body.solePropOk:
+      solePropCharEnd(ctx, body)
+    else:
+      classAdvance(ctx, body, 0)
+  else:
+    charTypeAdvance(ctx, body.charType)
+
+proc allocWidePage(page: var seq[WideRow]) {.noinline.} =
+  ## A [WideMemo] page, its 64 rows unanswered.  Out of line: a run meets a
+  ## page's first character once.
+  page = newSeq[WideRow](64)
+
+const WideMemoAfter = 32'i32
+  ## Runs and lead tests past ASCII a leaf answers the long way before its
+  ## [WideMemo] is made.  Compiling a pattern and searching one line of
+  ## about 30 characters of CJK text cost +8.8% ``Ir`` with the memo made at
+  ## once (its pages); a long subject is past this within its first lines.
+
+proc wideMemoFor(ctx: MatchContext, body: Node): ptr WideMemoObj =
+  ## ``body``'s [WideMemo], or ``nil``: before ``WideMemoAfter`` asks, where
+  ## its gate is not to be read (flags off the bound ones), or where its
+  ## answer on a character does not follow from the code point (``\X``
+  ## reads a cluster).  Borrowed from the gate, which holds it as long as the
+  ## bound pattern lives: as a ``ref`` the result cost a reference count each
+  ## way per run.
+  if ctx.gates == nil or ctx.flags != ctx.boundFlags or
+      (body.kind == nkCharType and body.charType == ctGraphemeCluster):
+    return nil
+  let gate = ctx.gateAt(body.id)
+  if gate.wide == nil:
+    if gate.wideAsked < WideMemoAfter:
+      inc gate.wideAsked
+      return nil
+    gate.wide = WideMemo()
+  cast[ptr WideMemoObj](gate.wide)
+
+template wideEnd(ctx: MatchContext, body: Node, memo: ptr WideMemoObj): int =
+  ## [pastAsciiEnd] at ``ctx.pos``, before ``ctx.subjectEnd``, read from
+  ## ``memo`` for a character of two or three bytes whose code point it has
+  ## met, and recorded there the first time; a character of four bytes, a
+  ## stray byte and an overlong form below U+0080 go the long way every
+  ## time, as does everything when ``memo`` is ``nil``.  One expansion of
+  ## [pastAsciiEnd]: with one for the memo's first answer and another for
+  ## the rest, gcc stopped putting [solePropCharEnd] in line.
+  var n = -2 # -2: not answered yet
+  var row: ptr WideRow = nil
+  var bit = 0'u64
+  let p = ctx.pos
+  let b0 = ctx.subject[p].uint8
+  if memo != nil and b0 >= 0xC0'u8 and b0 < 0xF0'u8:
+    # Decoded as ``decodeAt`` does, continuation bytes unchecked; the long
+    # way gives the same character the same answer.
+    let w = if b0 < 0xE0'u8: 2 else: 3
+    if p + w <= ctx.subjectEnd:
+      let code =
+        if w == 2:
+          (int(b0 and 0x1F'u8) shl 6) or int(ctx.subject[p + 1].uint8 and 0x3F'u8)
+        else:
+          (int(b0 and 0x0F'u8) shl 12) or
+            (int(ctx.subject[p + 1].uint8 and 0x3F'u8) shl 6) or
+            int(ctx.subject[p + 2].uint8 and 0x3F'u8)
+      if code >= 0x80:
+        let page = addr memo.pages[code shr 12]
+        if page[].len == 0:
+          allocWidePage(page[])
+        row = addr page[][(code shr 6) and 63]
+        bit = 1'u64 shl (code and 63)
+        if (row.known and bit) != 0:
+          n =
+            if (row.held and bit) != 0:
+              p + w
+            else:
+              -1
+          when not defined(release):
+            doAssert n == pastAsciiEnd(ctx, body),
+              "a WideMemo answer the leaf no longer gives"
+  if n == -2:
+    n = pastAsciiEnd(ctx, body)
+    if row != nil:
+      when not defined(release):
+        doAssert n < 0 or n == p + encLen(b0),
+          "a character past ASCII of another length"
+      row.known = row.known or bit
+      if n >= 0:
+        row.held = row.held or bit
+  n
+
+proc leadWideEnd(ctx: MatchContext, node: Node): int {.gcsafe, noinline.} =
+  ## [leadLeafEnd] of a class at a byte 0xC0 or above, stray leads
+  ## (0xF5..0xFF, one byte to ``encLen``) included: those, like four-byte
+  ## characters, answer the long way.  Through ``node``'s [WideMemo]
+  ## ([wideEnd]), the one a run of it fills: the search tests a lead leaf at
+  ## every start, the run tests it again.
+  ## Out of line: the starts at an ASCII byte do not pay for it.  The memo
+  ## bound first: [wideEnd] reads its argument twice, and the call passed
+  ## in its place cost ``\p{Han}+`` +8.8% ``Ir``.
+  let memo = wideMemoFor(ctx, node)
+  wideEnd(ctx, node, memo)
+
 proc runPastAscii(
     ctx: MatchContext, body: Node, accept: set[uint8], qmax: int, count0: int
 ): int {.noinline.} =
@@ -5740,7 +5872,9 @@ proc runPastAscii(
   ## ``Ir``.  A single-way class has the plain way alone (``classFoldsApply``
   ## does not hold), and the only kinds a byte set decides are classes and
   ## types.
+  ## Characters past ASCII through ``body``'s [WideMemo] ([wideEnd]).
   var count = count0
+  let memo = wideMemoFor(ctx, body)
   while true:
     # Characters past ASCII, back to a run at an ASCII byte; the end and
     # ``qmax`` are the run's to find.
@@ -5748,14 +5882,7 @@ proc runPastAscii(
       inc ctx.steps
       if ctx.steps > ctx.stepLimit:
         raise newException(RegexLimitError, "match step limit exceeded")
-      let n =
-        if body.kind == nkCharClass:
-          if body.solePropOk:
-            solePropCharEnd(ctx, body)
-          else:
-            classAdvance(ctx, body, 0)
-        else:
-          charTypeAdvance(ctx, body.charType)
+      let n = wideEnd(ctx, body, memo)
       if n < 0:
         return -count - 1
       ctx.pos = n

@@ -3977,6 +3977,195 @@ suite "a whole pattern that is one greedy run of a leaf":
       # The control: the machine does leave the mark on the same match.
       check peak(r, viaMatchNode = false) > 0
 
+proc memoAtFirstAsk(r: var Regex) =
+  ## Makes every leaf's [WideMemo] at its first character past ASCII, so the
+  ## memo tests read memos whatever ``WideMemoAfter`` is tuned to.
+  var gates = r.leafGates
+  for g in gates.mitems:
+    g.wideAsked = WideMemoAfter
+  r.setLeafGates(gates)
+
+suite "a run past ASCII read from the leaf's memo":
+  # ``runPastAscii`` answers a character of two or three bytes from the
+  # leaf's ``WideMemo`` once a run has met its code point.  One ``Regex`` per
+  # pattern runs over every subject twice, so a later subject, and the whole
+  # second round, read answers an earlier one recorded; each start must agree
+  # with the machine, which never reads the memo.
+  test "the memo's answers agree with the machine's":
+    privateAccess(MatchContext)
+    const patterns: seq[(string, set[RegexFlag])] = @[
+      ("\\w+", {}),
+      ("\\W+", {}),
+      ("\\w{2,3}", {}),
+      ("\\p{L}+", {}),
+      ("\\P{L}+", {}),
+      ("\\p{Han}+", {}),
+      ("\\p{Alpha}+", {}),
+      ("[[:alpha:]]+", {}),
+      ("[^a-z]+", {}),
+      ("[\\p{L}\\d]+", {}),
+      ("[\xCE\xB1-\xCF\x89]+", {}),
+      # Recorded under the flags the gate was derived for.  Under (?i) a
+      # bracket class is not single-way and a property runs on no byte set;
+      # ``\w`` is both.
+      ("\\w+", {rfIgnoreCase}),
+      ("[^\xE3\x81\x82]+", {}),
+      (".+", {}),
+      ("\\S+", {}),
+      ("\\s+", {}),
+      ("\\d+", {}),
+      ("\\R+", {}),
+    ]
+    const subjects = [
+      "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9Eabc\xE3\x82\xAB\xE3\x80\x81\xE3\x80\x82\xE6\xBC\xA2",
+      "\xCE\xB1\xCE\xB2 \xCF\x89\xCE\xA9 \xC3\xA9\xC3\x89\xC2\xB2\xC2\xB3",
+      # An overlong three-byte alpha and the two-byte one: one code point.
+      "\xE0\x8E\xB1\xCE\xB1\xE0\x8E\xB1a",
+      # Overlong forms below U+0080, which never reach the memo.
+      "\xC1\x81\xE0\x81\x81\xC0\xA0a",
+      # Continuation bytes ``decodeAt`` does not check, then the real U+4042.
+      "\xE4\x41\x42\xE4\x81\x82x",
+      # Four bytes, stray bytes, a character the end cuts.
+      "\xF0\x9F\x98\x80\xF0\xA0\x80\x80\xE4\xB8\xAD\x80\xBF\xF8\xE4\xB8\xAD\xE4\xB8",
+      "\xC2\x85\xE2\x80\xA8\r\n\xE3\x80\x80\xC2\xA0x",
+      "\xEF\xBC\x91\xEF\xBC\x92\xD9\xA3 12",
+    ]
+    var bad = 0
+    var memoed = 0
+    for (p, flags) in patterns:
+      var r = re(p, flags)
+      memoAtFirstAsk(r)
+      let node = r.ast
+      doAssert node.kind == nkQuantifier and node.quantKind == qkGreedy, p
+      let ctx = newMatchContext(r.captureCount)
+      for round in 0 .. 1:
+        for s in subjects:
+          for start in 0 .. s.len:
+            var answers: array[2, (bool, int, int, int)]
+            for side in 0 .. 1:
+              resetForRegex(ctx, s, addr r, DefaultStepLimit, DefaultMaxRecursionDepth)
+              resetForPosition(ctx, start, start)
+              ctx.steps = 0
+              let found =
+                if side == 0:
+                  soleRunAnswer(ctx, node)
+                else:
+                  matchWithCont(ctx, node, TrueCont)
+              answers[side] = (found, ctx.pos, ctx.steps, ctx.leadRunEnd)
+            let skipEnd = answers[0][3]
+            if not answers[0][0] and answers[1][3] < 0 and skipEnd >= 0:
+              # A failed sole run lets the search jump to its end, which the
+              # machine never offers: every start the jump passes over must
+              # fail on the machine too.
+              var q =
+                if start < s.len:
+                  start + encLen(s[start].uint8)
+                else:
+                  skipEnd
+              while q < skipEnd and q <= s.len:
+                resetForRegex(
+                  ctx, s, addr r, DefaultStepLimit, DefaultMaxRecursionDepth
+                )
+                resetForPosition(ctx, q, q)
+                if matchWithCont(ctx, node, TrueCont):
+                  inc bad
+                  echo p,
+                    " on ", s.escape, " from ", start, ": jumps to ", skipEnd,
+                    " past a match from ", q
+                q += (if q < s.len: encLen(s[q].uint8) else: 1)
+              answers[0][3] = -1
+            if answers[0] != answers[1]:
+              inc bad
+              echo p,
+                " ",
+                flags,
+                " on ",
+                s.escape,
+                " from ",
+                start,
+                ": ",
+                answers[0],
+                " vs ",
+                answers[1]
+      resetForRegex(ctx, "", addr r, DefaultStepLimit, DefaultMaxRecursionDepth)
+      let gate = ctx.gateAt(node.quantBody.id)
+      if gate.wide != nil:
+        inc memoed
+      elif ctx.isSingleWayLeaf(node.quantBody) and gate.runnable:
+        # A body a byte set runs meets characters past ASCII here.
+        echo "no memo: ", p, " ", flags
+        inc bad
+    check bad == 0
+    # Pins that the memo is read at all: every pattern but ``\R+``, which
+    # reads ``\r\n`` as one character and so runs on no byte set.
+    check memoed == patterns.len - 1
+
+suite "a lead test past ASCII read from the leaf's memo":
+  # The search tests a class lead leaf at a byte past ASCII through its
+  # ``WideMemo`` (``leadLeafMatches`` -> ``leadWideEnd``), the one a run of
+  # the leaf fills.  One ``Regex`` per pattern scans every subject twice, so
+  # later starts read answers earlier ones recorded; its matches must equal
+  # those of a copy without leaf gates, whose lead test reads no memo.
+  test "the lead test's memo answers agree with a gate-less copy":
+    const patterns = [
+      "\\p{Han}\\p{Hiragana}", "[^\\s\\w]\\w", "\\p{L}\\d",
+      "[\\p{Han}\\p{Katakana}]\\p{Hiragana}", "[^a-z]\\d", "[[:alpha:]]\\p{Han}",
+      "\\p{Han}+\\p{Hiragana}", "[^\\x00-\\x7F]\\d",
+    ]
+    # Han, hiragana, katakana and CJK punctuation, many characters for the
+    # lead test to read.
+    let cjk =
+      (
+        "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x81\xAE\xE3\x83\x86\xE3\x82\xAD" &
+        "\xE3\x82\xB9\xE3\x83\x88\xE3\x80\x81\xE6\xBC\xA2\xE5\xAD\x97\xE3\x81\xA8" &
+        "\xE3\x82\xAB\xE3\x82\xBF\xE3\x82\xAB\xE3\x83\x8A\xE3\x80\x82"
+      ).repeat(4) & "abc 12 \xCE\xB1\xCE\xB2 \xCF\x89\xCE\xA9 \xC3\xA9"
+    let subjects = [
+      cjk,
+      "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9Eabc\xE3\x82\xAB\xE3\x80\x81\xE3\x80\x82\xE6\xBC\xA21",
+      "\xCE\xB1\xCE\xB2 \xCF\x89\xCE\xA9 \xC3\xA9\xC3\x89\xC2\xB2\xC2\xB3",
+      # An overlong three-byte alpha and the two-byte one: one code point.
+      "\xE0\x8E\xB1\xCE\xB1\xE0\x8E\xB1a",
+      # Overlong forms below U+0080, which never reach the memo.
+      "\xC1\x81\xE0\x81\x81\xC0\xA0a",
+      # Continuation bytes ``decodeAt`` does not check, then the real U+4042.
+      "\xE4\x41\x42\xE4\x81\x82x",
+      # Four bytes, stray bytes, a character the end cuts.
+      "\xF0\x9F\x98\x80\xF0\xA0\x80\x80\xE4\xB8\xAD\x80\xBF\xF8\xE4\xB8\xAD\xE4\xB8",
+      "\xEF\xBC\x91\xEF\xBC\x92\xD9\xA3 12",
+    ]
+    proc spans(subject: string, r: Regex): seq[Span] =
+      for m in findAll(subject, r):
+        result.add m.matchSpan
+
+    var bad = 0
+    var memoed = 0
+    for p in patterns:
+      var on = re(p)
+      memoAtFirstAsk(on)
+      let lead = on.leadLeaf
+      doAssert lead != nil and lead.kind == nkCharClass, p
+      var off = on
+      off.setLeafGates(@[])
+      for round in 0 .. 1:
+        for s in subjects:
+          let (a, b) = (spans(s, on), spans(s, off))
+          if a != b:
+            inc bad
+            echo p, " on ", s.escape, " round ", round, ": ", a, " vs ", b
+      let gate = on.leafGates[int(lead.id)]
+      var paged = false
+      if gate.wide != nil:
+        for page in gate.wide.pages:
+          paged = paged or page.len > 0
+      if paged:
+        inc memoed
+      else:
+        echo "no memo: ", p
+    check bad == 0
+    # Pins that the lead test reads the memo at all.
+    check memoed == patterns.len
+
 suite "a whole pattern that is a sequence the matcher answers in place":
   # ``matchNode`` answers a sequence ``markConcatAnswer`` raised
   # ``concatAnswer`` on with ``concatAnswer`` and enters the machine only

@@ -303,6 +303,9 @@ A `Regex` and a `MatchContext` belong to the thread that built them. A
 thread that searches compiles its own `Regex` and uses its own
 `MatchContext`; it must not use another thread's, not even only to search
 with it, and not even after the other thread is done with it.
+A copy of a `Regex` (`var b = a`) shares its tree, and any memos searching
+made before the copy, so handing a copy to another thread is the same as
+handing it the original.
 
 ```nim
 import std/typedthreads

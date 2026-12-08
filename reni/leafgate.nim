@@ -91,9 +91,10 @@ proc buildLeafGates*(nodes: seq[Node], flags: RegexFlags): seq[LeafGate] =
     let node {.cursor.} = nodes[i]
     if not gateWorthy(node):
       continue
-    var gate = LeafGate(singleWay: singleWayLeaf(node, flags))
-    gate.runnable = leafRunAccepts(node, flags, gate.accept)
-    result[i] = gate
+    # In place: a ``LeafGate`` holds a ``ref``, so moving one in from a local
+    # costs a destroy check and a reset each.
+    result[i].singleWay = singleWayLeaf(node, flags)
+    result[i].runnable = leafRunAccepts(node, flags, result[i].accept)
 
 proc foldSourceMask(node: Node, flags: RegexFlags): uint32 =
   ## Bit ``i`` set for each source ``MultiCharFolds[i]`` class ``node``
