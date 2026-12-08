@@ -6859,7 +6859,10 @@ template searchScan(foldRegion: static bool) {.dirty.} =
         if not prefiltered and regex.leadChain != nil and startPos < subject.len:
           # Refused by the bytes alone; past the first run's end where the
           # chain says no start inside it can match either, as a failed
-          # attempt's ``leadRunEnd``.
+          # attempt's ``leadRunEnd``.  Under ``scanRuns`` that may be many
+          # runs or refused starts on ([chainFarStops], [runsScan]), up to
+          # the subject's end: per-start state here sees none of them, and
+          # the off switch below counts the whole jump as one refusal.
           let next =
             leadChainAt(scanData(subject), startPos, subject.len, regex.leadChain)
           if next >= 0:

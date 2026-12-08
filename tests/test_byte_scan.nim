@@ -1917,6 +1917,11 @@ suite "a lead chain":
 
   test "leadChainAt reads the bytes from a start":
     let ch = re("[a-z]+[0-9]+[a-z]").leadChain
+    # The one read.  The search reads this chain so only under its required
+    # set's region, which needs the block scan ([setRegionScan]); under
+    # ``-d:reniNoBlockScan`` it has none and [runsScan] goes on past refused
+    # starts, as tested below.
+    ch.scanRuns = false
     proc at(s: string, p = 0): int =
       leadChainAt(bytesOf(s), p, s.len, ch)
 
@@ -1946,13 +1951,72 @@ suite "a lead chain":
     # Not past a fixed part after it: from 1, \w* takes "ab" and - holds.
     check leadChainAt(bytesOf("-ab-c="), 0, 6, re("\\w*-\\w+=").leadChain) == 0
 
+  test "which chains are runs only, and where a refusal stops":
+    proc stops(pattern: string): string =
+      let ch = re(pattern).leadChain
+      if ch == nil:
+        return "nil"
+      for k in 0 ..< ch.len:
+        result.add(if ((ch.farStops shr k) and 1) != 0: '1' else: '.')
+
+    check re("(?:\\w+\\s+){3,}").leadChain.scanRuns
+    # A required byte's region passes refused starts faster.
+    check chainRunsOnly(re("[a-z]+=+[0-9]+").leadChain[])
+    check not re("[a-z]+=+[0-9]+").leadChain.scanRuns
+    check stops("(?:\\w+\\s+){3,}") == ".11111"
+    check stops("[a-z]+[0-9]+[a-z]+") == ".11"
+    # [a-f] shares bytes with [a-z] and is not it: from c, cd-ee= matches.
+    check stops("[a-z]+-+[a-f]+=+") == ".11."
+    check runsRead(bytesOf("ab-cd-ee="), 0, 9, re("[a-z]+-+[a-f]+=+").leadChain) == 2
+    # From a start in the second [a-z] run, [0-9] meets the run of [-.] and
+    # refuses it there; but a refusal at [-.] itself meets [0-9] at ``q``,
+    # which may take it: a1b2.. reads on from b.
+    check stops("[a-z]+[0-9]+[a-z]+[-.]+[0-9]+[=:]+") == ".11.11"
+    # [0-9] meets the run of [0-5], which it may read differently.
+    check stops("[a-z]+[0-9]+[a-z]+[0-5]+[.:]+") == ".11.."
+    check runsRead(
+      bytesOf("a7b3c9.:"), 0, 8, re("[a-z]+[0-9]+[a-z]+[0-5]+[.:]+").leadChain
+    ) == 1
+    # Runs only: every element takes one or more bytes, any number, but the
+    # last, which may take one.  ``x`` and \\d{2,4} are bounded; \\s in the
+    # middle takes one byte.
+    check not chainRunsOnly(re("x\\d{2,4}y").leadChain[])
+    check chainRunsOnly(re("\\w++\\s").leadChain[]) # a last element of one byte
+    check not chainRunsOnly(re("\\w+\\s\\d+").leadChain[])
+    # [a-z] here takes one byte, so a refusal at it stops no further than
+    # the first run.
+    check stops("[a-z]+[0-9]+[a-z]") == ".1."
+
+  test "leadChainAt goes on past refused starts":
+    let ch = re("(?:\\w+\\s+){3,}").leadChain
+    proc at(s: string, p = 0): int =
+      leadChainAt(bytesOf(s), p, s.len, ch)
+
+    check at("let x = foo(1)") == 14 # every start refused, to the end
+    check at("a( b c d ") == 3 # the first start the chain reads through
+    check at("a( \xC3\xA9 b c d ") == 3 # a byte past ASCII
+    check at("a(" & "(".repeat(30) & "b c d ") == 2 + 15 # the gap left to the search
+    check at("a b c ") == -1
+    # The chain the test above reads once, as a search without a region reads
+    # it: on past every start whose byte [a-z] refuses.
+    let runs = re("[a-z]+[0-9]+[a-z]").leadChain
+    runs.scanRuns = true
+    check leadChainAt(bytesOf("abc d"), 0, 5, runs) == 5 # d is refused too
+    check leadChainAt(bytesOf("ab12"), 0, 4, runs) == 4 # 1 and 2 by [a-z]
+    check leadChainAt(bytesOf("1ab"), 0, 3, runs) == 3
+    check leadChainAt(bytesOf("ab1c"), 0, 4, runs) == -2 - 4
+    # Under a region, or with an element that is not a run: one read.
+    check leadChainAt(bytesOf("a( b c=1"), 0, 8, re("[a-z]+ +[a-z]+=+").leadChain) == 1
+    check leadChainAt(bytesOf("a( b c 1"), 0, 8, re("[a-z]+ +[a-z]+ ").leadChain) == 1
+
   test "agree with entering the matcher at every start":
     var r = initRand(20261206)
     const
       atoms = [
         "[a-z]", "[0-9]", "\\d", "\\w", "\\s", "[ \\t]", "=", "x", "-", "[^a-z]",
         "[a-zé]", "\\h", "[[:alpha:]]", "\\p{L}", "(?:ab)", "(\\d)", "\\b", "(?=\\d)",
-        "(?<=a)", "(?i:k)", "ss", "(?:x|y)", "\\K", "$", ".", "\\1",
+        "(?<=a)", "(?i:k)", "ss", "(?:x|y)", "\\K", "$", ".", "\\1", "(?:\\w+\\s+)",
+        "(?:[a-z]+-+)", "(?:\\d+[a-z]+)",
       ]
       quants = ["", "", "+", "+", "*", "?", "{2}", "{1,3}", "+?", "++", "{2,}"]
       pieces = [
@@ -1994,6 +2058,52 @@ suite "a lead chain":
         let ctx = newMatchContext()
         check spansOf(ctx, s, fast) == spansOf(ctx, s, slow)
     check tested > 500
+
+  test "far stops agree with entering the matcher at every start":
+    # Chains of runs only, from sets that are equal, disjoint or overlap,
+    # over subjects of their bytes: where [chainFarStops] is wrong, a start
+    # the scan passes over matches.
+    var r = initRand(20261208)
+    const
+      sets =
+        ["[a-c]", "[a-c]", "[b-d]", "[0-2]", "[0-2]", "[1-3]", "[-.]", "\\s", "[x]"]
+      pieces = ["a", "b", "c", "d", "0", "1", "2", "3", "-", ".", " ", "x", "\xC3\xA9"]
+    var tested, deep = 0
+    for round in 0 ..< 3000:
+      var p = ""
+      if r.rand(2) == 0:
+        var g = ""
+        for _ in 0 .. r.rand(2):
+          g.add r.sample(sets) & "+"
+        p = "(?:" & g & "){" & $(2 + r.rand(2)) & (if r.rand(1) == 0: ",}" else: "}")
+      else:
+        for _ in 0 .. 1 + r.rand(5):
+          p.add r.sample(sets) & "+"
+        if r.rand(2) == 0:
+          p.add r.sample(sets) # a last element of one byte
+      var fast: Regex
+      try:
+        fast = re(p)
+      except RegexError:
+        continue
+      if fast.leadChain == nil or not chainRunsOnly(fast.leadChain[]):
+        continue
+      inc tested
+      if (fast.leadChain.farStops shr 2) != 0:
+        inc deep
+      let slow = withoutLead(fast)
+      for _ in 0 ..< 8:
+        var s = ""
+        let size = r.rand(30)
+        while s.len < size:
+          s.add r.sample(pieces)
+        checkpoint p & " " & s.escape
+        for start in 0 .. s.len:
+          check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+        let ctx = newMatchContext()
+        check spansOf(ctx, s, fast) == spansOf(ctx, s, slow)
+    check tested > 1000
+    check deep > 300
 
 suite "a lead chain that reads the whole match":
   # Where the chain is the whole pattern ([chainWholeSteps]), a read that

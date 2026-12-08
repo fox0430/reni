@@ -2967,6 +2967,7 @@ proc leadChainOf(ast: Node, flags: RegexFlags, region: RegionChain): LeadChain =
     return nil
   for j in 0 ..< ch.len:
     if ch.elems[j].min != ch.elems[j].max:
+      ch.farStops = chainFarStops(ch[])
       return ch
   nil
 
@@ -7246,6 +7247,13 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   if result.leadChain != nil:
     result.leadChain.wholeSteps =
       chainWholeSteps(result.ast, result.flags, result.leadChain)
+    # The search's region passes refused starts faster where it has one.
+    # A literal scan steps one byte past a refusal whatever the chain
+    # returns, so a far read there is thrown away and redone.
+    result.leadChain.scanRuns =
+      chainRunsOnly(result.leadChain[]) and
+      not (result.requiredByte.valid and result.requiredByte.regionOk) and
+      result.regionFold.kind == rlNone and not result.literalScan
   # Same numbering: a repeat's frame names its body by ``NodeId``.  Oniguruma
   # skips it too when nothing reads a group.
   if p.sawGroupRead and captureCount > 0:
