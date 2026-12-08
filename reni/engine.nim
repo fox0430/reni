@@ -2195,11 +2195,11 @@ template leafRunLimit(ctx: MatchContext, qmax: int): int =
   ## Where a leaf's ASCII run from ``ctx.pos`` must stop: ``qmax``
   ## repetitions (``qmax < 0`` is unbounded), the subject end, or one byte
   ## past what the step budget can pay for, so the limit bounds the work and
-  ## not only the verdict.  One exception: a sequence [concatAnswer] hands
-  ## back to the machine has its run charged once but read twice, so an
-  ## attempt may do up to twice the work its steps show.  Shared by
-  ## [leafRunSpan] and [leafRepeatRun],
-  ## whose step charges must raise at the same count.
+  ## not only the verdict.  One exception: a greedy run [concatAnswer] hands
+  ## repetitions back from is read again for their ends ([concatRepEnds])
+  ## when it went past one byte a repetition, so an attempt may do up to
+  ## twice the work its steps show.  Shared by [leafRunSpan] and
+  ## [leafRepeatRun], whose step charges must raise at the same count.
   block:
     var limit =
       if qmax < 0:
@@ -3853,9 +3853,8 @@ proc concatAnswer(ctx: MatchContext, node: Node): bool {.noinline, gcsafe.}
 
 proc matchNode(ctx: MatchContext, node: Node): bool {.inline.} =
   # A whole pattern that is one greedy repeat of a single-way leaf is answered
-  # without the machine, and so is a sequence ``markConcatAnswer`` marked,
-  # which [concatAnswer] hands back to the machine, from the start, when a
-  # greedy repeat would have to give some back.  Here and not in
+  # without the machine, and so is a sequence ``markConcatAnswer`` marked
+  # ([concatAnswer]).  Here and not in
   # ``matchWithCont``; see [soleRunAnswer] for what the arm cost there.
   if node.kind == nkQuantifier and node.quantKind == qkGreedy and
       ctx.isSingleWayLeaf(node.quantBody):
@@ -5914,6 +5913,9 @@ proc runPastAscii(
     if e == limit:
       return count
 
+const DotRunBytes = AllAsciiBytes - {uint8('\n')}
+  ## The ASCII bytes ``.`` takes without ``(?m)``.
+
 template soleRunSkips(body: Node): bool =
   ## Whether a single-way leaf reads one character a repetition, so that a
   ## run of it from a start inside an earlier run is that run's tail.  A
@@ -5949,7 +5951,22 @@ template leafRepeatRun(
     if leafRunAccepts(ctx, body, accept):
       # The run as [leafRunSpan] takes it, plus the early stop below.
       let limit = ctx.leafRunLimit(qmax)
-      let e = leafRunEnd(ctx, accept, limit)
+      var e: int
+      when sole:
+        e = leafRunEnd(ctx, accept, limit)
+      else:
+        if body.kind == nkCharType and body.charType == ctDot and
+            rfMultiLine notin ctx.flags and ctx.pos < limit:
+          # ``.`` without ``(?m)`` takes every ASCII byte but a newline
+          # (``DotRunBytes``): the run ends at the next newline or byte past
+          # ASCII, found in blocks.  Not for [soleRunAnswer], where the test
+          # alone cost the class items +1.3..+5% ``Ir``.
+          when not defined(release):
+            doAssert accept == DotRunBytes
+          let q = findNewlineOrHigh(ctx.subject.data, ctx.pos, limit)
+          e = if q < 0: limit else: q
+        else:
+          e = leafRunEnd(ctx, accept, limit)
       count = e - ctx.pos
       ctx.pos = e
       if e < limit and ctx.subject[e].uint8 < 0x80:
@@ -6006,25 +6023,125 @@ proc soleRunAnswer(ctx: MatchContext, node: Node): bool =
   var count: int
   leafRepeatRun(ctx, node, count, sole = true)
 
+proc concatLazyScan(
+    ctx: MatchContext, body, nextLeaf: Node, count: var int, maxRep: int
+): bool {.noinline.} =
+  ## [lazyScanAdvance] for [concatAnswer], with its steps: on to the first
+  ## position ``nextLeaf`` matches at, one repetition of ``body`` a step.
+  ## Where a byte set decides both leaves, the ASCII bytes ``body`` takes and
+  ## ``nextLeaf`` refuses go as one run, charged as [leafRepeatRun] charges
+  ## its run.  ``ctx.pos`` and ``count`` are left at what the walk reached.
+  var bodyAcc, nextAcc: set[uint8]
+  var sets = leafRunAccepts(ctx, body, bodyAcc)
+  if sets:
+    case nextLeaf.kind
+    of nkLiteral, nkEscapedLiteral:
+      # A literal's gate is never runnable, but with no fold
+      # (``markConcatAnswer``) an ASCII one answers an ASCII byte by itself.
+      when not defined(release):
+        doAssert (ctx.flags * {rfIgnoreCase, rfIgnoreCaseAscii}).card == 0
+      let r = if nextLeaf.kind == nkLiteral: nextLeaf.rune else: nextLeaf.escapedRune
+      if int(r) < 0x80:
+        nextAcc = {uint8(r)}
+      else:
+        sets = false
+    else:
+      sets = leafRunAccepts(ctx, nextLeaf, nextAcc)
+  let runSet = bodyAcc - nextAcc
+  while true:
+    if sets:
+      let limit = ctx.leafRunLimit(
+        if maxRep < 0:
+          maxRep
+        else:
+          maxRep - count
+      )
+      let e = leafRunEnd(ctx, runSet, limit)
+      let span = e - ctx.pos
+      ctx.steps += span
+      count += span
+      ctx.pos = e
+      if ctx.steps > ctx.stepLimit:
+        raise newException(RegexLimitError, "match step limit exceeded")
+    if ctx.pos < ctx.subjectEnd and leadLeafEnd(ctx, nextLeaf) >= 0:
+      return true
+    if maxRep >= 0 and count >= maxRep:
+      return false
+    let before = ctx.pos
+    if not leafAnswer(ctx, body):
+      return false
+    if ctx.pos == before:
+      return false # zero-width: a single-way leaf cannot vary, so stop
+    inc count
+
+proc concatRepEnds(
+    ctx: MatchContext, body: Node, repStart, repCount: int
+): int {.noinline.} =
+  ## The ends of a greedy run [leafRepeatRun] took from ``repStart``, one per
+  ## repetition, in ``ctx.repPositions`` from the returned offset: entry
+  ## ``k`` ends repetition ``k + 1``.  For [concatAnswer] to hand
+  ## repetitions back from a run that went past one byte a repetition.  The
+  ## same ends the machine's repeat arm stores, read again without steps: a
+  ## byte the body's set decides is one repetition, a class's or type's
+  ## character past ASCII its end as the run read it ([wideEnd], through the
+  ## same [WideMemo]), any other position its single way's end
+  ## ([leadLeafEnd]).  A byte position is not enough, as a lead byte
+  ## declares how many bytes its character takes, ASCII or not.  With
+  ## [leadLeafEnd] past ASCII the second read decoded every character the
+  ## run had read from the memo: on CJK text ``\p{L}+x`` cost +20% ``Ir``,
+  ## ``.+z`` +15%.  A release build trusts the ends to agree with the run's;
+  ## the test "a give-back reads the ends the run read" holds [wideEnd] and
+  ## [pastAsciiEnd] to [leadLeafEnd]'s.
+  let off = ctx.repLen
+  ensureRepCap(ctx, off + repCount)
+  var acc: set[uint8]
+  let sets = leafRunAccepts(ctx, body, acc)
+  let saved = ctx.pos
+  let wide = body.kind in {nkCharClass, nkCharType}
+  let memo =
+    if wide:
+      wideMemoFor(ctx, body)
+    else:
+      nil
+  var p = repStart
+  for k in 0 ..< repCount:
+    if sets and ctx.subject[p].uint8 < 0x80:
+      inc p
+    elif wide and ctx.subject[p].uint8 >= 0x80:
+      ctx.pos = p
+      p = wideEnd(ctx, body, memo)
+    else:
+      ctx.pos = p
+      p = leadLeafEnd(ctx, body)
+      when not defined(release):
+        doAssert p > ctx.pos, "a repetition the run took does not match again"
+    ctx.repPositions[off + k] = p
+  ctx.pos = saved
+  off
+
 proc concatAnswer(ctx: MatchContext, node: Node): bool =
   ## ``matchWithCont`` under ``TrueCont`` for a sequence ``markConcatAnswer``
   ## raised ``concatAnswer`` on, item by item as the machine runs it, with
   ## the same steps: one for the sequence, then each item's.  Every item
-  ## answers in place and leaves no choice but a greedy repeat; a failure
-  ## after one that could give some back goes to the machine, from the
-  ## start and with the steps put back, so it charges what it alone would:
-  ## the first pass goes unbilled, bounded by the same budget (see
-  ## [leafRunLimit]).
+  ## answers in place, and at most one leaves a choice: a greedy repeat, or
+  ## a lazy one.  A failure after it hands back a repetition or takes one
+  ## more, as the machine's ``chSimpleRepeat`` and ``chLazyScan`` do, and
+  ## runs the items after it again.  A greedy run that went past one byte a
+  ## repetition stored no ends to hand back, so they are read again
+  ## ([concatRepEnds]) the first time one is needed.
   # Out of line, as [soleRunAnswer].
   let startPos = ctx.pos
-  let startSteps = ctx.steps
-  let startRunEnd = ctx.leadRunEnd
   inc ctx.steps
   if ctx.steps > ctx.stepLimit:
     raise newException(RegexLimitError, "match step limit exceeded")
-  var giveBack = false ## A greedy repeat behind holds more than its minimum.
-  # ``view``: a ``for`` over the variant's seq copies it ([ORC cursor]).
-  for child in node.children.view:
+  let n = node.children.len
+  var choice = -1 ## The item that left a choice, or -1.
+  var repStart, repCount = 0 ## Where its repetitions began, and how many.
+  var choiceEnd = 0 ## Where the choice's repetitions end.
+  var ends = -1 ## Where [concatRepEnds] put a greedy choice's ends, once read.
+  var i = 0
+  while i < n:
+    let child {.cursor.} = node.children[i]
     var ok: bool
     case child.kind
     of nkAnchor:
@@ -6047,20 +6164,87 @@ proc concatAnswer(ctx: MatchContext, node: Node): bool =
         raise newException(RegexLimitError, "match step limit exceeded")
       ok = leafBodyMatchesHere(ctx, child.lookBody) == (child.lookKind == lkAhead)
     of nkQuantifier:
-      var count: int
-      ok = leafRepeatRun(ctx, child, count)
-      if ok and child.quantKind == qkGreedy and count > child.quantMin:
-        giveBack = true
+      if child.quantKind == qkLazy:
+        # ``runMachine``'s scanned ``qkLazy`` arm: the repeat's step, the
+        # mandatory repetitions, then on to where the next leaf matches.
+        inc ctx.steps
+        if ctx.steps > ctx.stepLimit:
+          raise newException(RegexLimitError, "match step limit exceeded")
+        let body {.cursor.} = child.quantBody
+        repStart = ctx.pos
+        repCount = 0
+        ok = true
+        while repCount < child.quantMin:
+          let before = ctx.pos
+          if not leafAnswer(ctx, body) or ctx.pos == before:
+            ok = false
+            break
+          inc repCount
+        if ok:
+          ok = concatLazyScan(ctx, body, child.quantNextLeaf, repCount, child.quantMax)
+        if ok:
+          choice = i
+      else:
+        repStart = ctx.pos
+        ok = leafRepeatRun(ctx, child, repCount)
+        if ok and child.quantKind == qkGreedy and repCount > child.quantMin:
+          choice = i
     else:
       ok = leafAnswer(ctx, child)
-    if not ok:
-      if giveBack:
-        ctx.pos = startPos
-        ctx.steps = startSteps
-        ctx.leadRunEnd = startRunEnd
-        return matchWithCont(ctx, node, TrueCont)
+    if ok:
+      if i == choice:
+        choiceEnd = ctx.pos
+      inc i
+      continue
+    if choice < 0:
       ctx.pos = startPos
       return false
+    # Back into the choice, then the items after it again.
+    let rep {.cursor.} = node.children[choice]
+    if rep.quantKind == qkLazy:
+      # ``lazyScanResume``: one more repetition, then on to the next leaf.
+      ctx.pos = choiceEnd
+      let body {.cursor.} = rep.quantBody
+      ok = false
+      if rep.quantMax < 0 or repCount < rep.quantMax:
+        let before = ctx.pos
+        if leafAnswer(ctx, body) and ctx.pos != before:
+          inc repCount
+          ok = concatLazyScan(ctx, body, rep.quantNextLeaf, repCount, rep.quantMax)
+      if not ok:
+        ctx.pos = startPos
+        return false
+    else:
+      # ``chSimpleRepeat`` with ``retreatToFollowByte``: the last give-back
+      # at or above the minimum the follow byte allows.
+      let minRep = rep.quantMin
+      let follow = rep.quantFollowByte
+      var back = repCount - 1
+      if choiceEnd - repStart == repCount:
+        # One byte a repetition: repetition ``k`` ends ``k`` bytes in.
+        if follow >= 0:
+          while back >= minRep and ctx.subject[repStart + back] != char(follow):
+            dec back
+        if back < minRep:
+          ctx.pos = startPos
+          return false
+        ctx.pos = repStart + back
+      else:
+        if ends < 0:
+          ends = concatRepEnds(ctx, rep.quantBody, repStart, repCount)
+        template endOf(k: int): int =
+          (if k == 0: repStart else: ctx.repPositions[ends + k - 1])
+
+        if follow >= 0:
+          while back >= minRep and ctx.subject[endOf(back)] != char(follow):
+            dec back
+        if back < minRep:
+          ctx.pos = startPos
+          return false
+        ctx.pos = endOf(back)
+      repCount = back
+    choiceEnd = ctx.pos
+    i = choice + 1
   true
 
 proc matchWithCont(ctx: MatchContext, node: Node, cont: ContId): bool =
