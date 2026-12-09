@@ -188,7 +188,12 @@ of Oniguruma's `\M-x` is no literal either. Without `rfWordBeginEnd`,
 always reads them as word edges, so a grep front end should pass both
 options. An inline `(?-i)` still
 turns folding off where it applies. When the option folds, the compiled
-`Regex` has `rfIgnoreCase` in its `flags`.
+`Regex` has `rfIgnoreCase` in its `flags`, unless a `(?-i)` spanning the
+whole pattern turns it off again in a pattern without a call (see `flags`).
+The reverse holds too: a `(?i)` spanning the whole pattern puts
+`rfIgnoreCase` in `flags` even when the option kept case, so
+`re("(?i)Foo", {rfSmartCase})` has it. Read the bit as "the whole pattern
+folds", not as the smart-case decision.
 
 ```nim
 assert search("FOO", re("foo", {rfSmartCase})).found

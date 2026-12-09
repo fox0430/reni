@@ -519,67 +519,75 @@ suite "Step 8: Lookaround":
     check r.ast.kind == nkAtomicGroup
     check r.ast.atomicBody.kind == nkQuantifier
 
+proc flagGroup(pattern: string): Node =
+  ## The flag group of ``pattern`` behind a literal: a group that spans the
+  ## whole pattern is lifted into its flags, so these parser tests put one
+  ## atom in front of it.
+  let r = re("x" & pattern)
+  doAssert r.ast.kind == nkConcat and r.ast.children.len == 2
+  r.ast.children[1]
+
 suite "Step 9: Inline flags":
   test "scoped flag group (?i:...)":
-    let r = re("(?i:abc)")
-    check r.ast.kind == nkFlagGroup
-    check r.ast.flagsOn == {rfIgnoreCase}
-    check r.ast.flagsOff == {}
-    check r.ast.flagBody != nil
-    check r.ast.flagBody.kind == nkString
+    let g = flagGroup("(?i:abc)")
+    check g.kind == nkFlagGroup
+    check g.flagsOn == {rfIgnoreCase}
+    check g.flagsOff == {}
+    check g.flagBody != nil
+    check g.flagBody.kind == nkString
 
   test "multiple flags (?im:...)":
-    let r = re("(?im:abc)")
-    check r.ast.kind == nkFlagGroup
-    check r.ast.flagsOn == {rfIgnoreCase, rfMultiLine}
-    check r.ast.flagBody != nil
+    let g = flagGroup("(?im:abc)")
+    check g.kind == nkFlagGroup
+    check g.flagsOn == {rfIgnoreCase, rfMultiLine}
+    check g.flagBody != nil
 
   test "flag negation (?-i:...)":
-    let r = re("(?-i:abc)")
-    check r.ast.kind == nkFlagGroup
-    check r.ast.flagsOn == {}
-    check r.ast.flagsOff == {rfIgnoreCase}
+    let g = flagGroup("(?-i:abc)")
+    check g.kind == nkFlagGroup
+    check g.flagsOn == {}
+    check g.flagsOff == {rfIgnoreCase}
 
   test "mixed flag on/off (?im-x:...)":
-    let r = re("(?im-x:abc)")
-    check r.ast.kind == nkFlagGroup
-    check r.ast.flagsOn == {rfIgnoreCase, rfMultiLine}
-    check r.ast.flagsOff == {rfExtended}
+    let g = flagGroup("(?im-x:abc)")
+    check g.kind == nkFlagGroup
+    check g.flagsOn == {rfIgnoreCase, rfMultiLine}
+    check g.flagsOff == {rfExtended}
 
   test "isolated flags (?i)":
-    let r = re("(?i)abc")
+    let g = flagGroup("(?i)abc")
     # Isolated (?i) wraps the rest as flagBody
-    check r.ast.kind == nkFlagGroup
-    check r.ast.flagsOn == {rfIgnoreCase}
-    check r.ast.flagBody != nil
-    check r.ast.flagBody.kind == nkString
-    check r.ast.flagBody.runes.len == 3
+    check g.kind == nkFlagGroup
+    check g.flagsOn == {rfIgnoreCase}
+    check g.flagBody != nil
+    check g.flagBody.kind == nkString
+    check g.flagBody.runes.len == 3
 
   test "extended mode skips whitespace":
-    let r = re("(?x: a b c )")
-    check r.ast.kind == nkFlagGroup
-    check r.ast.flagBody.kind == nkString
-    check r.ast.flagBody.runes.len == 3
+    let g = flagGroup("(?x: a b c )")
+    check g.kind == nkFlagGroup
+    check g.flagBody.kind == nkString
+    check g.flagBody.runes.len == 3
 
   test "extended mode skips comments":
-    let r = re("(?x: a # comment\n b )")
-    check r.ast.kind == nkFlagGroup
-    check r.ast.flagBody.kind == nkString
-    check r.ast.flagBody.runes.len == 2
+    let g = flagGroup("(?x: a # comment\n b )")
+    check g.kind == nkFlagGroup
+    check g.flagBody.kind == nkString
+    check g.flagBody.runes.len == 2
 
   test "extended mode with quantifier":
-    let r = re("(?x: a + )")
-    check r.ast.kind == nkFlagGroup
-    check r.ast.flagBody.kind == nkQuantifier
-    check r.ast.flagBody.quantMin == 1
+    let g = flagGroup("(?x: a + )")
+    check g.kind == nkFlagGroup
+    check g.flagBody.kind == nkQuantifier
+    check g.flagBody.quantMin == 1
 
   test "extended mode does not affect char class":
     # Spaces inside [...] should NOT be skipped even in extended mode
-    let r = re("(?x:[ ])")
-    check r.ast.kind == nkFlagGroup
-    check r.ast.flagBody.kind == nkCharClass
-    check r.ast.flagBody.atoms.len == 1
-    check r.ast.flagBody.atoms[0].rune == Rune(' ')
+    let g = flagGroup("(?x:[ ])")
+    check g.kind == nkFlagGroup
+    check g.flagBody.kind == nkCharClass
+    check g.flagBody.atoms.len == 1
+    check g.flagBody.atoms[0].rune == Rune(' ')
 
   test "comment group (?#...)":
     let r = re("a(?#comment)b")

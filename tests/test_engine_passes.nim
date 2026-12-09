@@ -1878,8 +1878,13 @@ suite "leading look-behind scan":
     check lb("(?s:(?<=\\.)\\w)") == (true, ".", 1)
     check all("a.bc de.f", "(?x) (?<=\\.) \\w+") == @["bc", "f"]
     # Folding stops the walk wherever it is spelled, either way round.
-    check lb("(?-i)(?<=A)\\w") == (false, "", 0)
+    check lb("(?x:(?-i))(?<=A)\\w") == (false, "", 0)
     check lb("(?x:(?i))(?<=A)\\w") == (false, "", 0)
+    # A ``(?-i)`` spanning the pattern is lifted into its flags, which then
+    # do not fold: nothing is spelled in the tree to stop the walk.
+    check lb("(?-i)(?<=A)\\w") == (true, "A", 1)
+    check lb("(?-i)(?<=A)\\w", {rfIgnoreCase}) == (true, "A", 1)
+    check all("aB AC", "(?-i)(?<=A)\\w", {rfIgnoreCase}) == @["C"]
 
   test "an alternation at the top is not looked through":
     check lb("(?<=\\.)a|b") == (false, "", 0)
@@ -2218,3 +2223,96 @@ suite "repeat copies":
     check copies("(?-i:é|^){2}", {rfIgnoreCase}) == @[2]
     check copies("(?i:(?-i:é|^){2})") == @[2]
     check copies("(?-i:(?i:é|^){2})", {rfIgnoreCase}) == @[0]
+
+suite "a flag group spanning the pattern":
+  proc spans(subject: string, r: Regex): seq[(int, int)] =
+    for m in findAll(subject, r):
+      result.add (m.boundaries[0].a, m.boundaries[0].b)
+
+  test "is lifted into the flags the pattern is compiled under":
+    for (pattern, on) in [
+      ("(?i)RESULT", {rfIgnoreCase}),
+      ("(?i:ab|cd)", {rfIgnoreCase}),
+      ("(?im)a.b", {rfIgnoreCase, rfMultiLine}),
+      ("(?i)(?m)a.b", {rfIgnoreCase, rfMultiLine}),
+      ("(?I)k", {rfIgnoreCaseAscii}),
+      ("(?W)\\w+", {rfAsciiWord}),
+    ]:
+      let r = re(pattern)
+      check r.ast.kind != nkFlagGroup
+      check r.flags * on == on
+    check re("(?i)RESULT").ast.kind == nkString
+    # A ``(?L)`` group already was.
+    check rfFindLongest in re("(?L:a|ab)").flags
+
+  test "a flag the group turns off is dropped":
+    let r = re("(?-i:abc)", {rfIgnoreCase})
+    check r.ast.kind == nkString
+    check rfIgnoreCase notin r.flags
+    check not search("ABC", r).found
+    check search("abc", r).found
+
+  test "kept under a call and under a grapheme mode":
+    check re("(?i)a\\g<0>?b").ast.kind == nkFlagGroup
+    check re("(?i:(a)\\g<1>)").ast.kind == nkFlagGroup
+    check re("(?y{g}).").ast.kind == nkFlagGroup
+    # Under a call ``(?L)`` still is, from the parser's own lift.
+    check re("(?L:(a)\\g<1>)").flags == {rfFindLongest}
+    check rfIgnoreCase in re("(?-i)(a)\\g<1>", {rfSmartCase}).flags
+    # The flag groups before a grapheme mode are lifted, not those inside it.
+    let g = re("(?i)(?y{g})(?m)\\X")
+    check g.flags == {rfIgnoreCase}
+    check g.ast.kind == nkFlagGroup
+
+  test "looked for through plain groups":
+    for pattern in ["(?:(?i)abc)", "(?:(?i:abc))", "(?:(?:(?i)abc))"]:
+      let r = re(pattern)
+      check r.flags == {rfIgnoreCase}
+      check r.ast.kind == nkString
+      check search("xABC", r).found
+    # A group around more than the flag group is no wrapper.
+    check re("(?:(?i)abc)d").flags == {}
+
+  test "the free-spacing flag is left as given":
+    let r = re(" (?-x) a", {rfExtended})
+    check r.flags == {rfExtended}
+    check search(" a", r).boundaries[0] == Span(a: 0, b: 2)
+    let again = re(r.pattern, r.flags)
+    check search(" a", again).boundaries[0] == Span(a: 0, b: 2)
+    check re("(?x) a b").flags == {}
+    check search("ab", re("(?x) a b")).found
+
+  test "matches as the compile option does":
+    let subjects = [
+      "Result RESULT reſult reſult RE\xC5\xBFULT result_x",
+      "kKk\xE2\x84\xAAK", "ss \xC3\x9F SS \xE1\xBA\x9E st \xEF\xAC\x86",
+      "a\nb A\nB a.b", "ab ABC abc", "\xF0a\xC5 ab\xC5\xBFx",
+    ]
+    for (body, on) in [
+      ("RESULT", {rfIgnoreCase}),
+      ("k+", {rfIgnoreCase}),
+      ("k+", {rfIgnoreCaseAscii}),
+      ("ss|st", {rfIgnoreCase}),
+      ("\\bs\\w*", {rfIgnoreCase}),
+      ("a.b", {rfMultiLine}),
+      ("a.b", {rfIgnoreCase, rfMultiLine}),
+      ("a|ab", {rfFindLongest}),
+      ("[a-c]+", {rfIgnoreCase}),
+      ("(\\w)\\1", {rfIgnoreCase}),
+      ("(?<=a)b", {rfIgnoreCase}),
+    ]:
+      var letters = ""
+      for f in on:
+        letters.add(
+          case f
+          of rfIgnoreCase: "i"
+          of rfIgnoreCaseAscii: "I"
+          of rfMultiLine: "m"
+          of rfFindLongest: "L"
+          else: ""
+        )
+      for inline in ["(?" & letters & ")" & body, "(?" & letters & ":" & body & ")"]:
+        let lifted = re(inline)
+        let option = re(body, on)
+        for s in subjects:
+          check spans(s, lifted) == spans(s, option)

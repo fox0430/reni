@@ -1694,7 +1694,16 @@ proc pattern*(r: Regex): lent string {.inline.} =
   r.pattern
 
 proc flags*(r: Regex): RegexFlags {.inline.} =
-  ## The flags the pattern was compiled under.  Readable but not writable:
+  ## The flags the pattern was compiled under: those given to ``re``, with
+  ## a flag group that spans the whole pattern (``(?i)abc``, ``(?-i:abc)``,
+  ## ``(?:(?m)a.b)``, ``(?L:a|ab)``) applied, as it is compiled the same way.
+  ## Flag groups inside a grapheme-mode group (``(?y{g})``) are not applied,
+  ## nor any but ``(?L)`` in a pattern holding a call; ``(?x)`` never is, so
+  ## ``re(r.pattern, r.flags)`` reads the pattern as ``r`` did.  So these
+  ## are not the options the caller passed: ``re("(?-i)a", {rfIgnoreCase})``
+  ## has no ``rfIgnoreCase`` and ``re("(?i)a")`` has it.  Do not hand them
+  ## to ``re`` with another pattern, which they would fold or unfold whole.
+  ## Readable but not writable:
   ## ``firstCharInfo``, ``literalScan``, ``requiredByte``, ``semiEndDMax`` and
   ## the lookaround annotations are all derived from these at compile time, so
   ## a ``Regex`` whose flags were changed afterwards would report one thing and
