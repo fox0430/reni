@@ -6816,6 +6816,9 @@ proc readPattern(pattern: string, flags: var RegexFlags, p: var Parser): Node =
   ## ``rfIgnoreCase`` (added to ``flags``) when it folds, and the check that
   ## the parse read the whole pattern.  [hasUpperLiteral] reads a pattern
   ## through here too, so the two cannot drift apart.
+  # Nim 2.0.2 leaves a ref ``result`` uninitialized when the proc raises
+  # before assigning it, and the caller then destroys that garbage pointer.
+  result = nil
   if rfCrlf in flags and rfLineMode notin flags:
     raise newException(RegexError, "rfCrlf requires rfLineMode")
   validateUtf8(pattern)
