@@ -7237,6 +7237,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # under ``result.flags`` rather than ``finalFlags`` because the runtime
   # validity check is against the flags the ``Regex`` carries.
   result.setLeafGates(buildLeafGates(result.nodes, result.flags))
+  result.setSoleScan(soleScanOf(result))
   # Same numbering; from ``result.flags`` for the same reason, since the
   # matcher's flags start there and move through the flag groups.
   result.setClassFolds(buildClassFolds(result.ast, result.nodes, result.flags))
