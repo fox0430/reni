@@ -1574,6 +1574,24 @@ type
       ## their last byte first, then tests each for what ``lineCandidate``
       ## looks for ([lineTailLed]).  Behind a ref, as ``LineEndFloor.stopScan``.
       ## Last, for the reason ``repeatCopies`` gives.
+    soleScan: SoleScan
+      ## Where not nil, the whole pattern is a greedy repeat of a leaf whose
+      ## ASCII bytes one set decides, at least once: a scan reads its
+      ## matches over ASCII text itself ([scanNextSole]).  Behind a ref, as
+      ## ``lineTailScan``.  Last, for the reason ``repeatCopies`` gives.
+
+  SoleScan* = ref object
+    ## A pattern that is one greedy repeat of a single-way leaf with a
+    ## runnable [LeafGate], read by ``api``'s scan without the search.
+    accept*: set[uint8] ## The ASCII bytes a repetition takes, the gate's.
+    qmin*: int ## ``quantMin``, at least one.
+    qmax*: int ## ``quantMax``; -1 is unbounded.
+    gapSet*: set[uint8]
+      ## ``accept`` and every byte past ASCII: where the read of a gap
+      ## between runs stops.
+    gap*: ByteSetScan
+      ## ``gapSet`` laid out for the block scan where the search reads its
+      ## lead set in blocks (``leadScan``), else ``runs`` 0: a byte at a time.
 
   LineEndFloor* = object
     ## Line mode: where in a line's view a pattern that ends at ``$``, ``\Z``
@@ -1708,6 +1726,20 @@ proc classFoldAt*(
     result = addr r[].classFolds[id.int]
     if not result.derived or result.flags != flags:
       result = nil
+
+proc soleScan*(r: Regex): lent SoleScan {.inline.} =
+  ## **Internal API.** See ``Regex.soleScan``.
+  r.soleScan
+
+proc hasSoleScan*(r: Regex): bool {.inline.} =
+  ## **Internal API.** Whether ``r`` has a ``soleScan``, read without the
+  ## copy of the ``ref`` (an increment and a destroy) a test of
+  ## [soleScan]'s answer costs on every ``scanNext``.
+  r.soleScan != nil
+
+proc setSoleScan*(r: var Regex, s: SoleScan) {.inline.} =
+  ## **Internal API.** Fill in ``Regex.soleScan``, after the gates.
+  r.soleScan = s
 
 proc setClassFolds*(r: var Regex, folds: sink seq[ClassFold]) {.inline.} =
   ## **Internal API.** Fill in [ClassFold]s, as [setLeafGates] does gates.

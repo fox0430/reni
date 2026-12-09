@@ -2,6 +2,7 @@ import std/[unittest, strutils, options, unicode, importutils, times]
 
 import ../reni
 import ../reni/engine {.all.}
+import ../reni/api {.all.}
 import ../reni/dist_scan {.all.}
 import ../reni/fold_scan
 import ../reni/types
@@ -3349,12 +3350,18 @@ suite "the leading-leaf prefilter refuses only what no match can start with":
     for i in 0 ..< 60:
       words.add "alpha beta gamma delta"
     let subject = words.join(" ")
+    # Without the sole-run scan, which reads ASCII runs without the search
+    # and so never reaches the prefilter.
+    var word = re("\\w+")
+    word.setSoleScan(nil)
+    var nonSpace = re("[^ \\n]+")
+    nonSpace.setSoleScan(nil)
     var wordRuns = 0
-    for m in findAll(subject, re("\\w+")):
+    for m in findAll(subject, word):
       inc wordRuns
     check wordRuns == 240
     var nonSpaceRuns = 0
-    for m in findAll(subject, re("[^ \\n]+")):
+    for m in findAll(subject, nonSpace):
       inc nonSpaceRuns
     check nonSpaceRuns == 240
 
@@ -3363,8 +3370,11 @@ suite "the leading-leaf prefilter refuses only what no match can start with":
     # tail refuses every one.  A verdict kept for the life of the context
     # must not change the answers, and the trial must come back for the tail.
     let subject = "12 ".repeat(40) & "か".repeat(300_000)
+    # Without the sole-run scan, which would read the ASCII matches itself.
+    var digits = re("\\d+")
+    digits.setSoleScan(nil)
     var runs = 0
-    for m in findAll(subject, re("\\d+")):
+    for m in findAll(subject, digits):
       inc runs
     check runs == 40
     # The counters outlive a single search, so a ``findAll`` over many short
@@ -4391,3 +4401,192 @@ suite "a whole pattern that is a sequence the matcher answers in place":
       var r = re(p)
       check peak(r, viaMatchNode = true) == 0
       check peak(r, viaMatchNode = false) > 0
+
+suite "a scan of a sole run read without the search":
+  # ``scanNextSole`` reads a [SoleScan] pattern's matches over ASCII text
+  # itself, and hands a call to the search at a byte past ASCII or where the
+  # step limit could be reached.  Every scan here runs twice, once on a copy
+  # of the pattern without the ``SoleScan``, from every start and under
+  # small limits, and must yield the same matches and raise at the same call.
+  type ScanRun = object
+    spans: seq[(int, Span)]
+    raised: bool
+    hits: int
+
+  proc scanAll(r: Regex, subject: string, start, stepLimit: int): ScanRun =
+    privateAccess(MatchScanner)
+    let ctx = newMatchContext(r.captureCount)
+    var sc = initMatchScanner(subject, start, stepLimit = stepLimit)
+    var m: Match
+    try:
+      while scanNext(sc, ctx, subject, r, m):
+        result.spans.add (m.startChar, m.boundaries[0])
+        if result.spans.len > subject.len + 2:
+          break
+    except RegexLimitError:
+      result.raised = true
+    result.hits = sc.soleHits
+
+  proc compareScans(
+      pattern: string, flags: set[RegexFlag], subjects: openArray[string]
+  ): tuple[takes: bool, bad, hits: int] =
+    let r = re(pattern, flags)
+    result.takes = r.soleScan != nil
+    var plain = r
+    plain.setSoleScan(nil)
+    for s in subjects:
+      for limit in [DefaultStepLimit, 0, 1, 5, 13, 20, 41, 100]:
+        for start in 0 .. s.len:
+          let a = scanAll(r, s, start, limit)
+          let b = scanAll(plain, s, start, limit)
+          result.hits += a.hits
+          if a.spans != b.spans or a.raised != b.raised:
+            inc result.bad
+            echo pattern,
+              " on ", s.escape, " from ", start, " limit ", limit, ": ", a.spans,
+              " raised ", a.raised, " vs ", b.spans, " raised ", b.raised
+
+  proc asciiSubjects(): seq[string] =
+    # Deterministic: runs of word bytes, digits, spaces and newlines, with a
+    # byte past ASCII now and then, so hand-overs happen mid-scan too.
+    var x = 0x2545F491'u32
+    const pieces = ["a", "b", "Z", "1", "22", "_", " ", "  ", "\n", "\t", "-", "x"]
+    for len in [0, 1, 2, 7, 15, 40]:
+      for k in 0 ..< 6:
+        var s = ""
+        while s.len < len:
+          x = x xor (x shl 13)
+          x = x xor (x shr 17)
+          x = x xor (x shl 5)
+          if k == 5 and x mod 11 == 0:
+            s.add (if x mod 2 == 0: "\xC3\xA9" else: "\x80")
+          else:
+            s.add pieces[int(x mod pieces.len.uint32)]
+        result.add s
+
+  test "the scan yields what the search yields":
+    const cases: seq[(string, set[RegexFlag], bool)] = @[
+      ("[^ \\n]+", {}, true),
+      ("[0-9]+", {}, true),
+      ("\\w+", {}, true),
+      ("\\w{4,8}", {}, true),
+      ("\\w{2,}", {}, true),
+      ("\\w{1,2}", {}, true),
+      ("\\d{3}", {}, true),
+      ("\\s+", {}, true),
+      ("\\W+", {}, true),
+      ("[[:alpha:]]+", {}, true),
+      ("\\p{L}+", {}, true),
+      (".+", {}, true),
+      (".+", {rfMultiLine}, true),
+      ("[a-z]+", {rfIgnoreCaseAscii}, true),
+      ("\\w+", {rfAsciiWord}, true),
+      # Not taken: empty matches, no ASCII byte, literals, clusters, newline
+      # sequences, folds, a flag group at the root, find-longest, line mode,
+      # lazy and possessive repeats.
+      ("[a-z]*", {}, false),
+      ("[a-z]{0,3}", {}, false),
+      ("\\p{Han}+", {}, false),
+      ("a+", {}, false),
+      ("\\X+", {}, false),
+      ("\\R+", {}, false),
+      ("[a-z]+", {rfIgnoreCase}, false),
+      ("(?i)k+", {}, false),
+      ("\\w+", {rfFindLongest}, false),
+      ("\\w+", {rfLineMode}, false),
+      ("\\w+?", {}, false),
+      ("\\w++", {}, false),
+    ]
+    var subjects = asciiSubjects()
+    subjects.add [
+      "", "abc def", "ab1 22 333 4444\n55555", "\xC3\xA9t\xC3\xA9 x",
+      "\xE4\xB8\xADabc \xE4\xB8\xAD", "\xF0a\x80bc \xC3", "aaaaaaaaaa", "   \t x",
+      "a\r\nb\n\nc",
+    ]
+    var bad = 0
+    for (p, flags, takes) in cases:
+      let (took, b, hits) = compareScans(p, flags, subjects)
+      bad += b
+      if took != takes:
+        echo p, " ", flags, ": takes the scan: ", took
+      check took == takes
+      if takes:
+        # The scan answered, rather than handing every call over.
+        check hits > 0
+    check bad == 0
+
+  test "the bench's class runs take the scan":
+    for p in ["[^ \\n]+", "[0-9]+", "\\w+", "[[:alpha:]]+", "\\w{4,8}", "\\p{L}+"]:
+      check re(p).soleScan != nil
+
+  test "past ASCII the scan stands down":
+    privateAccess(MatchScanner)
+    let r = re("\\w+")
+    let subject = "\xC3\xA9a \xC3\xA9b c d e"
+    let ctx = newMatchContext(r.captureCount)
+    var sc = initMatchScanner(subject)
+    var m: Match
+    var n = 0
+    while scanNext(sc, ctx, subject, r, m):
+      inc n
+    check n == 5
+    check sc.soleOff
+    check sc.soleMisses == 2
+
+  test "one byte past ASCII at the top does not stand the scan down":
+    # A byte-order mark, or one accented letter in a header, hands the first
+    # call over; the ASCII text after it is still read without the search.
+    privateAccess(MatchScanner)
+    let r = re("\\w+")
+    let subject = "\xEF\xBB\xBFa b c d e"
+    let ctx = newMatchContext(r.captureCount)
+    var sc = initMatchScanner(subject)
+    var m: Match
+    var n = 0
+    while scanNext(sc, ctx, subject, r, m):
+      inc n
+    check n == 5
+    check not sc.soleOff
+    check sc.soleMisses == 1
+    check sc.soleHits == 4
+
+  test "a scan's reads drop the region memo another search left":
+    # A scan makes no promise until its first search, so its reads drop the
+    # region memo another search on the context left, as that search would:
+    # kept, it answered a later same-subject search from text rewritten in
+    # place.  With and without a hand-over to the search in the scan.
+    privateAccess(MatchScanner)
+    let b = re("(?:[a-z][0-9])+")
+    let a = re("[a-z]+")
+    for tail in ["", "\xC3\xA9"]:
+      var s = newStringOfCap(64)
+      s.add " aab!b2!2 x91b"
+      s.add tail
+      let ctx = newMatchContext(4)
+      var m: Match
+      discard searchIntoCtx(ctx, s, b, m)
+      check m.boundaries[0] == Span(a: 5, b: 7)
+      s[7] = 'a'
+      var sc = initMatchScanner(s)
+      var m2: Match
+      while scanNext(sc, ctx, s, a, m2):
+        discard
+      check sc.started == (tail.len > 0)
+      discard searchIntoCtx(ctx, s, b, m, sameSubject = true)
+      check m.found
+      check m.boundaries[0] == Span(a: 5, b: 9)
+
+  test "a hand-over at the step limit's window keeps the scan":
+    privateAccess(MatchScanner)
+    let r = re("\\w+")
+    let subject = repeat(' ', 40) & "ab cd ef gh"
+    let ctx = newMatchContext(r.captureCount)
+    var sc = initMatchScanner(subject, stepLimit = 100)
+    var m: Match
+    var n = 0
+    while scanNext(sc, ctx, subject, r, m):
+      inc n
+    check n == 4
+    check not sc.soleOff
+    check sc.soleMisses == 0
+    check sc.soleHits > 0

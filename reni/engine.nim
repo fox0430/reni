@@ -6281,6 +6281,13 @@ proc newMatchContext*(maxCapCount: int = 0): MatchContext =
     result.groupRecursionDepth = newSeq[int](maxCapCount)
     result.captureStacks = newSeq[seq[Span]](maxCapCount)
 
+proc forgetRegion*(ctx: MatchContext) {.inline.} =
+  ## Drop the region memo, as a search without the ``sameSubject`` promise
+  ## does.  For a call on ``ctx`` that answers without a search: the caller
+  ## may have changed the buffer in place since the memo was written, and a
+  ## later promised call would otherwise read the old one.
+  ctx.seqRegionEnd = -1
+
 proc scratchCaps*(ctx: MatchContext): tuple[frames, choices, repPositions: int] =
   ## Buffer sizes (not live lengths); observe the release policy.
   (ctx.frames.len, ctx.choices.len, ctx.repPositions.len)
@@ -6288,7 +6295,8 @@ proc scratchCaps*(ctx: MatchContext): tuple[frames, choices, repPositions: int] 
 proc stepsUsed*(ctx: MatchContext): int =
   ## Steps charged by the last search, including the one that raised. For
   ## tests reading how much work a limit let through; a reset clears it.  An
-  ## attempt run again ([stepLimitLagged]) is charged once.
+  ## attempt run again ([stepLimitLagged]) is charged once.  A ``scanNext``
+  ## call answered without a search charges nothing and leaves it as it was.
   ctx.steps
 
 proc stepReruns*(ctx: MatchContext): int =

@@ -20,7 +20,7 @@
 
 import std/options
 
-import types, engine, line_mode, fold_scan, dist_scan
+import types, engine, line_mode, fold_scan, dist_scan, byte_scan
 
 export MatchContext, newMatchContext
 
@@ -495,9 +495,15 @@ type MatchScanner* = object
   outPos: int ## Where the subject text not yet written out begins.
   prevReported: Span ## Reported span of the last yielded match, or unset.
   finished: bool ## Whether the scan has run off the end of the subject.
-  started: bool ## Whether an attempt of this scan has already run.
+  started: bool
+    ## Whether a search of this scan has already run.  [scanNextSole]'s reads
+    ## leave it unset; until it is set, every call drops the region memo an
+    ## earlier search on the context left, as the scan's first search does.
   stepLimit: int ## Step limit every search of this scan runs under.
   maxRecursionDepth: int ## Recursion limit every search runs under.
+  soleHits: int ## Matches [scanNextSole] read itself.
+  soleMisses: int ## Calls [scanNextSole] handed to the search.
+  soleOff: bool ## Whether [scanNextSole] hands every call over.
 
 proc initMatchScanner*(
     subject: string,
@@ -680,6 +686,129 @@ proc scanNextFold(
   else:
     scanNextIn(sc, ctx, subject, regex, m, false, fold = true)
 
+const SoleMissRatio = 32
+  ## [scanNextSole] stands down for the rest of a scan once its hand-overs at
+  ## a byte past ASCII, times this, pass the matches it read itself, from the
+  ## second hand-over on: there each hand-over reads its stretch twice.  One
+  ## at the step limit's window does not count: it read at most a quarter of
+  ## the limit, and stands for nothing about the text.
+
+type SoleAnswer = enum
+  saNone ## No match is left: the scan has ended.
+  saFound ## A match is in ``m``.
+  saHandOver ## The search answers this call.
+
+proc scanNextSole(
+    sc: var MatchScanner, subject: string, regex: Regex, m: var Match
+): SoleAnswer {.noinline.} =
+  ## [scanNext] for a pattern with a [SoleScan]: the next match read here,
+  ## as the search would find it, while the text it reads is ASCII.  The
+  ## search's attempt at a start takes the longest run of the gate's bytes,
+  ## capped at ``qmax``, and holds when that is at least ``qmin`` long; one
+  ## that fails moves on past the run, every start inside it failing too.
+  ## So the match is the first run from ``scanPos`` at least ``qmin`` long,
+  ## cut at ``qmax``.  Out of line, as [scanNextFold].
+  ##
+  ## Hands the call to the search, from ``scanPos``, at a byte past ASCII,
+  ## and where the search could charge its step limit: what is read here
+  ## stays within a quarter of the limit less four, and the search charges
+  ## at most three steps a byte over it (a repetition each, a failed one and
+  ## the repeat's own at each start) and two at the subject's end, so no
+  ## search it answers for would raise.
+  ## Charges no steps: ``stepsUsed`` is left as the last search left it.
+  ## Leaves ``started`` unset: until the scan's first search, [scanNext]
+  ## drops the region memo on every call answered here.
+  ##
+  ## The caller runs the search on ``saHandOver``: called from here too,
+  ## ``scanNextIn`` lost its inlining into ``scanNext``, and every other
+  ## pattern's scan paid 1-9% more instructions.
+  template handOver(): SoleAnswer =
+    # At a byte past ASCII.
+    inc sc.soleMisses
+    # The first hand-over alone never stands down: a byte-order mark or one
+    # accented letter at the top of an ASCII file would cost the whole scan.
+    if sc.soleMisses > 1 and sc.soleMisses * SoleMissRatio > sc.soleHits:
+      sc.soleOff = true
+    saHandOver
+
+  sc.checkSubject(subject)
+  if sc.finished or sc.scanPos > subject.len:
+    return saNone
+  let ss {.cursor.} = regex.soleScan
+  let n = subject.len
+  var readEnd = n
+  if sc.stepLimit > 0:
+    # Four steps for the attempts that read no byte (one at the subject's
+    # end charges two): below that even a search over nothing may raise.
+    if sc.stepLimit < 4:
+      return saHandOver
+    let room = (sc.stepLimit - 4) div 4
+    if room < n - sc.scanPos:
+      readEnd = sc.scanPos + room
+  var p = sc.scanPos
+  var e: int
+  while true:
+    # The next start: a byte the gate takes.
+    if ss.gap.runs > 0:
+      if p < readEnd:
+        let hit = findAnyByte(
+          cast[ptr UncheckedArray[char]](unsafeAddr subject[0]),
+          p,
+          readEnd,
+          ss.gapSet,
+          ss.gap,
+        )
+        p = if hit < 0: readEnd else: hit
+        if p < readEnd and subject[p].uint8 >= 0x80'u8:
+          return handOver()
+    else:
+      while p < readEnd:
+        let b = subject[p].uint8
+        if b in ss.accept:
+          break
+        if b >= 0x80'u8:
+          return handOver()
+        inc p
+    if p >= readEnd:
+      if readEnd < n:
+        return saHandOver
+      # No start left: the search finds nothing, and the scan ends.
+      sc.finished = true
+      m.found = false
+      m.startChar = -1
+      if m.boundaries.len > 0:
+        m.boundaries.setLen(0)
+      return saNone
+    let limit =
+      if ss.qmax < 0:
+        readEnd
+      else:
+        min(readEnd, p + ss.qmax)
+    e = p + 1
+    while e < limit and subject[e].uint8 in ss.accept:
+      inc e
+    if e < limit:
+      if subject[e].uint8 >= 0x80'u8:
+        return handOver()
+    elif e < n and e - p != ss.qmax:
+      # Cut by ``readEnd``, not by ``qmax`` or the subject's end: the run may
+      # go on past what may be read here.
+      return saHandOver
+    if e - p >= ss.qmin:
+      break
+    p = e
+  inc sc.soleHits
+  m.found = true
+  m.startChar = p
+  if m.boundaries.len != 1:
+    m.boundaries.setLen(1)
+  m.boundaries[0] = Span(a: p, b: e)
+  # A run is never empty, so it neither repeats the last report nor needs the
+  # step past an empty match: the scan resumes at its end.
+  sc.prevReported = m.boundaries[0]
+  sc.scanPos = e
+  saFound
+
 proc scanNext*(
     sc: var MatchScanner, ctx: MatchContext, subject: string, regex: Regex, m: var Match
 ): bool =
@@ -693,6 +822,9 @@ proc scanNext*(
   ## ``subject`` must be the string the scanner was initialized over: one of a
   ## different length raises ``ValueError``, one of the same length is not told
   ## apart -- see ``MatchScanner``.
+  ##
+  ## A call answered without running a search, as a [SoleScan] pattern's
+  ## over ASCII text is, leaves ``stepsUsed`` as the last search left it.
   if rfLineMode in regex.flags:
     return scanNextLines(sc, ctx, subject, regex, m)
   if regex.altScan:
@@ -701,6 +833,14 @@ proc scanNext*(
   # costs a store; testing for the scan's first call cost the benchmark +0.15%
   # of its instructions.
   forgetLine(ctx)
+  if regex.hasSoleScan and not sc.soleOff:
+    if not sc.started:
+      # The scan makes no promise until its first search: a call answered
+      # here must drop the region memo as that search would ([forgetRegion]).
+      forgetRegion(ctx)
+    let a = scanNextSole(sc, subject, regex, m)
+    if a != saHandOver:
+      return a == saFound
   scanNextIn(sc, ctx, subject, regex, m, false)
 
 proc takeGap*(sc: var MatchScanner, m: Match): Span =

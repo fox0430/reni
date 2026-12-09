@@ -5,7 +5,7 @@
 ## it.  Its own module because neither of those two can import the other.
 
 import std/unicode
-import types, unicode_utils
+import types, unicode_utils, byte_scan
 
 proc classFoldsApply*(node: Node, flags: RegexFlags): bool {.inline.} =
   ## Whether multi-char folds can apply to a class: a positive bracket class
@@ -95,6 +95,42 @@ proc buildLeafGates*(nodes: seq[Node], flags: RegexFlags): seq[LeafGate] =
     # costs a destroy check and a reset each.
     result[i].singleWay = singleWayLeaf(node, flags)
     result[i].runnable = leafRunAccepts(node, flags, result[i].accept)
+
+proc soleScanOf*(r: Regex): SoleScan =
+  ## ``r``'s [SoleScan], or nil: the pattern is a greedy repeat, taken at
+  ## least once, of a leaf whose [LeafGate] is single-way and runnable, as
+  ## the engine's ``matchNode`` answers it with ``soleRunAnswer``.  Such a
+  ## repeat reads one character a repetition (the runnable kinds are classes
+  ## and types other than ``\X`` and ``\R``), so a run is the same run from
+  ## any start inside it.  Not under ``(?L)``, whose scan fails every start
+  ## on purpose, nor under line mode or ``altScan``, which ``scanNext``
+  ## routes elsewhere first, nor for a leaf that takes no ASCII byte.  Read
+  ## after the gates are built.
+  let ast {.cursor.} = r.ast
+  if ast == nil or ast.kind != nkQuantifier or ast.quantKind != qkGreedy or
+      ast.quantMin < 1:
+    return nil
+  if r.flags * {rfFindLongest, rfLineMode} != {} or r.altScan or r.wholeCalled:
+    return nil
+  let id = ast.quantBody.id.int
+  if id <= 0 or id >= r.leafGates.len:
+    return nil
+  if not r.leafGates[id].singleWay or not r.leafGates[id].runnable:
+    return nil
+  # A leaf that takes no ASCII byte (``\p{Han}``) has every match past
+  # ASCII, which the scan hands over: it would only read each stretch twice.
+  if r.leafGates[id].accept == {}:
+    return nil
+  result = SoleScan(
+    accept: r.leafGates[id].accept,
+    qmin: ast.quantMin,
+    qmax: ast.quantMax,
+    gapSet: r.leafGates[id].accept + {0x80'u8 .. 0xFF'u8},
+  )
+  # The search's own choice for its lead set, whose heavy sets (``\w``) are
+  # met within a few bytes, where a call costs more than the bytes.
+  if r.leadScan.runs > 0:
+    result.gap = initByteSetScan(result.gapSet)
 
 proc foldSourceMask(node: Node, flags: RegexFlags): uint32 =
   ## Bit ``i`` set for each source ``MultiCharFolds[i]`` class ``node``
