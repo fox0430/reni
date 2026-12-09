@@ -98,6 +98,11 @@ suite "the public API is what the README documents":
     check search("FOO", re("foo", {rfSmartCase})).found
     check not search("FOO", re("Foo", {rfSmartCase})).found
 
+  test "hasUpperLiteral answers for a front end's own smart case":
+    check hasUpperLiteral("Foo")
+    check not hasUpperLiteral(r"\p{Lu}foo")
+    check not hasUpperLiteral(r"^\p{Ll}+$")
+
   test "a step limit is reported as RegexLimitError":
     expect RegexLimitError:
       discard search("aaaaaaaaaaaaaaaaaaaaaaaaab", re("(a+)+$"), stepLimit = 1000)
@@ -156,6 +161,7 @@ proc everyEntryPoint(run: int): Hash =
     re(ThreadPatterns[run div ThreadFlags.len], ThreadFlags[run mod ThreadFlags.len])
   let s = ThreadSubject
   var h: Hash = hash(r.captureCount) !& hash(captureIndex(r, "w"))
+  h = h !& hash(hasUpperLiteral(r.pattern, ThreadFlags[run mod ThreadFlags.len]))
   let fm = search(s, r)
   h = h !& hash($fm.boundaries) !& hash(fm.groupCount)
   if fm.found:
@@ -277,6 +283,7 @@ suite "the README's export list is the whole export list":
     mustExport rfCrlf
     mustExport rfWordBeginEnd
     mustExport rfSmartCase
+    mustExport hasUpperLiteral
     mustExport pattern
     mustExport flags
     mustExport captureCount

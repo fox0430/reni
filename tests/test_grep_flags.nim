@@ -155,3 +155,77 @@ suite "rfSmartCase":
   test "a bad pattern raises":
     expect RegexError:
       discard re("(foo", {rfSmartCase})
+
+suite "hasUpperLiteral":
+  test "an uppercase literal answers true":
+    check hasUpperLiteral("Foo")
+    check not hasUpperLiteral("foo")
+    check not hasUpperLiteral(r"\d\.x")
+
+  test "a pattern with no literal answers false, where rfSmartCase keeps case":
+    for p in [r"^\p{Ll}+$", r"\w+", r"^\s*$"]:
+      check not hasUpperLiteral(p)
+      check not folds(p)
+
+  test "it agrees with rfSmartCase on a pattern with a literal":
+    for p in ["foo", "Foo", r"b\x41r", "[A-Z]foo", r"\Sfoo", r"\p{Lu}foo", "ΣA", "σ"]:
+      check hasUpperLiteral(p) == not folds(p)
+
+  test "an escape for one character is a literal":
+    check hasUpperLiteral(r"b\x41r")
+    check hasUpperLiteral(r"\x{41}x")
+    check hasUpperLiteral(r"\101x")
+    check hasUpperLiteral(r"caf\xC3\x89")
+    check not hasUpperLiteral(r"caf\xC3\xA9")
+
+  test "a bracket class's characters and range ends are literals":
+    check hasUpperLiteral("[A-Z]foo")
+    check hasUpperLiteral("[^A]x")
+    check hasUpperLiteral("[a&&A]x")
+    check hasUpperLiteral("[a[B]]x")
+    check not hasUpperLiteral("[a-z]")
+
+  test "class escapes, named classes and properties are not literals":
+    check not hasUpperLiteral(r"\S\W\D\H")
+    check not hasUpperLiteral(r"\p{Lu}foo")
+    check not hasUpperLiteral("[[:upper:]]foo")
+    check not hasUpperLiteral(r"\M-a")
+
+  test "uppercase is the Unicode Uppercase property":
+    check hasUpperLiteral("Σ")
+    check not hasUpperLiteral("σ")
+    check hasUpperLiteral("Ⅰ") # Nl, Other_Uppercase
+    check hasUpperLiteral("Ⓐ") # So, Other_Uppercase
+    check not hasUpperLiteral("ⓐ")
+
+  test "group names, references and comments are not literals":
+    check not hasUpperLiteral(r"(?<Ab>x)\k<Ab>")
+    check not hasUpperLiteral(r"(?<Name>x)(?(Name)y|z)")
+    check not hasUpperLiteral("(?#A comment)x")
+    # Not a group's name: the condition is a pattern of literals.
+    check hasUpperLiteral(r"(?<n>x)(?(Name)y|z)")
+
+  test "flags steer the read":
+    check not hasUpperLiteral("x # A", {rfExtended})
+    check hasUpperLiteral("x # A")
+    check not hasUpperLiteral("(?x) x # A")
+    check hasUpperLiteral("Foo", {rfIgnoreCase})
+    check not hasUpperLiteral("(?i)foo")
+    check hasUpperLiteral("(?i)Foo")
+
+  test "a pattern that does not parse raises":
+    expect RegexError:
+      discard hasUpperLiteral("(Foo")
+    expect RegexError:
+      discard hasUpperLiteral("Foo)")
+    expect RegexError:
+      discard hasUpperLiteral("\xFFA")
+    expect RegexError:
+      discard hasUpperLiteral("Foo", {rfCrlf})
+
+  test "rfSmartCase in the flags does not change the answer":
+    for p in ["foo", "Foo", r"\w+", r"(?<Ab>x)\k<Ab>"]:
+      check hasUpperLiteral(p, {rfSmartCase}) == hasUpperLiteral(p)
+
+  test "a titlecase letter is not uppercase":
+    check not hasUpperLiteral("ǅ")
