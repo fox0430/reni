@@ -104,8 +104,9 @@ proc soleScanOf*(r: Regex): SoleScan =
   ## and types other than ``\X`` and ``\R``), so a run is the same run from
   ## any start inside it.  Not under ``(?L)``, whose scan fails every start
   ## on purpose, nor under line mode or ``altScan``, which ``scanNext``
-  ## routes elsewhere first, nor for a leaf that takes no ASCII byte.  Read
-  ## after the gates are built.
+  ## routes elsewhere first.  A leaf that takes no ASCII byte
+  ## (``\p{Han}``) is read through its [WideMemo].  Read after the gates are
+  ## built.
   let ast {.cursor.} = r.ast
   if ast == nil or ast.kind != nkQuantifier or ast.quantKind != qkGreedy or
       ast.quantMin < 1:
@@ -117,14 +118,11 @@ proc soleScanOf*(r: Regex): SoleScan =
     return nil
   if not r.leafGates[id].singleWay or not r.leafGates[id].runnable:
     return nil
-  # A leaf that takes no ASCII byte (``\p{Han}``) has every match past
-  # ASCII, which the scan hands over: it would only read each stretch twice.
-  if r.leafGates[id].accept == {}:
-    return nil
   result = SoleScan(
     accept: r.leafGates[id].accept,
     qmin: ast.quantMin,
     qmax: ast.quantMax,
+    leaf: id,
     gapSet: r.leafGates[id].accept + {0x80'u8 .. 0xFF'u8},
   )
   # The search's own choice for its lead set, whose heavy sets (``\w``) are

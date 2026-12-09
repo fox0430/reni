@@ -5765,12 +5765,81 @@ template pastAsciiEnd(ctx: MatchContext, body: Node): int =
   else:
     charTypeAdvance(ctx, body.charType)
 
-proc allocWidePage(page: var seq[WideRow]) {.noinline.} =
-  ## A [WideMemo] page, its 64 rows unanswered.  Out of line: a run meets a
-  ## page's first character once.
-  page = newSeq[WideRow](64)
+proc wideLeafHolds*(node: Node, code: int32, byteLen: int, flags: RegexFlags): bool =
+  ## Whether a runnable single-way class or type ``node`` takes, under
+  ## ``flags``, a well-formed character of two or three bytes, ``byteLen``,
+  ## whose code point ``code`` is U+0080 or above: [pastAsciiEnd]'s answer
+  ## there, read without a context, for ``api``'s scan to fill a
+  ## [WideMemo] with.  Outside release builds the scan checks each answer
+  ## against [pastAsciiEnd] ([checkWideLeafHolds]), and the memo's readers
+  ## check what they read.
+  if node.kind == nkCharClass:
+    let r = Rune(code)
+    var anyMatch = false
+    if node.solePropOk:
+      anyMatch =
+        matchUnicodeProp(r, node.atoms[0].prop, flags) ==
+        (node.atoms[0].kind == ccUnicodeProp)
+    else:
+      for atom in node.atoms:
+        if node.bracketClass and matchCcAtomWithFold(r, atom, flags):
+          anyMatch = true
+          break
+        elif not node.bracketClass and matchCcAtom(r, atom, flags):
+          anyMatch = true
+          break
+    return anyMatch != node.negated
+  let classifiable = codeIsClassifiable(code, byteLen)
+  let r = Rune(code)
+  case node.charType
+  of ctDot:
+    rfMultiLine in flags or not (classifiable and code == 0x0A)
+  of ctNotNewline:
+    not (classifiable and code == 0x0A)
+  of ctWord:
+    isWordChar(r, rfAsciiWord in flags or rfAsciiPosix in flags)
+  of ctNotWord:
+    not isWordChar(r, rfAsciiWord in flags or rfAsciiPosix in flags)
+  of ctDigit:
+    classifiable and isDigitChar(r, rfAsciiDigit in flags or rfAsciiPosix in flags)
+  of ctNotDigit:
+    not (
+      classifiable and isDigitChar(r, rfAsciiDigit in flags or rfAsciiPosix in flags)
+    )
+  of ctSpace:
+    classifiable and isSpaceChar(r, rfAsciiSpace in flags or rfAsciiPosix in flags)
+  of ctNotSpace:
+    not (
+      classifiable and isSpaceChar(r, rfAsciiSpace in flags or rfAsciiPosix in flags)
+    )
+  of ctHexDigit:
+    classifiable and isHexDigitChar(r)
+  of ctNotHexDigit:
+    not (classifiable and isHexDigitChar(r))
+  of ctAnyChar:
+    true
+  of ctNewlineSeq, ctGraphemeCluster:
+    false # not runnable
 
-const WideMemoAfter = 32'i32
+when not defined(release):
+  proc checkWideLeafHolds*(
+      node: Node, subject: string, p: int, flags: RegexFlags, held: bool
+  ) =
+    ## Asserts [wideLeafHolds]'s answer ``held`` on the character at ``p``
+    ## is [pastAsciiEnd]'s, read through a context of its own with no gates:
+    ## ``api``'s scan fills the memo from it, and an entry the engine never
+    ## reads back would otherwise go unchecked.
+    let ctx = MatchContext()
+    ctx.subject = toSubject(subject)
+    ctx.absentEnd = subject.len
+    ctx.lookLimit = subject.len
+    ctx.flags = flags
+    ctx.boundFlags = flags
+    ctx.pos = p
+    doAssert (pastAsciiEnd(ctx, node) >= 0) == held,
+      "wideLeafHolds disagrees with the leaf at byte " & $p
+
+const WideMemoAfter* = 32'i32
   ## Runs and lead tests past ASCII a leaf answers the long way before its
   ## [WideMemo] is made.  Compiling a pattern and searching one line of
   ## about 30 characters of CJK text cost +8.8% ``Ir`` with the memo made at
@@ -5787,11 +5856,8 @@ proc wideMemoFor(ctx: MatchContext, body: Node): ptr WideMemoObj =
       (body.kind == nkCharType and body.charType == ctGraphemeCluster):
     return nil
   let gate = ctx.gateAt(body.id)
-  if gate.wide == nil:
-    if gate.wideAsked < WideMemoAfter:
-      inc gate.wideAsked
-      return nil
-    gate.wide = WideMemo()
+  if not askWideMemo(gate, WideMemoAfter):
+    return nil
   cast[ptr WideMemoObj](gate.wide)
 
 template wideEnd(ctx: MatchContext, body: Node, memo: ptr WideMemoObj): int =
@@ -5820,11 +5886,11 @@ template wideEnd(ctx: MatchContext, body: Node, memo: ptr WideMemoObj): int =
             (int(ctx.subject[p + 1].uint8 and 0x3F'u8) shl 6) or
             int(ctx.subject[p + 2].uint8 and 0x3F'u8)
       if code >= 0x80:
-        let page = addr memo.pages[code shr 12]
+        let page = widePage(memo, code)
         if page[].len == 0:
           allocWidePage(page[])
-        row = addr page[][(code shr 6) and 63]
-        bit = 1'u64 shl (code and 63)
+        row = wideRow(page, code)
+        bit = wideBit(code)
         if (row.known and bit) != 0:
           n =
             if (row.held and bit) != 0:
