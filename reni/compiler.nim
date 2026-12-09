@@ -6830,6 +6830,34 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # has no ``(?:...)`` at all.
   if p.sawPlainGroup:
     flattenLiteralGroups(ast)
+  # A flag group spanning the whole pattern, ``(?i)RESULT`` or ``(?i:...)``,
+  # is the pattern compiled under its flags: lift them, so the matcher starts
+  # under them and every pass that keys on ``Regex.flags`` (the leaf gates,
+  # the in-place answers) sees the body, not a group it would run in the
+  # machine.  Plain groups and one-child sequences around it are looked
+  # through, as [hasTopLevelFindLongest] does.  Not under a call, which may
+  # run the whole pattern (``\g<0>``) from inside a group that turned a flag
+  # back, nor past a grapheme mode, which is no flag.  ``rfExtended`` is
+  # left as given: it only steers the parse, which is done, and
+  # ``re(r.pattern, r.flags)`` has to parse the pattern the same way again.
+  if not p.sawCall:
+    var n = ast
+    while n != nil:
+      case n.kind
+      of nkGroup:
+        n = n.groupBody
+      of nkConcat:
+        if n.children.len != 1:
+          break
+        n = n.children[0]
+      of nkFlagGroup:
+        if n.flagBody == nil or n.graphemeMode != gmNone:
+          break
+        flags = (flags + (n.flagsOn - {rfExtended})) - (n.flagsOff - {rfExtended})
+        n = n.flagBody
+        ast = n
+      else:
+        break
   var namedCaptures = p.namedCaptures
   var captureCount = p.captureCount
   # Bare-name conditions, now that every group name is known.  One that
@@ -6914,7 +6942,9 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     markAbsents(ast)
   # ``p.currentFlags`` only carries the isolated ``(?L)`` spelling: scoped
   # groups restore ``p.flags`` on exit. A scoped ``(?L:...)`` that spans the
-  # whole pattern is the same global option, so lift it from the AST.
+  # whole pattern is the same global option.  The loop above already lifted
+  # it into ``flags`` unless the pattern holds a call or the group sits under
+  # a grapheme mode; this walk catches those two, as it looks past both.
   let scopedLongest = hasTopLevelFindLongest(ast)
   let finalFlags =
     flags + (p.currentFlags * {rfFindLongest}) +

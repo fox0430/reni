@@ -138,9 +138,16 @@ suite "rfSmartCase":
     check not folds(r"(?<=A)x")
 
   test "an inline flag still wins":
+    # Smart case turns folding on, and the ``(?-i)`` spanning the pattern,
+    # lifted into the flags, turns it off again.
     let r = re("(?-i)foo", {rfSmartCase})
-    check rfIgnoreCase in r.flags
+    check rfIgnoreCase notin r.flags
     check not search("FOO", r).found
+    # One that does not span the pattern stays in the tree.
+    let s = re("x(?-i)foo", {rfSmartCase})
+    check rfIgnoreCase in s.flags
+    check search("Xfoo", s).found
+    check not search("XFOO", s).found
 
   test "rfIgnoreCase given as well folds regardless":
     check rfIgnoreCase in re("Foo", {rfSmartCase, rfIgnoreCase}).flags

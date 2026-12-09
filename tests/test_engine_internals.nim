@@ -474,9 +474,11 @@ suite "case folding widens what a pattern character can consume":
     # So a pair there is fixed-length, and a fold source one character wide
     # (``ß``, ``ẞ``, or a 4-byte overlong form of either).
     check search("FIx", re("(?i)(?<=fi)x")).matchSpan == 2 .. 3
-    check lengthBounds(re("(?i)fi").ast, {}, behind = true) ==
+    let fi = re("(?i)fi")
+    check lengthBounds(fi.ast, fi.flags, behind = true) ==
       LenBounds(maxLen: 2, fixedLen: 2)
-    check lengthBounds(re("(?i)ß").ast, {}, behind = true) ==
+    let sharpS = re("(?i)ß")
+    check lengthBounds(sharpS.ast, sharpS.flags, behind = true) ==
       LenBounds(maxLen: 4, fixedLen: -1)
     check search("\xF0\x81\xBA\x9Ex", re("(?i)(?<=ẞ)x")).matchSpan == 4 .. 5
     # A look-behind inside a look-ahead is read the same way.
@@ -2375,12 +2377,15 @@ suite "a lazy repeat of a single-way leaf is a scan, not a choice per rep":
 
   test "a body or a leaf with two ways to match keeps the general path":
     # Under (?i) ``a`` also matches ``A`` and ``ß`` matches ``ss``, so one
-    # variant no longer decides the body or the leaf test.  A leading ``(?i)``
-    # is an isolated flag group, and a scoped ``(?i:...)`` restores the flags
-    # on its way out, so neither reaches the flags the annotation is chosen
-    # under: it is the matcher's own check on the flags in force that refuses
-    # these, and the annotation is there.
-    check lazyScanned("(?i)a*?B")
+    # variant no longer decides the body or the leaf test.  A ``(?i)`` that
+    # spans the pattern is lifted into the flags the annotation is chosen
+    # under, which refuse it there.  One further in is an isolated flag group,
+    # and a scoped ``(?i:...)`` restores the flags on its way out, so neither
+    # reaches those flags: it is the matcher's own check on the flags in force
+    # that refuses these, and the annotation is there.
+    check not lazyScanned("(?i)a*?B")
+    check lazyScanned("x(?i)a*?B")
+    check search("xaab", re("x(?i)a*?B")).boundaries[0] == 0 .. 4
     check search("aab", re("(?i)a*?B")).boundaries[0] == 0 .. 3
     check search("aAab", re("(?i)a*?b")).boundaries[0] == 0 .. 4
     check search("\xC3\x9Fss", re("(?i)\xC3\x9F*?ss")).boundaries[0] == 0 .. 2
@@ -2395,7 +2400,8 @@ suite "a lazy repeat of a single-way leaf is a scan, not a choice per rep":
     # Under (?i) a class is not one test, and the scan's leaf test reads the
     # fold variant rather than the plain byte.  The annotation is there, so
     # only the gates keep this case off the scan.
-    check lazyScanned("(?i)a*?[b]")
+    check lazyScanned("x(?i)a*?[b]")
+    check search("xaab", re("x(?i)a*?[b]")).boundaries[0] == 0 .. 4
     check search("aab", re("(?i)a*?[b]")).boundaries[0] == 0 .. 3
 
   test "the leaf has to be one the continuation cannot get past":
@@ -3766,9 +3772,10 @@ suite "a group whose body cannot change the flags":
 
   test "a flag writer anywhere below clears the bit":
     # Both spellings, at the top of the body and buried under a quantifier,
-    # an alternation and a lookaround.
-    check groupBits(r"(?:(?i)a)") == @[false]
-    check groupBits(r"(?:(?i:a))") == @[false]
+    # an alternation and a lookaround.  The ``x`` keeps the group from
+    # spanning the pattern, which would lift its flag group into the flags.
+    check groupBits(r"x(?:(?i)a)") == @[false]
+    check groupBits(r"x(?:(?i:a))") == @[false]
     check groupBits(r"(?:(a(?i)b)*)") == @[false, false]
     check groupBits(r"(?:x|(?i)y)") == @[false]
     check groupBits(r"(?:(?=(?i)a)b)") == @[false]
@@ -3878,9 +3885,11 @@ suite "a whole pattern that is one greedy run of a leaf":
     true
 
   test "the answer agrees with the machine's":
-    # Flags go in as compile options: a leading ``(?i)`` makes the root a
-    # flag group, which never takes the path.  ``takes`` pins which entries
-    # reach it, so one that stops reaching it fails here, not silently.
+    # A flag group spanning the pattern is lifted into the flags, so
+    # ``(?i)k+`` takes the path as ``k+`` under ``rfIgnoreCase`` does; one
+    # that does not span it keeps the root a sequence, which never takes it.
+    # ``takes`` pins which entries reach it, so one that stops reaching it
+    # fails here, not silently.
     const cases: seq[(string, set[RegexFlag], bool)] = @[
       ("[^ \\n]+", {}, true),
       ("[0-9]+", {}, true),
@@ -3915,8 +3924,10 @@ suite "a whole pattern that is one greedy run of a leaf":
       ("\\d+", {rfAsciiDigit}, true),
       ("\\s+", {rfAsciiSpace}, true),
       ("[[:alpha:]]+", {rfAsciiPosix}, true),
-      ("(?i)k+", {}, false),
-      ("(?m).+", {}, false),
+      ("(?i)k+", {}, true),
+      ("(?m).+", {}, true),
+      ("(?i:k+)", {}, true),
+      ("(?i)[a-z]+", {}, false),
       # Runs past ASCII: ``qmax`` reached between two such characters, a
       # negated property, a bracket class, Alpha's Other_Alphabetic.
       ("\\p{L}{2,3}", {}, true),

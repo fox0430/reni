@@ -111,6 +111,12 @@ suite "the public API is what the README documents":
     check rfIgnoreCase in r.flags
     check search("A", r).found
 
+  test "flags hold a flag group spanning the pattern":
+    check rfIgnoreCase notin re("(?-i)a", {rfIgnoreCase}).flags
+    check rfIgnoreCase in re("(?i)a").flags
+    check rfIgnoreCase in re("(?i)Foo", {rfSmartCase}).flags
+    check rfIgnoreCase notin re("Foo", {rfSmartCase}).flags
+
   test "a span compares against a slice and prints":
     check span(1, 3) == 1 .. 3
     check $span(1, 3) == "1 .. 3"

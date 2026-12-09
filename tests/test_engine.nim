@@ -4878,11 +4878,16 @@ suite "literal alternation trie":
     # Folding for the whole match is known when the tree is annotated, so no
     # trie is built at all.
     check not hasTrie("(int|int8|uint|float)", {rfIgnoreCase})
-    # A ``(?i)`` inside the pattern is not: the tree is annotated once, under
-    # no particular position's flags, so the trie is built and the matcher is
+    # So is a ``(?i)`` spanning the whole pattern, which is lifted into the
+    # flags the pattern is compiled under.
+    check not hasTrie("(?i)(int|int8|uint|float)")
+    check not hasTrie("(?i:int|int8|uint|float)")
+    # A ``(?i)`` further in is not: the tree is annotated once, under no
+    # particular position's flags, so the trie is built and the matcher is
     # what refuses it -- which it must, since the branches would then have to
     # match folded.
-    check hasTrie("(?i)(int|int8|uint|float)")
+    check hasTrie("x(?i)(int|int8|uint|float)")
+    check search("xINT8", re("x(?i)(int8|int)")).matchSpan == 0 .. 5
     check search("INT8", re("(?i)(int8|int)")).matchSpan == 0 .. 4
     check search("Int", re("(?i)(int8|int)")).matchSpan == 0 .. 3
     check search("uINT", re("(?i)(int|uint)\\b")).matchSpan == 0 .. 4
