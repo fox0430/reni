@@ -6791,39 +6791,71 @@ proc scanSmartCase(node: Node, s: var SmartCaseScan) =
     for c in node.childNodes:
       scanSmartCase(c, s)
 
-proc smartCaseFolds(p: var Parser, ast: Node): bool =
-  ## Whether ``rfSmartCase`` turns folding on for ``ast``, which ``p`` parsed
-  ## without ``rfIgnoreCase``: it holds a literal, and no uppercase one.
-  ## When it folds, [re] throws the tree away and parses again, since the
-  ## parser reads the flag (the shape of an absent operator's expression);
-  ## when it does not, [re] compiles this tree.  Bare-name conditions are
+proc scanLiterals(p: var Parser, ast: Node): SmartCaseScan =
+  ## The literals of ``ast``, which ``p`` parsed.  Bare-name conditions are
   ## resolved here, so a ``(?(Name)...)`` naming a group reads no literal,
   ## and ``p.sawGroupRead`` records one that became a reference, as [re]'s
   ## own pass would.
   if p.sawBareNameCondition and p.namedCaptures.len > 0:
     if resolveBareNameConditions(ast, p.namedCaptures):
       p.sawGroupRead = true
-  var s: SmartCaseScan
-  scanSmartCase(ast, s)
+  scanSmartCase(ast, result)
+
+proc smartCaseFolds(p: var Parser, ast: Node): bool =
+  ## Whether ``rfSmartCase`` turns folding on for ``ast``, which ``p`` parsed
+  ## without ``rfIgnoreCase``: it holds a literal, and no uppercase one.
+  ## When it folds, [re] throws the tree away and parses again, since the
+  ## parser reads the flag (the shape of an absent operator's expression);
+  ## when it does not, [re] compiles this tree.
+  let s = scanLiterals(p, ast)
   s.literal and not s.upper
+
+proc readPattern(pattern: string, flags: var RegexFlags, p: var Parser): Node =
+  ## The tree [re] compiles for ``pattern``, read by ``p``: the flag checks,
+  ## the UTF-8 check, the parse, ``rfSmartCase``'s second parse with
+  ## ``rfIgnoreCase`` (added to ``flags``) when it folds, and the check that
+  ## the parse read the whole pattern.  [hasUpperLiteral] reads a pattern
+  ## through here too, so the two cannot drift apart.
+  # Nim 2.0.2 leaves a ref ``result`` uninitialized when the proc raises
+  # before assigning it, and the caller then destroys that garbage pointer.
+  result = nil
+  if rfCrlf in flags and rfLineMode notin flags:
+    raise newException(RegexError, "rfCrlf requires rfLineMode")
+  validateUtf8(pattern)
+  p = initParser(pattern, flags)
+  result = p.parseRegex()
+  if rfSmartCase in flags and rfIgnoreCase notin flags and smartCaseFolds(p, result):
+    flags.incl rfIgnoreCase
+    p = initParser(pattern, flags)
+    result = p.parseRegex()
+  if not p.atEnd:
+    raise newException(RegexError, "unexpected character at position " & $p.position)
+
+proc hasUpperLiteral*(pattern: string, flags: RegexFlags = {}): bool =
+  ## Whether ``pattern``, read as ``re(pattern, flags)`` reads it, writes out
+  ## an uppercase character.  Literals and uppercase are counted as
+  ## ``rfSmartCase`` counts them, which is ripgrep's rule: a character
+  ## written as an escape (``\x41``, ``[\x41]``) counts, and only letters
+  ## with the Unicode Uppercase property do, so a titlecase letter such as
+  ## ``ǅ`` does not.  This is the half of the rule a front end with a rule
+  ## of its own needs: one that folds a pattern with no uppercase letter
+  ## even when it has no literal at all, where ``rfSmartCase`` keeps the
+  ## case of one with no literal.  Raises ``RegexError`` when ``pattern``
+  ## does not parse; one it answers for may still be one [re] rejects in a
+  ## later check (an unknown group reference, for one).
+  var flags = flags - {rfSmartCase}
+  var p: Parser
+  let ast = readPattern(pattern, flags, p)
+  scanLiterals(p, ast).upper
 
 proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   ## Compile a reusable pattern. With ``rfCaptureGroup``, ordinary groups keep
   ## their numbers even when named groups exist, and numbered references stay
   ## available. This corresponds to Oniguruma's ``ONIG_OPTION_CAPTURE_GROUP``;
   ## without it, named groups retain Oniguruma's default capture behavior.
-  if rfCrlf in flags and rfLineMode notin flags:
-    raise newException(RegexError, "rfCrlf requires rfLineMode")
-  validateUtf8(pattern)
   var flags = flags
-  var p = initParser(pattern, flags)
-  var ast = p.parseRegex()
-  if rfSmartCase in flags and rfIgnoreCase notin flags and smartCaseFolds(p, ast):
-    flags.incl rfIgnoreCase
-    p = initParser(pattern, flags)
-    ast = p.parseRegex()
-  if not p.atEnd:
-    raise newException(RegexError, "unexpected character at position " & $p.position)
+  var p: Parser
+  var ast = readPattern(pattern, flags, p)
   p.validateLeadingOnlyPosition(ast)
   # Before anything else reads the tree, and before unnamed captures are
   # demoted into groups.  See [flattenLiteralGroups].  Skipped when the pattern

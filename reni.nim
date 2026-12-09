@@ -44,7 +44,8 @@
 ##   importing ``reni/types`` directly.
 ## - `compiler <reni/compiler.html>`_ — Pattern compilation entry point.
 ##   Exposes ``re(pattern, flags)`` which parses, validates, and optimizes
-##   a pattern into a reusable ``Regex``.
+##   a pattern into a reusable ``Regex``, and ``hasUpperLiteral`` for a
+##   front end's own smart case.
 ## - `api <reni/api.html>`_ — High-level matching API: ``search``,
 ##   ``searchBackward``, ``matchAt``, ``findAll``, ``replace``, ``split``,
 ##   plus ``Match`` / capture-group accessors.

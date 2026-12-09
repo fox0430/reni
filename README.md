@@ -200,6 +200,21 @@ assert search("FOO", re("foo", {rfSmartCase})).found
 assert not search("FOO", re("Foo", {rfSmartCase})).found
 ```
 
+`hasUpperLiteral` answers the half of that rule a front end with a rule of
+its own needs: whether a pattern, read as `re(pattern, flags)` reads it,
+writes out an uppercase literal, counted as `rfSmartCase` counts it. That is
+ripgrep's count: an escaped code such as `\x41` is an uppercase literal, and
+a titlecase letter such as `ǅ` is not. A front end that also folds a pattern
+holding no literal at all passes `rfIgnoreCase` itself when this answers
+false. A pattern that does not parse raises `RegexError`; one it answers for
+may still be one `re` rejects in a later check, such as `\1` with no group 1.
+
+```nim
+assert hasUpperLiteral("Foo")
+assert not hasUpperLiteral(r"\p{Lu}foo")
+assert not hasUpperLiteral(r"^\p{Ll}+$") # rfSmartCase keeps its case
+```
+
 ### Match at position
 
 ```nim
