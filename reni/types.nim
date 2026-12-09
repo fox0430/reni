@@ -1577,7 +1577,8 @@ type
     soleScan: SoleScan
       ## Where not nil, the whole pattern is a greedy repeat of a leaf whose
       ## ASCII bytes one set decides, at least once: a scan reads its
-      ## matches over ASCII text itself ([scanNextSole]).  Behind a ref, as
+      ## matches itself ([scanNextSole]), characters past ASCII through the
+      ## leaf's [WideMemo].  Behind a ref, as
       ## ``lineTailScan``.  Last, for the reason ``repeatCopies`` gives.
 
   SoleScan* = ref object
@@ -1586,6 +1587,9 @@ type
     accept*: set[uint8] ## The ASCII bytes a repetition takes, the gate's.
     qmin*: int ## ``quantMin``, at least one.
     qmax*: int ## ``quantMax``; -1 is unbounded.
+    leaf*: int
+      ## The leaf's node id: its [LeafGate]'s [WideMemo] answers characters
+      ## past ASCII the search has met.
     gapSet*: set[uint8]
       ## ``accept`` and every byte past ASCII: where the read of a gap
       ## between runs stops.
@@ -1710,6 +1714,45 @@ proc nodes*(r: Regex): lent seq[Node] {.inline.} =
 proc leafGates*(r: Regex): lent seq[LeafGate] {.inline.} =
   ## **Internal API.** Per-node repeat-entry answers; see ``Regex.leafGates``.
   r.leafGates
+
+proc askWideMemo*(gate: ptr LeafGate, after: int32): bool {.inline.} =
+  ## **Internal API.** Whether ``gate`` has its [WideMemo], counting the ask
+  ## while it has none and making it once ``after`` asks were counted.  The
+  ## one rule the matcher and ``api``'s scan of a [SoleScan] both follow, so
+  ## the scan's sole/hand-over choice keeps the matcher's.
+  if gate.wide == nil:
+    if gate.wideAsked < after:
+      inc gate.wideAsked
+      return false
+    gate.wide = WideMemo()
+  true
+
+proc allocWidePage*(page: var seq[WideRow]) {.noinline.} =
+  ## **Internal API.** A [WideMemo] page, its 64 rows unanswered.  Out of
+  ## line: a run meets a page's first character once.
+  page = newSeq[WideRow](64)
+
+template widePage*(memo: ptr WideMemoObj, code: int): ptr seq[WideRow] =
+  ## **Internal API.** The page of ``memo`` holding code point ``code``
+  ## (U+0080..U+FFFF); empty until [allocWidePage] made it.
+  addr memo.pages[code shr 12]
+
+template wideRow*(page: ptr seq[WideRow], code: int): ptr WideRow =
+  ## **Internal API.** The row of a made ``page`` holding ``code``; its bit
+  ## is [wideBit].
+  addr page[][(code shr 6) and 63]
+
+template wideBit*(code: int): uint64 =
+  ## **Internal API.** ``code``'s bit in its [wideRow].
+  1'u64 shl (code and 63)
+
+proc soleMemoAsk*(r: Regex, leaf: int, after: int32): bool {.noinline.} =
+  ## **Internal API.** For ``api``'s scan of a [SoleScan] that met a
+  ## character past ASCII while leaf ``leaf`` has no [WideMemo]:
+  ## [askWideMemo] on its gate.  Written through the pattern as the matcher
+  ## writes its gates (a [LeafGate] is written after the pattern compiled):
+  ## ``r`` is the caller's, never a copy, being an object this large.
+  askWideMemo(cast[ptr LeafGate](unsafeAddr r.leafGates[leaf]), after)
 
 proc setLeafGates*(r: var Regex, gates: sink seq[LeafGate]) {.inline.} =
   ## **Internal API.** Fill in [LeafGate]s.  Not ``initRegex``'s business: it

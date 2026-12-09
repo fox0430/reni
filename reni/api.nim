@@ -688,29 +688,251 @@ proc scanNextFold(
 
 const SoleMissRatio = 32
   ## [scanNextSole] stands down for the rest of a scan once its hand-overs at
-  ## a byte past ASCII, times this, pass the matches it read itself, from the
-  ## second hand-over on: there each hand-over reads its stretch twice.  One
-  ## at the step limit's window does not count: it read at most a quarter of
-  ## the limit, and stands for nothing about the text.
+  ## a character no memo answers ([WideNever]), times this, pass the matches
+  ## it read itself, from the second hand-over on: there each hand-over reads
+  ## its stretch twice.  One at the step limit's window does not count: it
+  ## read at most a quarter of the limit, and stands for nothing about the
+  ## text.  Nor does one before the leaf's memo is made: those are at most
+  ## ``WideMemoAfter`` for the pattern.
 
 type SoleAnswer = enum
   saNone ## No match is left: the scan has ended.
   saFound ## A match is in ``m``.
   saHandOver ## The search answers this call.
 
+template soleHandOver(sc: var MatchScanner): SoleAnswer =
+  ## A hand-over at a character [scanNextSole] could not answer.
+  inc sc.soleMisses
+  # The first hand-over alone never stands down: a byte-order mark or one
+  # emoji at the top of an ASCII file would cost the whole scan.
+  if sc.soleMisses > 1 and sc.soleMisses * SoleMissRatio > sc.soleHits:
+    sc.soleOff = true
+  saHandOver
+
+const
+  WideUnknown = -2 ## [soleWideEnd]: the leaf has not answered on this code point yet.
+  WideNever = -3
+    ## [soleWideEnd]: no memo answers this character: four bytes, a stray or
+    ## malformed byte, an overlong form below U+0080, or cut by the
+    ## subject's end.
+  WideCut = -4
+    ## [soleWideEnd]: the character runs past ``readEnd`` before the
+    ## subject's end, the step limit's window: a plain hand-over, which says
+    ## nothing about the text ([SoleMissRatio]).
+
+proc soleWideEnd(
+    subject: string, p, readEnd: int, memo: ptr WideMemoObj, skip: var int
+): int {.inline.} =
+  ## The end of the leaf's repetition on the character of two or three bytes
+  ## at ``p``, as the leaf's [WideMemo] recorded it: ``p`` plus its length,
+  ## or -1 when the leaf refuses it, with ``skip`` that length either way.
+  ## Otherwise [WideUnknown], [WideNever] or [WideCut].  The memo's code point is the
+  ## one the engine's ``wideEnd`` decodes; the continuation bytes are checked
+  ## here as well, so the character is one whose bytes a failed search start
+  ## steps over together.
+  let b0 = subject[p].uint8
+  if b0 < 0xC2'u8 or b0 >= 0xF0'u8:
+    return WideNever
+  let w = if b0 < 0xE0'u8: 2 else: 3
+  if p + w > readEnd:
+    return (if p + w <= subject.len: WideCut else: WideNever)
+  let b1 = subject[p + 1].uint8
+  if (b1 and 0xC0'u8) != 0x80'u8:
+    return WideNever
+  var code: int
+  if w == 2:
+    code = (int(b0 and 0x1F'u8) shl 6) or int(b1 and 0x3F'u8)
+  else:
+    let b2 = subject[p + 2].uint8
+    if (b2 and 0xC0'u8) != 0x80'u8:
+      return WideNever
+    code =
+      (int(b0 and 0x0F'u8) shl 12) or (int(b1 and 0x3F'u8) shl 6) or int(b2 and 0x3F'u8)
+  if code < 0x80:
+    return WideNever
+  if memo == nil:
+    return WideUnknown
+  let page = widePage(memo, code)
+  if page[].len == 0:
+    return WideUnknown
+  let row = wideRow(page, code)
+  let bit = wideBit(code)
+  if (row.known and bit) == 0:
+    return WideUnknown
+  skip = w
+  if (row.held and bit) != 0:
+    p + w
+  else:
+    -1
+
+proc soleWideFill(
+    regex: Regex, subject: string, p: int, memo: ptr WideMemoObj, skip: var int
+): int {.noinline.} =
+  ## [soleWideEnd] for a character it found [WideUnknown], answered by
+  ## ``wideLeafHolds`` and recorded in the memo, its page made if need be.
+  let b0 = subject[p].uint8
+  let w = if b0 < 0xE0'u8: 2 else: 3
+  var code: int32
+  var next: int
+  discard decodeAt(subject, p, code, next)
+  let page = widePage(memo, code)
+  if page[].len == 0:
+    allocWidePage(page[])
+  let row = wideRow(page, code)
+  let bit = wideBit(code)
+  let leaf {.cursor.} = regex.nodes[regex.soleScan.leaf]
+  let held = wideLeafHolds(leaf, code, w, regex.flags)
+  when not defined(release):
+    checkWideLeafHolds(leaf, subject, p, regex.flags, held)
+  row.known = row.known or bit
+  skip = w
+  if held:
+    row.held = row.held or bit
+    p + w
+  else:
+    -1
+
+proc scanNextSoleWide(
+    sc: var MatchScanner,
+    subject: string,
+    regex: Regex,
+    m: var Match,
+    readEnd: int,
+    runStart0, pos0: int,
+): SoleAnswer {.noinline.} =
+  ## [scanNextSole] from a byte past ASCII at ``pos0``: between runs when
+  ## ``runStart0`` is -1, else inside the run from ``runStart0``, every
+  ## character of which so far is ASCII.  Characters of two or three bytes
+  ## are answered from the leaf's [WideMemo] ([soleWideEnd]), and the run
+  ## counts characters, not bytes, against ``qmin`` and ``qmax``.  Hands
+  ## over at a character the memo does not answer.  Out of line: an ASCII
+  ## text's scan does not pay for it.
+  let ss {.cursor.} = regex.soleScan
+  let n = subject.len
+  # Borrowed, as the engine's ``wideMemoFor`` does: a ``ref`` local costs a
+  # reference count each way.
+  var memo = cast[ptr WideMemoObj](regex.leafGates[ss.leaf].wide)
+  template unknown(): int =
+    # Made here once ``WideMemoAfter`` asks were counted, the search's and
+    # these together, as the search makes it: a leaf the search never asks
+    # about past ASCII (``\d`` between runs) still gets one.  Before that
+    # the search answers, and the hand-over says nothing about the text.
+    if memo == nil:
+      if not soleMemoAsk(regex, ss.leaf, WideMemoAfter):
+        return saHandOver
+      memo = cast[ptr WideMemoObj](regex.leafGates[ss.leaf].wide)
+    soleWideFill(regex, subject, p, memo, skip)
+
+  var runStart = runStart0
+  var p = pos0
+  var count =
+    if runStart >= 0:
+      pos0 - runStart0
+    else:
+      0
+  var skip = 0
+  while true:
+    if runStart < 0:
+      # The next start: a byte the gate takes, or a character the memo holds.
+      while p < readEnd:
+        let b = subject[p].uint8
+        if b < 0x80'u8:
+          if b in ss.accept:
+            break
+          if ss.gap.runs > 0:
+            # The rest of an ASCII stretch in one call, as [scanNextSole]
+            # reads it: byte by byte, a leaf that takes no ASCII byte
+            # (``\p{Han}``) read mostly-ASCII text 7-10x slower than the
+            # search.
+            let hit = findAnyByte(
+              cast[ptr UncheckedArray[char]](unsafeAddr subject[0]),
+              p + 1,
+              readEnd,
+              ss.gapSet,
+              ss.gap,
+            )
+            p = if hit < 0: readEnd else: hit
+          else:
+            inc p
+        else:
+          var r = soleWideEnd(subject, p, readEnd, memo, skip)
+          if r == WideUnknown:
+            r = unknown()
+          if r >= 0:
+            break
+          if r == WideNever:
+            return soleHandOver(sc)
+          if r == WideCut:
+            return saHandOver
+          p += skip
+      if p >= readEnd:
+        if readEnd < n:
+          return saHandOver
+        sc.finished = true
+        m.found = false
+        m.startChar = -1
+        if m.boundaries.len > 0:
+          m.boundaries.setLen(0)
+        return saNone
+      runStart = p
+      count = 0
+    # The run: as long as the gate or the memo takes characters, up to qmax.
+    var cut = false
+    while true:
+      if ss.qmax >= 0 and count >= ss.qmax:
+        break
+      if p >= readEnd:
+        cut = true
+        break
+      let b = subject[p].uint8
+      if b < 0x80'u8:
+        if b notin ss.accept:
+          break
+        inc p
+      else:
+        var r = soleWideEnd(subject, p, readEnd, memo, skip)
+        if r == WideUnknown:
+          r = unknown()
+        if r == -1:
+          break
+        if r == WideNever:
+          return soleHandOver(sc)
+        if r == WideCut:
+          return saHandOver
+        p = r
+      inc count
+    if cut and p < n:
+      # Cut by ``readEnd``: the run may go on past what may be read here.
+      return saHandOver
+    if count >= ss.qmin:
+      break
+    runStart = -1
+  inc sc.soleHits
+  m.found = true
+  m.startChar = runStart
+  if m.boundaries.len != 1:
+    m.boundaries.setLen(1)
+  m.boundaries[0] = Span(a: runStart, b: p)
+  sc.prevReported = m.boundaries[0]
+  sc.scanPos = p
+  saFound
+
 proc scanNextSole(
     sc: var MatchScanner, subject: string, regex: Regex, m: var Match
 ): SoleAnswer {.noinline.} =
   ## [scanNext] for a pattern with a [SoleScan]: the next match read here,
-  ## as the search would find it, while the text it reads is ASCII.  The
-  ## search's attempt at a start takes the longest run of the gate's bytes,
-  ## capped at ``qmax``, and holds when that is at least ``qmin`` long; one
-  ## that fails moves on past the run, every start inside it failing too.
-  ## So the match is the first run from ``scanPos`` at least ``qmin`` long,
-  ## cut at ``qmax``.  Out of line, as [scanNextFold].
+  ## as the search would find it.  The search's attempt at a start takes the
+  ## longest run of characters the leaf takes, capped at ``qmax``, and holds
+  ## when that is at least ``qmin`` long; one that fails moves on past the
+  ## run, every start inside it failing too, and a start at a character the
+  ## leaf refuses moves on past the whole character.  So the match is the
+  ## first run from ``scanPos`` at least ``qmin`` long, cut at ``qmax``.
+  ## ASCII bytes are read here; from the first byte past ASCII on,
+  ## [scanNextSoleWide] reads.  Out of line, as [scanNextFold].
   ##
-  ## Hands the call to the search, from ``scanPos``, at a byte past ASCII,
-  ## and where the search could charge its step limit: what is read here
+  ## Hands the call to the search, from ``scanPos``, at a character
+  ## [scanNextSoleWide] cannot answer, and where the search could charge its
+  ## step limit: what is read here
   ## stays within a quarter of the limit less four, and the search charges
   ## at most three steps a byte over it (a repetition each, a failed one and
   ## the repeat's own at each start) and two at the subject's end, so no
@@ -722,15 +944,6 @@ proc scanNextSole(
   ## The caller runs the search on ``saHandOver``: called from here too,
   ## ``scanNextIn`` lost its inlining into ``scanNext``, and every other
   ## pattern's scan paid 1-9% more instructions.
-  template handOver(): SoleAnswer =
-    # At a byte past ASCII.
-    inc sc.soleMisses
-    # The first hand-over alone never stands down: a byte-order mark or one
-    # accented letter at the top of an ASCII file would cost the whole scan.
-    if sc.soleMisses > 1 and sc.soleMisses * SoleMissRatio > sc.soleHits:
-      sc.soleOff = true
-    saHandOver
-
   sc.checkSubject(subject)
   if sc.finished or sc.scanPos > subject.len:
     return saNone
@@ -760,14 +973,14 @@ proc scanNextSole(
         )
         p = if hit < 0: readEnd else: hit
         if p < readEnd and subject[p].uint8 >= 0x80'u8:
-          return handOver()
+          return scanNextSoleWide(sc, subject, regex, m, readEnd, -1, p)
     else:
       while p < readEnd:
         let b = subject[p].uint8
         if b in ss.accept:
           break
         if b >= 0x80'u8:
-          return handOver()
+          return scanNextSoleWide(sc, subject, regex, m, readEnd, -1, p)
         inc p
     if p >= readEnd:
       if readEnd < n:
@@ -789,7 +1002,7 @@ proc scanNextSole(
       inc e
     if e < limit:
       if subject[e].uint8 >= 0x80'u8:
-        return handOver()
+        return scanNextSoleWide(sc, subject, regex, m, readEnd, p, e)
     elif e < n and e - p != ss.qmax:
       # Cut by ``readEnd``, not by ``qmax`` or the subject's end: the run may
       # go on past what may be read here.
@@ -824,7 +1037,7 @@ proc scanNext*(
   ## apart -- see ``MatchScanner``.
   ##
   ## A call answered without running a search, as a [SoleScan] pattern's
-  ## over ASCII text is, leaves ``stepsUsed`` as the last search left it.
+  ## mostly is, leaves ``stepsUsed`` as the last search left it.
   if rfLineMode in regex.flags:
     return scanNextLines(sc, ctx, subject, regex, m)
   if regex.altScan:

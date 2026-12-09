@@ -4403,8 +4403,9 @@ suite "a whole pattern that is a sequence the matcher answers in place":
       check peak(r, viaMatchNode = false) > 0
 
 suite "a scan of a sole run read without the search":
-  # ``scanNextSole`` reads a [SoleScan] pattern's matches over ASCII text
-  # itself, and hands a call to the search at a byte past ASCII or where the
+  # ``scanNextSole`` reads a [SoleScan] pattern's matches itself, characters
+  # past ASCII through the leaf's [WideMemo], and hands a call to the search
+  # at a character no memo answers, before the memo is made, or where the
   # step limit could be reached.  Every scan here runs twice, once on a copy
   # of the pattern without the ``SoleScan``, from every start and under
   # small limits, and must yield the same matches and raise at the same call.
@@ -4477,16 +4478,16 @@ suite "a scan of a sole run read without the search":
       ("\\W+", {}, true),
       ("[[:alpha:]]+", {}, true),
       ("\\p{L}+", {}, true),
+      ("\\p{Han}+", {}, true),
       (".+", {}, true),
       (".+", {rfMultiLine}, true),
       ("[a-z]+", {rfIgnoreCaseAscii}, true),
       ("\\w+", {rfAsciiWord}, true),
-      # Not taken: empty matches, no ASCII byte, literals, clusters, newline
-      # sequences, folds, a flag group at the root, find-longest, line mode,
-      # lazy and possessive repeats.
+      # Not taken: empty matches, literals, clusters, newline sequences,
+      # folds, a flag group at the root, find-longest, line mode, lazy and
+      # possessive repeats.
       ("[a-z]*", {}, false),
       ("[a-z]{0,3}", {}, false),
-      ("\\p{Han}+", {}, false),
       ("a+", {}, false),
       ("\\X+", {}, false),
       ("\\R+", {}, false),
@@ -4521,8 +4522,9 @@ suite "a scan of a sole run read without the search":
 
   test "past ASCII the scan stands down":
     privateAccess(MatchScanner)
+    # A character of four bytes: no memo answers it.
     let r = re("\\w+")
-    let subject = "\xC3\xA9a \xC3\xA9b c d e"
+    let subject = "\xF0\x9D\x90\x80a \xF0\x9D\x90\x80b c d e"
     let ctx = newMatchContext(r.captureCount)
     var sc = initMatchScanner(subject)
     var m: Match
@@ -4534,11 +4536,12 @@ suite "a scan of a sole run read without the search":
     check sc.soleMisses == 2
 
   test "one byte past ASCII at the top does not stand the scan down":
-    # A byte-order mark, or one accented letter in a header, hands the first
-    # call over; the ASCII text after it is still read without the search.
+    # A byte-order mark, or one emoji in a header, hands the first call
+    # over; the ASCII text after it is still read without the search.  Four
+    # bytes, which no memo answers.
     privateAccess(MatchScanner)
     let r = re("\\w+")
-    let subject = "\xEF\xBB\xBFa b c d e"
+    let subject = "\xF0\x9F\x98\x80a b c d e"
     let ctx = newMatchContext(r.captureCount)
     var sc = initMatchScanner(subject)
     var m: Match
@@ -4550,6 +4553,158 @@ suite "a scan of a sole run read without the search":
     check sc.soleMisses == 1
     check sc.soleHits == 4
 
+  test "past ASCII the scan reads the leaf's memo":
+    # Characters of two and three bytes the search has met are answered
+    # from the leaf's [WideMemo]: the memo is warmed by searches on the same
+    # pattern first.  Subjects mix them with ASCII, four-byte characters,
+    # stray bytes, truncated and overlong forms.
+    const pieces = [
+      "a", "Z", "1", " ", "\n", "-", "\xC3\xA9", "\xC3\x97", "\xE4\xB8\xAD",
+      "\xE3\x81\x82", "\xE3\x80\x81", "\xE2\x80\x83", "\xCE\xB1", "\xF0\x9F\x98\x80",
+      "\xF0\xA0\x80\x8B", "\x80", "\xC3", "\xE4\xB8", "\xC1\x81", "\xE0\x81\x81",
+      "\xC3a", "\xFF",
+    ]
+    var x = 0x9E3779B9'u32
+    var subjects: seq[string]
+    for len in [3, 9, 24, 60]:
+      for k in 0 ..< 8:
+        var s = ""
+        while s.len < len:
+          x = x xor (x shl 13)
+          x = x xor (x shr 17)
+          x = x xor (x shl 5)
+          # Mostly well-formed: the odd pieces only now and then.
+          let i = int(x mod pieces.len.uint32)
+          if i >= 13 and k < 6:
+            s.add pieces[int(x mod 13)]
+          else:
+            s.add pieces[i]
+        subjects.add s
+    var warm = ""
+    for p in pieces[0 ..< 13]:
+      warm.add p
+      warm.add p
+      warm.add " "
+    const cases: seq[(string, set[RegexFlag])] = @[
+      ("\\w+", {}),
+      ("\\W+", {}),
+      ("\\p{L}+", {}),
+      ("\\p{Han}+", {}),
+      ("[^ \\n]+", {}),
+      ("[^é]+", {}),
+      ("[\\x{4E00}-\\x{9FFF}a-z]{2,3}", {}),
+      ("\\w{2}", {}),
+      ("\\s+", {}),
+      (".+", {}),
+      ("\\d+", {}),
+    ]
+    var bad = 0
+    for (p, flags) in cases:
+      var r = re(p, flags)
+      check r.soleScan != nil
+      # Warm the memo past ``WideMemoAfter`` asks.
+      for i in 0 ..< 40:
+        discard scanAll(r, warm, 0, DefaultStepLimit)
+      check r.leafGates[r.soleScan.leaf].wide != nil
+      var plain = r
+      plain.setSoleScan(nil)
+      var hits = 0
+      for s in subjects:
+        for limit in [DefaultStepLimit, 0, 5, 20, 41]:
+          for start in 0 .. s.len:
+            let a = scanAll(r, s, start, limit)
+            let b = scanAll(plain, s, start, limit)
+            hits += a.hits
+            if a.spans != b.spans or a.raised != b.raised:
+              inc bad
+              echo p,
+                " on ", s.escape, " from ", start, " limit ", limit, ": ", a.spans,
+                " raised ", a.raised, " vs ", b.spans, " raised ", b.raised
+      check hits > 0
+    check bad == 0
+
+  test "the scan's memo answers agree with the leaf on every BMP character":
+    # The scan fills the memo through ``wideLeafHolds``; the engine then
+    # reads every entry back, which outside release builds asserts against
+    # its own answer, and both scans must yield the same matches.
+    var subject = newStringOfCap(200_000)
+    for c in 0x80 .. 0xFFFF:
+      var buf: array[4, char]
+      let n = utf8Encode(int32(c), buf)
+      for i in 0 ..< n:
+        subject.add buf[i]
+      if c mod 7 == 0:
+        subject.add ' '
+    const cases: seq[(string, set[RegexFlag])] = @[
+      ("\\w+", {}),
+      ("\\W+", {}),
+      ("\\w+", {rfAsciiWord}),
+      ("\\W+", {rfAsciiWord}),
+      ("\\d+", {}),
+      ("\\D+", {}),
+      ("\\d+", {rfAsciiDigit}),
+      ("\\s+", {}),
+      ("\\S+", {}),
+      ("\\s+", {rfAsciiSpace}),
+      ("\\h+", {}),
+      ("\\H+", {}),
+      (".+", {}),
+      (".+", {rfMultiLine}),
+      ("\\O+", {}),
+      ("\\N+", {}),
+      ("\\p{L}+", {}),
+      ("\\P{L}+", {}),
+      ("\\p{Han}+", {}),
+      ("[^\\p{L}]+", {}),
+      ("[[:alpha:]]+", {}),
+      ("[[:^alpha:]]+", {}),
+      ("[[:alpha:]]+", {rfAsciiPosix}),
+      ("[\\p{Greek}\\d]+", {}),
+      ("[^é中 ]+", {}),
+      ("[\\x{100}-\\x{2FFF}]+", {}),
+      ("[\\w&&[^\\p{Han}]]+", {}),
+      ("[a-z\\p{Lu}]+", {rfIgnoreCaseAscii}),
+    ]
+    var bad = 0
+    for (p, flags) in cases:
+      var r = re(p, flags)
+      check r.soleScan != nil
+      if r.soleScan == nil:
+        continue
+      while not soleMemoAsk(r, r.soleScan.leaf, WideMemoAfter):
+        discard
+      var plain = r
+      plain.setSoleScan(nil)
+      let a = scanAll(r, subject, 0, DefaultStepLimit)
+      let b = scanAll(plain, subject, 0, DefaultStepLimit)
+      if a.spans != b.spans:
+        inc bad
+        echo p, " ", flags, ": ", a.spans.len, " vs ", b.spans.len, " matches"
+      # ASCII-only leaves have no match here at all.
+      check a.hits > 0 or b.spans.len == 0
+    check bad == 0
+
+  test "the scan makes the memo of a leaf the search never asks":
+    # ``\d`` between runs is tested by the search's lead read, which keeps
+    # no memo: the scan counts its own asks and makes the memo itself, and
+    # its hand-overs before that do not stand it down.
+    privateAccess(MatchScanner)
+    let r = re("\\d+")
+    var subject = ""
+    for i in 0 ..< 100:
+      subject.add "\xE4\xBB\x8A\xE6\x97\xA5" & $i & "\xE3\x80\x82"
+    let ctx = newMatchContext(r.captureCount)
+    var sc = initMatchScanner(subject)
+    var m: Match
+    var n = 0
+    while scanNext(sc, ctx, subject, r, m):
+      inc n
+    check n == 100
+    check r.leafGates[r.soleScan.leaf].wide != nil
+    check not sc.soleOff
+    check sc.soleMisses == 0
+    check sc.soleHits > 60
+
   test "a scan's reads drop the region memo another search left":
     # A scan makes no promise until its first search, so its reads drop the
     # region memo another search on the context left, as that search would:
@@ -4558,7 +4713,8 @@ suite "a scan of a sole run read without the search":
     privateAccess(MatchScanner)
     let b = re("(?:[a-z][0-9])+")
     let a = re("[a-z]+")
-    for tail in ["", "\xC3\xA9"]:
+    # A character of four bytes: the scan hands it over.
+    for tail in ["", "\xF0\x9F\x98\x80"]:
       var s = newStringOfCap(64)
       s.add " aab!b2!2 x91b"
       s.add tail
@@ -4590,3 +4746,42 @@ suite "a scan of a sole run read without the search":
     check not sc.soleOff
     check sc.soleMisses == 0
     check sc.soleHits > 0
+
+  test "a character past ASCII cut by the subject's end is a miss":
+    # Cut by the subject's end, not only by the step limit's window: no
+    # memo answers it, so the hand-over counts.
+    privateAccess(MatchScanner)
+    let r = re("\\w+")
+    # The window ends at byte 8, inside the cut character at byte 7.
+    let subject = "abcdefg\xE4\xBB"
+    let ctx = newMatchContext(r.captureCount)
+    var sc = initMatchScanner(subject, stepLimit = 4 + 4 * 8)
+    var m: Match
+    check scanNext(sc, ctx, subject, r, m)
+    check m.boundaries[0] == Span(a: 0, b: 7)
+    check sc.soleMisses == 1
+
+  test "a character past ASCII cut by the step limit's window keeps the scan":
+    # One the memo answers, cut only by the window: a plain hand-over, not
+    # a character no memo answers.
+    privateAccess(MatchScanner)
+    let r = re("\\w+")
+    var warm = ""
+    for i in 0 .. 100:
+      warm.add "\xC3\xA9\xC3\xA9 "
+    for i in 0 .. 40:
+      for m in findAll(warm, r):
+        discard
+    check r.leafGates[r.soleScan.leaf].wide != nil
+    var subject = ""
+    for i in 0 ..< 200:
+      subject.add "abcdefg\xC3\xA9 "
+    let ctx = newMatchContext(r.captureCount)
+    var sc = initMatchScanner(subject, stepLimit = 4 + 4 * 9)
+    var m: Match
+    var n = 0
+    while scanNext(sc, ctx, subject, r, m):
+      inc n
+    check n == 200
+    check not sc.soleOff
+    check sc.soleMisses == 0
