@@ -2284,9 +2284,9 @@ suite "a flag group spanning the pattern":
 
   test "matches as the compile option does":
     let subjects = [
-      "Result RESULT reſult reſult RE\xC5\xBFULT result_x",
-      "kKk\xE2\x84\xAAK", "ss \xC3\x9F SS \xE1\xBA\x9E st \xEF\xAC\x86",
-      "a\nb A\nB a.b", "ab ABC abc", "\xF0a\xC5 ab\xC5\xBFx",
+      "Result RESULT reſult reſult RE\xC5\xBFULT result_x", "kKk\xE2\x84\xAAK",
+      "ss \xC3\x9F SS \xE1\xBA\x9E st \xEF\xAC\x86", "a\nb A\nB a.b", "ab ABC abc",
+      "\xF0a\xC5 ab\xC5\xBFx",
     ]
     for (body, on) in [
       ("RESULT", {rfIgnoreCase}),
