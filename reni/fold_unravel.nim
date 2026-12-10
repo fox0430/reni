@@ -32,15 +32,17 @@ proc spelledAs(s: openArray[char], p, next: int, code: int32): bool {.noinline.}
   true
 
 proc behindSpelled*(
-    s: openArray[char], target: Rune, p, next: int, code: int32
+    s: openArray[char], target: Rune, p, next: int, code: int32, flags: RegexFlags
 ): bool {.inline.} =
   ## Whether ``code`` at ``p``, which matched ``target`` as a class of its
   ## case variants, holds as Oniguruma unravels ``target`` alone inside a
   ## look-behind (``unravel_cf_look_behind_add``): a fold source no other
   ## character shares (``ﬁ``, [foldSourceAlone]) is its own bytes, any other
-  ## character a class.  A literal ([plainSpelled]) and a string
-  ## (``engine.generalRunEnd``) both ask it.
-  not foldSourceAlone(target) or spelledAs(s, p, next, code)
+  ## character a class.  Folded one for one, every fold source is its own
+  ## bytes, the look-behind or not ([spelledAlone]).  A literal
+  ## ([plainSpelled]) and a string (``engine.generalRunEnd``) both ask it.
+  not (foldSourceAlone(target) or spelledAlone(target, flags)) or
+    spelledAs(s, p, next, code)
 
 proc foldSourceSpelled(
     s: openArray[char], target: Rune, p, next: int, code: int32, flags: RegexFlags
@@ -79,11 +81,14 @@ proc plainSpelled*(
   ## of plain strings ([foldSourceSpelled]).  Inside one Oniguruma unravels
   ## a character alone ([behindSpelled]): a fold source no other character
   ## shares (``ﬁ``) is its own bytes, any other a class of the characters
-  ## sharing its fold (``[ßẞ]``), read leniently.  Anything else a class.
+  ## sharing its fold (``[ßẞ]``), read leniently.  Without multi-character
+  ## folds ([foldsMultiChar]) it unravels every character so, the look-behind
+  ## or not, and every fold source is its own bytes ([spelledAlone]).
+  ## Anything else a class.
   if not foldsAboveAscii(flags):
     true
-  elif leafBehind(node):
-    behindSpelled(s, target, p, next, code)
+  elif leafBehind(node) or not foldsMultiChar(flags):
+    behindSpelled(s, target, p, next, code, flags)
   elif hasMultiCharFold(target):
     foldSourceSpelled(s, target, p, next, code, flags)
   else:
@@ -111,8 +116,9 @@ proc literalFoldEnd*(
 ): int {.noinline.} =
   ## End of ``(?i)`` literal ``node``'s second way, ``target``'s
   ## multi-character fold matched one character at a time from ``start``,
-  ## or -1.  None inside a look-behind ([plainSpelled]).
-  if not foldsAboveAscii(flags) or leafBehind(node):
+  ## or -1.  None inside a look-behind ([plainSpelled]), nor without
+  ## [foldsMultiChar].
+  if not foldsMultiChar(flags) or leafBehind(node):
     return -1
   let fold = getMultiCharFold(target)
   if fold.len == 0:

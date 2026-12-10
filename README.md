@@ -215,6 +215,28 @@ assert not hasUpperLiteral(r"\p{Lu}foo")
 assert not hasUpperLiteral(r"^\p{Ll}+$") # rfSmartCase keeps its case
 ```
 
+### Simple case folding
+
+Under `(?i)` reni folds case as Oniguruma does, with the multi-character
+folds: `ß` matches `ss`, `ss` matches `ß`, and `fi` matches `ﬁ`. The compile
+option `rfSimpleCaseFold` folds one character for one instead, as
+Oniguruma's case fold flag without `INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR`
+does: by the C mappings of CaseFolding.txt. `s` still matches `ſ`, but no
+character matches two, and a character with a multi-character fold matches
+itself alone, so `ß` no longer matches `ẞ` (their S mapping goes with the
+multi-character folds). A bracket class holding `ß` does not match `ss`
+either. A backreference compares the captured text's byte length under the
+full case folds with or without the option, so `(ß)\1` matches neither
+`ßss` nor `ßẞ`. The option changes nothing without `(?i)`, nor under `(?I)`,
+which folds ASCII letters alone.
+
+```nim
+assert search("STRASSE", re("straße", {rfIgnoreCase})).found
+assert not search("STRASSE", re("straße", {rfIgnoreCase, rfSimpleCaseFold})).found
+assert search("STRAßE", re("straße", {rfIgnoreCase, rfSimpleCaseFold})).found
+assert not search("STRAẞE", re("straße", {rfIgnoreCase, rfSimpleCaseFold})).found
+```
+
 ### Match at position
 
 ```nim

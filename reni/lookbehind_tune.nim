@@ -238,7 +238,8 @@ proc groupSpan(g: var GroupSpans, idx: int): CharSpan =
 proc unravels(node: Node, flags: RegexFlags, behind: bool): bool =
   ## Whether Oniguruma's case-fold unravelling turns something in ``node``
   ## into branches of different lengths: a ``(?i)`` string outside a
-  ## look-behind that [foldsUnevenly].  One inside is unravelled one
+  ## look-behind that [foldsUnevenly], where multi-character folds apply
+  ## ([foldsMultiChar]).  One inside is unravelled one
   ## character for one (``unravel_cf_look_behind_add``), and a class its
   ## parser makes branches of [charSpan] measures already.  A look-around
   ## takes no characters, and a reference or a call is measured on its own.
@@ -246,11 +247,11 @@ proc unravels(node: Node, flags: RegexFlags, behind: bool): bool =
     return false
   case node.kind
   of nkLiteral:
-    not behind and foldsAboveAscii(flags) and foldsUnevenly([node.rune])
+    not behind and foldsMultiChar(flags) and foldsUnevenly([node.rune])
   of nkEscapedLiteral:
-    not behind and foldsAboveAscii(flags) and foldsUnevenly([node.escapedRune])
+    not behind and foldsMultiChar(flags) and foldsUnevenly([node.escapedRune])
   of nkString:
-    not behind and foldsAboveAscii(flags) and foldsUnevenly(node.runes)
+    not behind and foldsMultiChar(flags) and foldsUnevenly(node.runes)
   of nkFlagGroup:
     unravels(node.flagBody, flags + node.flagsOn - node.flagsOff, behind)
   of nkConcat:
@@ -479,7 +480,8 @@ proc foldVariants(r: Rune, flags: RegexFlags): seq[Rune] =
   ## folds with one for one, whatever their width -- ``ſ`` brings ``s`` and
   ## ``S`` -- or nothing when it has none and stays a string.  Under ``(?I)``,
   ## which on its own folds nothing, only ASCII folds with ASCII.
-  if rfIgnoreCase notin flags:
+  if rfIgnoreCase notin flags or spelledAlone(r, flags):
+    # Folded one for one a fold source has no variant.
     return
   let ascii = rfIgnoreCaseAscii in flags
   for v in caseFoldVariants(r):

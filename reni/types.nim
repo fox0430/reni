@@ -14,6 +14,7 @@
 
 import std/[bitops, hashes, tables, unicode]
 import byte_scan, unicode_props_data
+from pkg/unicodedb/casing import resolveCaseFold
 
 type
   RegexError* = object of CatchableError
@@ -110,6 +111,18 @@ type
       ## ``rfIgnoreCase`` given as well folds regardless.
       ## When it folds, ``flags`` on the compiled ``Regex`` holds
       ## ``rfIgnoreCase``.
+    rfSimpleCaseFold
+      ## Fold case one character for one, as Oniguruma's case fold flag
+      ## without ``INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR`` does: by the C
+      ## mappings of CaseFolding.txt, with no multi-character fold (compile
+      ## option).  Under ``(?i)``, ``ß`` matches itself alone: not ``ss``,
+      ## and not ``ẞ``, whose S mapping goes with the multi-character folds
+      ## (so does ``ᾈ``'s to ``ᾀ``).  ``ss`` and ``[ß]`` do not match ``ß``
+      ## and ``ss`` either, and ``ﬁ`` matches nothing but itself.  ``ſ`` and
+      ## ``K`` (U+212A) still match ``s`` and ``k``.  A backreference
+      ## compares the captured byte length under the full case folds either
+      ## way.  Changes nothing without ``(?i)``, nor under ``(?I)``, which
+      ## folds ASCII letters alone.
 
   RegexFlags* = set[RegexFlag]
 
@@ -2447,8 +2460,19 @@ proc foldsAboveAscii*(flags: RegexFlags): bool {.inline.} =
   ## every other character matching itself only ([caseInsensitiveMatch]).
   ## Every multi-character fold needs it, since every fold source is above
   ## U+007F ([AllMultiCharFoldSources]), and so does a non-ASCII fold equivalent
-  ## of an ASCII letter ([hasNonAsciiFoldEquiv]).
+  ## of an ASCII letter ([hasNonAsciiFoldEquiv]).  [foldsMultiChar] narrows
+  ## it to the former.
   rfIgnoreCase in flags and rfIgnoreCaseAscii notin flags
+
+proc foldsMultiChar*(flags: RegexFlags): bool {.inline.} =
+  ## Whether ``flags`` fold a character with a multi-character fold with its
+  ## expansion (``ß`` with ``ss``): [foldsAboveAscii] without
+  ## ``rfSimpleCaseFold``.  The matcher asks it before each such fold: a
+  ## literal's second way, a class's fold ways, a string's fold windows.  So
+  ## do the length bounds ([runeMaxByteLen], [lengthBounds]): one wider than
+  ## the matcher's lets a ``\Z`` scan start on a stray lead byte that
+  ## swallows the match (``fi\Z`` on ``x\xF0fi`` under this flag).
+  foldsAboveAscii(flags) and rfSimpleCaseFold notin flags
 
 const MultiCharFolds*:
   array[21, tuple[source: int32, expansion: array[3, int32], len: int]] = [
@@ -2515,6 +2539,61 @@ const AllMultiCharFoldSources*: array[29, (int32, int32)] = [
   (0xFB00'i32, 0xFB06'i32), # ﬀ..ﬆ
   (0xFB13'i32, 0xFB17'i32), # ﬓ..ﬗ
 ]
+
+const FoldSourcesAlone* = block:
+  ## The [AllMultiCharFoldSources] no other character shares a fold with
+  ## (``ﬁ``, ``ŉ``, ``ﬓ``, ``ὒ``; not ``ß``, which ``ẞ`` shares).  Read from
+  ## the simple folds: for a fold source those are shared by exactly the
+  ## characters sharing its full fold (tests/test_unicode_data.nim).
+  var cps: set[uint16]
+  for (first, last) in AllMultiCharFoldSources:
+    for cp in first .. last:
+      doAssert cp <= 0xFFFF, "a fold source above the BMP"
+      var n = 0
+      for _ in resolveCaseFold(Rune(cp)):
+        inc n
+      if n == 1:
+        cps.incl uint16(cp)
+  cps
+
+proc foldSourceAlone*(r: Rune): bool {.inline.} =
+  ## Whether ``r`` folds to several characters and no other character folds
+  ## as it does.  Oniguruma unravels a ``(?i)`` ``r`` inside a look-behind
+  ## into ``r``'s own bytes, and any other fold source into a class of the
+  ## characters sharing its fold (``unravel_cf_look_behind_add``).
+  let cp = int32(r)
+  cp >= 0 and cp <= 0xFFFF and uint16(cp) in FoldSourcesAlone
+
+const FoldSources* = block:
+  ## [AllMultiCharFoldSources] as one set, for a one-test [foldSource].
+  var cps: set[uint16]
+  for (first, last) in AllMultiCharFoldSources:
+    for cp in first .. last:
+      doAssert cp <= 0xFFFF, "a fold source above the BMP"
+      cps.incl uint16(cp)
+  cps
+
+proc foldSource*(r: Rune): bool {.inline.} =
+  ## Whether ``r`` folds to several characters (CaseFolding.txt status F).
+  let cp = int32(r)
+  cp >= 0 and cp <= 0xFFFF and uint16(cp) in FoldSources
+
+proc foldsOneForOne(flags: RegexFlags): bool {.inline.} =
+  ## Whether ``flags`` fold above U+007F one character for one
+  ## (``rfSimpleCaseFold``): every [foldSource] matches itself alone there.
+  foldsAboveAscii(flags) and rfSimpleCaseFold in flags
+
+proc spelledAlone*(r: Rune, flags: RegexFlags): bool {.inline.} =
+  ## Whether a ``(?i)`` pattern character ``r`` matches its own bytes and
+  ## nothing else under ``flags``: any [foldSource] folded one for one
+  ## (``rfSimpleCaseFold``).  Oniguruma without
+  ## ``INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR`` drops the S mappings of
+  ## CaseFolding.txt with the F ones, and those pair fold sources only
+  ## (``ß`` and ``ẞ``, ``ᾳ`` and ``ᾼ``), so every fold source stays a plain
+  ## string there (``unravel_case_fold_string``).  The matcher reads it so
+  ## (``fold_unravel.behindSpelled``, ``caseInsensitiveMatch``); the search
+  ## hints and the length bounds take it as unfolded.
+  foldsOneForOne(flags) and foldSource(r)
 
 const MultiCharFoldStarts* = block:
   ## The code points a fold expansion can begin with.  Hot-path lookups reject
@@ -2641,7 +2720,7 @@ proc firstCharFromRune(cp: int32, flags: RegexFlags): FirstCharInfo =
       # [byteSetInfo] would ask ``card``, a libgcc call without ``-mpopcnt``,
       # what one byte already answers.
       FirstCharInfo(kind: fcByte, byte: b)
-  elif rfIgnoreCase in flags:
+  elif rfIgnoreCase in flags and not spelledAlone(Rune(cp), flags):
     # Case-insensitive non-ASCII: skip optimization (fold targets may differ)
     FirstCharInfo(kind: fcNone)
   else:
@@ -3222,8 +3301,9 @@ proc extractFirstCharUncached(
     if node.runes.len > 0:
       let info = firstCharFromRune(int32(node.runes[0]), flags)
       # A character can match the first two at once (``ﬁ`` for ``fi``), where
-      # multi-character folds apply: under ``(?i)``, but not ``(?I)``.
-      if foldsAboveAscii(flags) and info.kind == fcByteSet and node.runes.len >= 2:
+      # multi-character folds apply: under ``(?i)``, but not ``(?I)`` or
+      # ``rfSimpleCaseFold``.
+      if foldsMultiChar(flags) and info.kind == fcByteSet and node.runes.len >= 2:
         let leads = foldPairSourceLeads(node.runes[0], node.runes[1])
         if leads != {}:
           # A letter's case pair and a non-ASCII lead at least: three bytes or
@@ -3499,7 +3579,8 @@ proc runeMaxByteLen*(
   ## fold (the ``s`` of ``st``; no fold holds a ``k``), so only a canonical
   ## fold equivalent counts.
   ## ``behind``: the character sits in a look-behind body, where it matches
-  ## one subject character, multi-character fold or not.
+  ## one subject character, multi-character fold or not, as it does
+  ## anywhere without [foldsMultiChar].
   if not foldsAboveAscii(flags):
     # The character itself, or under ``(?I)`` an ASCII letter's case pair,
     # which is as wide.  Under ``(?I)`` reni's matcher also takes an overlong
@@ -3515,7 +3596,9 @@ proc runeMaxByteLen*(
     if not hasNonAsciiFoldEquiv(cp):
       return 1
     return if inFoldPair: MaxAsciiFoldEquivBytes else: MaxLoneFoldEquivBytes
-  if behind:
+  if spelledAlone(r, flags):
+    return r.size
+  if behind or not foldsMultiChar(flags):
     # One character, read as a class reads it, or a fold source's own bytes.
     return MaxRuneBytes
   max(r.size, MaxFoldExpansionRunes * MaxRuneBytes)
@@ -3525,7 +3608,7 @@ proc runeFixedByteLen*(r: Rune, flags: RegexFlags): int =
   ## when case folding lets it match text of another width — a fold
   ## equivalent with a wider encoding, or a multi-character fold expansion.
   ## See [runeMaxByteLen] for the bound that replaces it in that case.
-  if not foldsAboveAscii(flags):
+  if not foldsAboveAscii(flags) or spelledAlone(r, flags):
     return r.size
   let cp = int32(r)
   if cp < 128 and not hasNonAsciiFoldEquiv(cp):
@@ -3662,6 +3745,21 @@ func followedBy(a, b: LenBounds): LenBounds =
         a.fixedLen + b.fixedLen,
   )
 
+proc simpleFoldAsciiClass(node: Node): bool =
+  ## Whether class ``node``, folded without [foldsMultiChar], takes one
+  ## byte: not negated, every member ASCII and none of ``s``, ``k``
+  ## ([SKFoldBytes]), whose fold equivalents ``ſ`` and ``K`` are wider.
+  ## Oniguruma's ``anchor_dmax`` reads such a class as one byte, and a wider
+  ## bound lets a ``\Z`` scan start on a stray lead whose sequence covers the
+  ## match (``[0-9]\Z`` on ``"\xF01"``).  False where unsure: a predicate
+  ## atom may hold a fold variant the byte set does not show.
+  var matched: set[uint8]
+  var nonAscii, predicate: bool
+  (
+    not node.negated and classAsciiMatches(node, matched, nonAscii, predicate) and
+    not nonAscii and not predicate and matched * SKFoldBytes == {}
+  )
+
 proc lengthBounds*(node: Node, flags: RegexFlags, behind = false): LenBounds =
   ## Bound what ``node`` consumes.  See [LenBounds].
   ##
@@ -3692,7 +3790,7 @@ proc lengthBounds*(node: Node, flags: RegexFlags, behind = false): LenBounds =
   of nkEscapedLiteral:
     runeBounds(node.escapedRune, flags, behind)
   of nkString:
-    let pairs = foldsAboveAscii(flags) and not behind
+    let pairs = foldsMultiChar(flags) and not behind
     var total = 0
     var fixed = 0
     var pairEnd = false # The previous character and this one start a fold.
@@ -3800,7 +3898,10 @@ proc lengthBounds*(node: Node, flags: RegexFlags, behind = false): LenBounds =
     )
   of nkCharClass:
     # Under ``(?i)`` a class also matches the multi-character fold of a
-    # member; under ``(?I)`` it takes one character, as without folding.
+    # member; without [foldsMultiChar] it takes one character, under
+    # ``rfSimpleCaseFold`` maybe a wider fold equivalent (``K`` for ``k``;
+    # none for ``[0-9]``, [simpleFoldAsciiClass]), and under ``(?I)`` one as
+    # without folding.
     # A class of ASCII members takes one byte, never a sequence, so it is
     # one byte wide, as [leafLen] and Oniguruma's ``anchor_dmax`` read it:
     # measured 4, the ``\Z`` jump started early enough to land on a stray
@@ -3808,8 +3909,10 @@ proc lengthBounds*(node: Node, flags: RegexFlags, behind = false): LenBounds =
     # ``"ab\x81fofooo\xF0o"``).
     LenBounds(
       maxLen:
-        if foldsAboveAscii(flags):
+        if foldsMultiChar(flags):
           MaxFoldExpansionRunes * MaxRuneBytes
+        elif foldsAboveAscii(flags):
+          if simpleFoldAsciiClass(node): 1 else: MaxRuneBytes
         elif not node.negated and not atomsReachNonAscii(node.atoms, negCover = true):
           1
         else:
@@ -4525,6 +4628,66 @@ proc optUnsure(node: Node, flags: RegexFlags): bool =
   else:
     false
 
+proc unravelledOpt(
+    runes: openArray[Rune], flags: RegexFlags, envMin, envMax: int
+): OptInfo =
+  ## ``optimize_nodes`` on what ``unravel_case_fold_string`` makes of a
+  ## string folded one for one (``rfSimpleCaseFold``), Oniguruma's case fold
+  ## without ``INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR``: a list of a class per
+  ## character with a case variant, and a string for every run of the
+  ## others.  ``xﬁ`` is ``[xX]ﬁ``, so ``ﬁ`` is an exact string at one byte,
+  ## found inside a stray lead's sequence (``\xC5xﬁ``).  A run character
+  ## reni's matcher does not read as its own bytes alone (not
+  ## [spelledAlone]: ``日``, ``1``) states no string, only its length.
+  result.sb.mmMin = envMin
+  result.sb.mmMax = envMax
+  result.spr = result.sb
+  result.map.mmMin = envMin
+  result.map.mmMax = envMax
+  var nMin = envMin
+  var nMax = envMax
+  var i = 0
+  while i < runes.len:
+    var xo: OptInfo
+    xo.sb.mmMin = nMin
+    xo.sb.mmMax = nMax
+    xo.spr = xo.sb
+    xo.map.mmMin = nMin
+    xo.map.mmMax = nMax
+    let r = runes[i]
+    if spelledAlone(r, flags):
+      var bytes = ""
+      while i < runes.len and spelledAlone(runes[i], flags):
+        bytes.add $runes[i]
+        inc i
+      concatExact(xo.sb, bytes, true)
+      addMapByte(xo.map, uint8(bytes[0]))
+      xo.lenMin = bytes.len
+      xo.lenMax = bytes.len
+    else:
+      inc i
+      var ascii = true
+      var variants = 0
+      for v in resolveCaseFold(r):
+        inc variants
+        if v.int32 >= 0x80:
+          ascii = false
+      if variants > 1:
+        # A class: a map of its members where all are ASCII, else Oniguruma's
+        # ``mbuf`` and no map, as [optimizeNode]'s class arm reads one.
+        xo.lenMin = 1
+        xo.lenMax = if ascii: 1 else: MaxRuneBytes
+        if ascii:
+          for v in resolveCaseFold(r):
+            addMapByte(xo.map, uint8(v.int32))
+      else:
+        let lb = runeBounds(r, flags, behind = false)
+        xo.lenMin = if lb.fixedLen >= 0: lb.fixedLen else: 1
+        xo.lenMax = lb.maxLen
+    nMin = optAdd(nMin, xo.lenMin)
+    nMax = optAdd(nMax, xo.lenMax)
+    concatLeft(result, xo)
+
 proc optimizeNode(
     node: Node,
     flags: RegexFlags,
@@ -4550,6 +4713,20 @@ proc optimizeNode(
   result.map.mmMax = envMax
   if node == nil:
     return
+  if withMap and foldsAboveAscii(flags) and not foldsMultiChar(flags) and (
+    node.kind in {nkLiteral, nkEscapedLiteral} or
+    node.kind == nkString and node.runCopyLen == 0 and not node.runParted
+  ):
+    # Folded one for one, a string is a list Oniguruma's optimizer walks as
+    # it walks any other ([unravelledOpt]); the options below fold nothing
+    # of it.
+    case node.kind
+    of nkLiteral:
+      return unravelledOpt([node.rune], flags, envMin, envMax)
+    of nkEscapedLiteral:
+      return unravelledOpt([node.escapedRune], flags, envMin, envMax)
+    else:
+      return unravelledOpt(node.runes, flags, envMin, envMax)
   if withMap and flags * UnsureOptFlags != {}:
     # [onigDistExact] drops the walk's answer: nothing below matters.
     result.unsure = true
@@ -4560,7 +4737,36 @@ proc optimizeNode(
   case node.kind
   of nkLiteral, nkEscapedLiteral, nkString:
     if rfIgnoreCase in flags:
+      # Folded one for one, Oniguruma keeps a [spelledAlone] character as
+      # plain bytes of its string (``unravel_case_fold_string``), and a run
+      # of them at the start is the exact string it searches for:
+      # ``rfSimpleCaseFold``'s ``ﬁ`` is found inside a stray lead's
+      # sequence (``\xC5ﬁ``).  The rest of the string is classes there.
+      var n = 0
+      var whole = true
+      if node.kind == nkString:
+        if node.runCopyLen == 0 and not node.runParted:
+          for r in node.runes:
+            if not spelledAlone(r, flags):
+              whole = false
+              break
+            n += r.size
+      else:
+        let r = if node.kind == nkLiteral: node.rune else: node.escapedRune
+        if spelledAlone(r, flags):
+          n = r.size
+      # No map: under ``(?i)`` a walk ``withMap`` stopped or went to
+      # [unravelledOpt] above.
       bounds()
+      if n > 0:
+        let bytes =
+          if node.kind == nkString:
+            node.bytes[0 ..< n]
+          elif node.kind == nkLiteral:
+            $node.rune
+          else:
+            $node.escapedRune
+        concatExact(result.sb, bytes, whole)
       return
     var width: int
     if node.kind == nkString:
