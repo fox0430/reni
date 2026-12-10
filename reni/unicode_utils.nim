@@ -1709,6 +1709,12 @@ proc caseInsensitiveMatch*(r, target: Rune, flags: RegexFlags): bool =
     if int32(r) <= 127 and int32(target) <= 127:
       return simpleFold(r) == simpleFold(target)
     return r == target
+  if rfSimpleCaseFold in flags and foldSource(r):
+    # Folded one for one a fold source matches itself alone
+    # ([spelledAlone]).  Only fold sources share a fold with one, so ``r``
+    # answers for both.  The flag test comes first: under full folding the
+    # set test cost 4% Ir on fold-source literals.
+    return r == target
   simpleFold(r) == simpleFold(target)
 
 const FullFoldExpansions = block:
@@ -1772,39 +1778,18 @@ proc unevenMark*(runes: openArray[Rune], behind: bool): bool {.inline.} =
   ## it, and the debug checks of the final tree hold every string to it.
   not behind and foldsUnevenly(runes)
 
-const FoldSourcesAlone = block:
-  ## The [AllMultiCharFoldSources] no other character shares a fold with
-  ## (``ﬁ``, ``ŉ``, ``ﬓ``, ``ὒ``; not ``ß``, which ``ẞ`` shares).  Read from
-  ## the simple folds: for a fold source those are shared by exactly the
-  ## characters sharing its full fold (tests/test_unicode_data.nim).
-  var cps: set[uint16]
-  for (first, last) in AllMultiCharFoldSources:
-    for cp in first .. last:
-      doAssert cp <= 0xFFFF, "a fold source above the BMP"
-      var n = 0
-      for _ in caseFoldVariants(Rune(cp)):
-        inc n
-      if n == 1:
-        cps.incl uint16(cp)
-  cps
-
-proc foldSourceAlone*(r: Rune): bool {.inline.} =
-  ## Whether ``r`` folds to several characters and no other character folds
-  ## as it does.  Oniguruma unravels a ``(?i)`` ``r`` inside a look-behind
-  ## into ``r``'s own bytes, and any other fold source into a class of the
-  ## characters sharing its fold (``unravel_cf_look_behind_add``).
-  let cp = int32(r)
-  cp >= 0 and cp <= 0xFFFF and uint16(cp) in FoldSourcesAlone
-
 const PlainWayChecked = MultiCharFoldSources + FoldSourcesAlone
 
-proc plainWayChecked*(r: Rune): bool {.inline.} =
+proc plainWayChecked*(r: Rune, flags: RegexFlags): bool {.inline.} =
   ## Whether the plain way of a ``(?i)`` literal ``r`` can refuse what its
-  ## class compare took (``fold_unravel.plainSpelled``): ``r`` is a source
-  ## the matcher expands, a choice of plain strings outside a look-behind,
-  ## or [foldSourceAlone], its own bytes inside one.  One set test.
+  ## class compare took (``fold_unravel.plainSpelled``) under ``flags``:
+  ## ``r`` is a source the matcher expands, a choice of plain strings
+  ## outside a look-behind, [foldSourceAlone], its own bytes inside one, or
+  ## any fold source, its own bytes folded one for one ([spelledAlone]).
+  ## One set test, and a flag test after it only for the last; under full
+  ## folding the other fold sources stay off the out-of-line call.
   let cp = int32(r)
-  cp >= 0 and cp <= 0xFFFF and uint16(cp) in PlainWayChecked
+  cp >= 0 and cp <= 0xFFFF and (uint16(cp) in PlainWayChecked or spelledAlone(r, flags))
 
 const MaxFoldBytes = 12
   ## Room for the longest [caseFoldBytesAt] output: a fold to several
@@ -1897,6 +1882,9 @@ proc matchCcAtom*(r: Rune, atom: CcAtom, flags: RegexFlags): bool =
           false
         else:
           false
+      elif rfSimpleCaseFold in flags and foldSource(r):
+        # Folded one for one a fold source has no variant ([spelledAlone]).
+        false
       else:
         # Check if any case variant of r falls in the original range
         for variant in caseFoldVariants(r):
@@ -1980,6 +1968,9 @@ proc matchCcAtomWithFold*(r: Rune, atom: CcAtom, flags: RegexFlags): bool {.inli
     return true
   if rfIgnoreCase in flags:
     if rfIgnoreCaseAscii in flags and int32(r) > 127:
+      return false
+    if rfSimpleCaseFold in flags and foldSource(r):
+      # Folded one for one a fold source has no variant ([spelledAlone]).
       return false
     let asciiOnly = rfIgnoreCaseAscii in flags
     case atom.kind

@@ -9,8 +9,8 @@ import types, unicode_utils, byte_scan
 
 proc classFoldsApply*(node: Node, flags: RegexFlags): bool {.inline.} =
   ## Whether multi-char folds can apply to a class: a positive bracket class
-  ## under [foldsAboveAscii].
-  foldsAboveAscii(flags) and node.bracketClass and not node.negated
+  ## under [foldsMultiChar].
+  foldsMultiChar(flags) and node.bracketClass and not node.negated
 
 proc singleWayLeaf*(node: Node, flags: RegexFlags): bool =
   ## Whether ``node`` matches at most one way. Single-way bodies allow greedy
@@ -25,10 +25,10 @@ proc singleWayLeaf*(node: Node, flags: RegexFlags): bool =
     node.runes.len > 0
   of nkLiteral, nkEscapedLiteral:
     # The second way a literal can match is the multi-character fold, which
-    # only exists under [foldsAboveAscii], only for a character that has
+    # only exists under [foldsMultiChar], only for a character that has
     # one, and only outside a look-behind.
     let r = if node.kind == nkLiteral: node.rune else: node.escapedRune
-    not foldsAboveAscii(flags) or not hasMultiCharFold(r) or leafBehind(node)
+    not foldsMultiChar(flags) or not hasMultiCharFold(r) or leafBehind(node)
   of nkCharClass:
     not classFoldsApply(node, flags)
   else:

@@ -31,6 +31,7 @@
 
 import std/[strutils, unicode]
 import types
+from unicode_utils import caseFoldVariants
 
 const
   ExpandLimit = 10 ## Oniguruma's ``QUANTIFIER_EXPAND_LIMIT_SIZE``.
@@ -39,7 +40,7 @@ const
     ## way no form decision rests on it.  Absorbing: everything holding such
     ## a node is at least as long, but for ``X{0}``, which compiles to nothing.
 
-const FoldFlags = {rfIgnoreCase, rfIgnoreCaseAscii}
+const FoldFlags = {rfIgnoreCase, rfIgnoreCaseAscii, rfSimpleCaseFold}
 
 type Walk* = object ## What a repeat's body is sized under.  [initWalk] makes one.
   on*: bool ## Some repeat may be copied: the pattern has one over more than a leaf.
@@ -55,7 +56,15 @@ proc initWalk*(on: bool, flags: RegexFlags): Walk =
 
 proc folding(w: Walk): bool {.inline.} =
   ## A string or literal here is compiled under ``(?i)`` or ``(?I)``.
-  w.flags != {}
+  w.flags * {rfIgnoreCase, rfIgnoreCaseAscii} != {}
+
+proc oneForOne(w: Walk): bool {.inline.} =
+  ## ``(?i)`` here folds one character for one (``rfSimpleCaseFold``), as
+  ## Oniguruma's does without ``INTERNAL_ONIGENC_CASE_FOLD_MULTI_CHAR``: no
+  ## letter pair expands, and ``unravel_case_fold_string`` makes a character
+  ## past ASCII a class of its case variants or leaves it in a string, one
+  ## operation at most either way.
+  foldsAboveAscii(w.flags) and not foldsMultiChar(w.flags)
 
 proc enterFlags*(w: var Walk, node: Node): RegexFlags {.inline.} =
   ## Step into flag group ``node``'s scope; returns what [leaveFlags] restores.
@@ -147,23 +156,42 @@ proc freelyNullable(node: Node): bool =
   else:
     false
 
-proc foldSplits(runes: openArray[Rune]): bool =
+proc hasCaseVariant(r: Rune): bool =
+  ## Whether another character shares ``r``'s simple case fold by a C
+  ## mapping of CaseFolding.txt: Oniguruma's ``unravel_case_fold_string``
+  ## leaves ``r`` in its string otherwise.  Without multi-character folds it
+  ## drops the S mappings too, and those pair fold sources only (``ß`` and
+  ## ``ẞ``, ``ᾳ`` and ``ᾼ``): a fold source ([foldSource]) has
+  ## no variant there.
+  if foldSource(r):
+    return false
+  var n = 0
+  for _ in caseFoldVariants(r):
+    inc n
+  n > 1
+
+proc foldSplits(runes: openArray[Rune], oneForOne: bool): bool =
   ## Whether Oniguruma's ``unravel_case_fold_string`` turns this folded
   ## string into a list: it gives every ASCII letter a class of its own, so a
   ## string of two characters or more holding one is no longer a string
-  ## (``(?i)bc``, ``(?i)b1``); ``(?i)12`` stays one.
+  ## (``(?i)bc``, ``(?i)b1``); ``(?i)12`` stays one.  Folded one for one
+  ## ([oneForOne]) so does a character past ASCII with a case variant
+  ## (``(?i)é1``; not ``(?i)日1``).
   if runes.len < 2:
     return false
   for r in runes:
-    if r.int32 < 0x80 and char(r.int32) in {'a' .. 'z', 'A' .. 'Z'}:
+    if r.int32 >= 0x80:
+      if oneForOne and hasCaseVariant(r):
+        return true
+    elif char(r.int32) in {'a' .. 'z', 'A' .. 'Z'}:
       return true
   false
 
-proc strictReal(node: Node, folding: bool): bool =
+proc strictReal(node: Node, folding: bool, oneForOne = false): bool =
   ## Oniguruma's ``is_strict_real_node``: a string, a class or a character
   ## type.  ``\R`` and ``\X`` are trees there, and so is a folded string
   ## its case fold splits ([foldSplits]).  ``folding``: whether ``node`` is
-  ## compiled under ``(?i)`` or ``(?I)``.
+  ## compiled under ``(?i)`` or ``(?I)``; ``oneForOne``: [oneForOne].
   let node = bare(node)
   if node == nil:
     return false
@@ -171,7 +199,7 @@ proc strictReal(node: Node, folding: bool): bool =
   of nkLiteral, nkEscapedLiteral, nkCharClass:
     true
   of nkString:
-    node.runes.len > 0 and not (folding and foldSplits(node.runes))
+    node.runes.len > 0 and not (folding and foldSplits(node.runes, oneForOne))
   of nkCharType:
     node.charType notin {ctNewlineSeq, ctGraphemeCluster}
   else:
@@ -226,9 +254,23 @@ proc stringOps(runes: openArray[Rune], w: Walk): int =
   ## ASCII letter is an operation of its own (``(?i)ab`` is two, ``(?i)12``
   ## one), and a letter pair a multi-character fold spells (``ss``, ``st``,
   ## ``ff``, ``fi``, ``fl``) expands into alternatives: unsized, as is any
-  ## character past ASCII.
+  ## character past ASCII.  Folded one for one ([oneForOne]), a pair expands
+  ## into nothing: a character with a case variant (``k``, ``é``) is a class
+  ## of its own, and the others stay in the string, one operation per run of
+  ## one byte length (``(?i)日本`` is one, ``(?i)1日`` two).
   if runes.len == 0:
     return 0
+  if w.oneForOne:
+    var ops = 0
+    var runWidth = 0 # The open run's byte length; 0: none open.
+    for r in runes:
+      if hasCaseVariant(r):
+        inc ops
+        runWidth = 0
+      elif r.size != runWidth:
+        inc ops
+        runWidth = r.size
+    return min(ops, Unsized)
   if w.folding:
     var ops = 0
     var inRun = false
@@ -396,7 +438,7 @@ proc quantOps(q: Node, w: var Walk): int =
   if q.quantKind == qkPossessive:
     # ``X*+`` is ``(?>X*)``: over a string, class or type the strict real
     # form, ``lower * tlen + push, body, pop, jump``; else mark and cut.
-    if q.quantMax < 0 and q.quantMin <= 1 and strictReal(body, w.folding):
+    if q.quantMax < 0 and q.quantMin <= 1 and strictReal(body, w.folding, w.oneForOne):
       result = q.quantMin * t + 3 + t
     else:
       result += 2
@@ -409,7 +451,9 @@ type SeqState = object ## A sequence walked as Oniguruma's one list holds it.
 
 proc literalOps(c: Node, st: var SeqState, w: var Walk): bool =
   ## A folded fold pair across neighbouring literals (``s(?:s)``) expands as
-  ## one inside a string does.  False where one does.
+  ## one inside a string does.  False where one does; never [oneForOne].
+  if w.oneForOne:
+    return true
   template feed(r: Rune) =
     let ch =
       if r.int32 < 0x80:
@@ -515,7 +559,7 @@ proc ops(node: Node, w: var Walk): int =
     let body = bare(node.atomicBody)
     if body != nil and body.kind == nkQuantifier and body.quantKind == qkGreedy and
         body.quantMax < 0 and body.quantMin <= 1 and
-        strictReal(body.quantBody, w.folding):
+        strictReal(body.quantBody, w.folding, w.oneForOne):
       let t = ops(body.quantBody, w)
       if t >= Unsized:
         return Unsized
@@ -534,8 +578,9 @@ proc ops(node: Node, w: var Walk): int =
 proc classOps(node: Node, w: Walk): int =
   ## One operation; but folded, a class that may hold a character with a
   ## multi-character fold (``[\w]`` holds ``ß``) is an alternation of it and
-  ## the expansions.  A negated class takes none.
-  if not w.folding or node.negated:
+  ## the expansions.  A negated class takes none, nor one folded one for one
+  ## ([oneForOne]).
+  if not w.folding or node.negated or w.oneForOne:
     return 1
   for atom in node.atoms:
     case atom.kind

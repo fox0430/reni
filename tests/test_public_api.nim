@@ -103,6 +103,12 @@ suite "the public API is what the README documents":
     check not hasUpperLiteral(r"\p{Lu}foo")
     check not hasUpperLiteral(r"^\p{Ll}+$")
 
+  test "rfSimpleCaseFold folds one character for one":
+    check search("STRASSE", re("straße", {rfIgnoreCase})).found
+    check not search("STRASSE", re("straße", {rfIgnoreCase, rfSimpleCaseFold})).found
+    check search("STRAßE", re("straße", {rfIgnoreCase, rfSimpleCaseFold})).found
+    check not search("STRAẞE", re("straße", {rfIgnoreCase, rfSimpleCaseFold})).found
+
   test "a step limit is reported as RegexLimitError":
     expect RegexLimitError:
       discard search("aaaaaaaaaaaaaaaaaaaaaaaaab", re("(a+)+$"), stepLimit = 1000)
@@ -284,6 +290,7 @@ suite "the README's export list is the whole export list":
     mustExport rfWordBeginEnd
     mustExport rfSmartCase
     mustExport hasUpperLiteral
+    mustExport rfSimpleCaseFold
     mustExport pattern
     mustExport flags
     mustExport captureCount
