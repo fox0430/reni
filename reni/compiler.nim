@@ -1131,8 +1131,227 @@ proc foldMarksHold(node: Node, behind: bool): bool =
         return false
     true
 
+# The merge helpers raise nothing, so a call to them costs ``mergeLiterals``
+# no error check and no finally block for each local it destroys: every
+# index below is in range by its loop, and the sums stay under
+# ``MaxRepeat`` doubled.
+{.push boundChecks: off, overflowChecks: off, rangeChecks: off.}
+
+proc sameAtoms(a, b: openArray[CcAtom]): bool {.gcsafe, raises: [].}
+
+proc sameAtom(a, b: CcAtom): bool {.raises: [].} =
+  if a.kind != b.kind:
+    return false
+  case a.kind
+  of ccLiteral:
+    a.rune == b.rune and a.meta == b.meta
+  of ccRange:
+    a.rangeFrom == b.rangeFrom and a.rangeTo == b.rangeTo and a.fromMeta == b.fromMeta and
+      a.toMeta == b.toMeta
+  of ccPosix, ccNegPosix:
+    a.posixClass == b.posixClass
+  of ccCharType:
+    a.charType == b.charType
+  of ccUnicodeProp, ccNegUnicodeProp:
+    a.prop == b.prop
+  of ccNestedClass:
+    a.nestedNegated == b.nestedNegated and sameAtoms(a.nestedAtoms, b.nestedAtoms)
+  of ccIntersection:
+    a.interLeftNeg == b.interLeftNeg and a.interRightNeg == b.interRightNeg and
+      sameAtoms(a.interLeft, b.interLeft) and sameAtoms(a.interRight, b.interRight)
+
+proc sameAtoms(a, b: openArray[CcAtom]): bool {.raises: [].} =
+  if a.len != b.len:
+    return false
+  for i in 0 ..< a.len:
+    if not sameAtom(a[i], b[i]):
+      return false
+  true
+
+proc sameLeaf(a, b: Node): bool {.raises: [].} =
+  ## Whether two leaves are written the same, so under the same flags they
+  ## accept the same characters.  Only the leaves a repeat runs one character
+  ## at a time; anything else answers false.
+  if a.kind != b.kind:
+    return false
+  case a.kind
+  of nkLiteral:
+    a.rune == b.rune
+  of nkEscapedLiteral:
+    a.escapedRune == b.escapedRune and a.escapedMeta == b.escapedMeta
+  of nkCharType:
+    a.charType == b.charType
+  of nkCharClass:
+    a.negated == b.negated and a.bracketClass == b.bracketClass and
+      sameAtoms(a.atoms, b.atoms)
+  else:
+    false
+
+proc leafRepeat(node: Node): bool {.inline.} =
+  node.kind == nkQuantifier and node.quantKind != qkPossessive and node.quantBody != nil and
+    node.quantBody.kind in {nkLiteral, nkEscapedLiteral, nkCharType, nkCharClass}
+
+proc repeatChoice(node: Node): bool {.inline.} =
+  node.quantMax != node.quantMin
+
+const ExpandStringMaxLength = 100
+  ## Oniguruma's ``EXPAND_STRING_MAX_LENGTH``, in bytes, bounding both the
+  ## count and the result of [expandStringRepeat].
+
+proc writtenOut(node: Node): bool {.inline.} =
+  ## An exact repeat of a literal, which ``expandStringRepeat`` writes out as
+  ## a string the search reads for its hints: ``x{2}x*y`` keeps the ``xx``
+  ## that ``x{2,}y`` would lose (a search 90x slower on text dense in
+  ## ``x``).  Left unmerged up to ``ExpandStringMaxLength``, past which it
+  ## is never written out.  Under case folding it is not written out either,
+  ## but kept apart all the same: an exact repeat makes no choice, so merging
+  ## it gains nothing, and knowing whether the pattern folds before the
+  ## literals merge costs a walk over every character (+2.3% grammar
+  ## compile).
+  if node.quantMin != node.quantMax or node.quantMin <= 1 or
+      node.quantMin > ExpandStringMaxLength:
+    return false
+  let size =
+    case node.quantBody.kind
+    of nkLiteral:
+      node.quantBody.rune.size
+    of nkEscapedLiteral:
+      node.quantBody.escapedRune.size
+    else:
+      return false
+  size * node.quantMin <= ExpandStringMaxLength
+
+proc mergeable(node: Node): bool {.inline.} =
+  ## A repeat [mergeRepeatInto] may take: of a leaf, bounds not inverted.
+  ## Bounds are as written, before ``normaliseInvertedRanges``: an inverted
+  ## one is left alone.
+  node.leafRepeat and (node.quantMax < 0 or node.quantMax >= node.quantMin)
+
+proc mergeRepeatInto(left, r: Node): bool {.raises: [].} =
+  ## Write two repeats of the same leaf side by side as one:
+  ## ``X{a,b}X{c,d}`` is ``X{a+c,b+d}``, the sum going into ``left``.  Both
+  ## greedy, or both lazy (an exact repeat goes with either).  For every
+  ## length the first takes, longest first, the second tries the totals from
+  ## its longest down, so the first total the rest accepts is the longest one
+  ## it accepts, which is where ``X{a+c,b+d}`` stops too; lazy is the mirror.
+  ## Nothing in either captures, so the split is never seen.  The two
+  ## spellings backtrack quadratically apart: ``.*.*=.*`` against a line
+  ## that only matches near its start is a quadratic walk to Oniguruma, and
+  ## past reni's step limit on 10 KB where Oniguruma still answers (notes
+  ## ADJACENT_REPEAT_COLLAPSE).  Oniguruma has no such rule; on valid UTF-8
+  ## the answers are the same, the work is not.
+  ##
+  ## Refused when the first may match nothing and the second may not
+  ## (``é*é+``): the sum starts a match differently, and on a subject with a
+  ## stray lead byte Oniguruma answers the two spellings apart (``é*é+`` on
+  ## ``F0 C3 A9``: none, ``é+``: 1..3).  ``left`` is [mergeable].
+  if not r.mergeable:
+    return false
+  let kindsAgree =
+    left.quantKind == r.quantKind or not left.repeatChoice or not r.repeatChoice
+  let lo = left.quantMin + r.quantMin
+  let hi =
+    if left.quantMax < 0 or r.quantMax < 0:
+      -1
+    else:
+      left.quantMax + r.quantMax
+  if not kindsAgree or left.writtenOut or r.writtenOut or
+      left.quantMin == 0 and r.quantMin > 0 or not sameLeaf(left.quantBody, r.quantBody) or
+      lo > MaxRepeat or hi > MaxRepeat or lo == 1 and hi == 1:
+    return false
+  let kind = if left.repeatChoice: left.quantKind else: r.quantKind
+  left.quantMin = lo
+  left.quantMax = hi
+  left.quantKind = kind
+  true
+
+proc takeHead(left, node: Node, took: var bool): bool {.raises: [].} =
+  ## Merge into ``left`` the repeats a match of ``node`` starts with
+  ## ([mergeRepeatInto]), one after another, looking through plain groups
+  ## and sequences: ``.*(?:.*=.*)`` is ``.*=.*``.  A plain group opens no
+  ## flag scope at its head, so its repeats run under the flags in force
+  ## before it.  Answers whether ``node`` is empty now (or was already: a
+  ## ``(?:)`` is looked through); ``took`` is set when anything merged.
+  ## Each sequence drops what it lost in one move, so a long run of repeats
+  ## costs linear time.
+  case node.kind
+  of nkQuantifier:
+    if mergeRepeatInto(left, node):
+      took = true
+      true
+    else:
+      false
+  of nkGroup:
+    let body = node.groupBody
+    if body == nil:
+      return true
+    if not takeHead(left, body, took):
+      return false
+    if body.kind != nkConcat:
+      node.groupBody = Node(kind: nkConcat, children: @[])
+    true
+  of nkConcat:
+    let n = node.children.len
+    var i = 0
+    while i < n and takeHead(left, node.children[i], took):
+      inc i
+    if i > 0 and took:
+      # What is gone in front is empty: drop it in one move.
+      for k in i ..< n:
+        node.children[k - i] = move node.children[k]
+      node.children.setLen(n - i)
+    i == n
+  else:
+    false
+
+proc spends(left, right: Node): bool {.inline.} =
+  ## Whether ``right``, the node after ``left`` in a sequence, went into
+  ## ``left`` whole ([takeHead]) and can go.  Only a repeat merges on the
+  ## left, so a group ending in one (``(?:.*).*``) and a lone ``(?:)``
+  ## between two (``.*(?:).*``) keep them apart: neither shape appears in
+  ## 6,030 grammar patterns, and each added check here costs compile time.
+  if left.kind != nkQuantifier or right.kind notin {nkQuantifier, nkGroup} or
+      not left.mergeable:
+    return false
+  var took = false
+  takeHead(left, right, took) and took
+
+proc mergeRepeats(nodes: var seq[Node]) {.noinline, raises: [].} =
+  ## Merge each repeat in ``nodes``, a sequence, with the repeats that follow
+  ## it ([takeHead]), dropping what that leaves empty, in one pass: read
+  ## only up to the first drop, then compacting.  Once a sequence, after
+  ## ``mergeLiterals``' loop: a call inside it costs the loop an error check
+  ## and a finally block for each local it destroys.
+  let n = nodes.len
+  var k = 1
+  while k < n and not spends(nodes[k - 1], nodes[k]):
+    inc k
+  if k >= n:
+    return
+  var w = k
+  for j in k + 1 ..< n:
+    if not spends(nodes[w - 1], nodes[j]):
+      nodes[w] = move nodes[j]
+      inc w
+  nodes.setLen(w)
+
+{.pop.}
+
+var behindDepth {.threadvar.}: int
+  ## How many look-behinds [mergeLiterals] is inside; repeats merge only at
+  ## 0.  A thread-local rather than a parameter: threaded through every call
+  ## it cost +0.13% grammar compile.  [re] zeroes it before the pass, so a
+  ## raise inside a look-behind leaves no count behind.
+
 proc mergeLiterals(node: Node): Node =
-  ## Merge consecutive nkLiteral/nkEscapedLiteral children in nkConcat into nkString.
+  ## Merge consecutive nkLiteral/nkEscapedLiteral children in nkConcat into nkString,
+  ## and two repeats of one leaf side by side into one ([mergeRepeatInto]),
+  ## outside look-behinds ([behindDepth]).  Absent operators too: on valid UTF-8
+  ## Oniguruma answers alike on both spellings there (notes
+  ## ADJACENT_REPEAT_COLLAPSE).  Not inside a look-behind: ``checkLength``
+  ## reads its shape later, and the reduction pins a leading repeat to its
+  ## lower bound, so a merged ``a+a{0,70000}`` would never have its long
+  ## bound measured, and would compile where Oniguruma returns -122.
   if node == nil:
     return nil
   case node.kind
@@ -1176,6 +1395,8 @@ proc mergeLiterals(node: Node): Node =
       merged[^1].runParted = parted
     elif run.len == 1:
       merged.add Node(kind: nkLiteral, rune: run[0])
+    if merged.len > 1 and behindDepth == 0:
+      mergeRepeats(merged)
     if merged.len == 1:
       return merged[0]
     Node(kind: nkConcat, children: merged)
@@ -1227,7 +1448,14 @@ proc mergeLiterals(node: Node): Node =
     Node(
       kind: nkLookaround,
       lookKind: node.lookKind,
-      lookBody: mergeLiterals(node.lookBody),
+      lookBody:
+        if node.lookKind in {lkBehind, lkNegBehind}:
+          inc behindDepth
+          let body = mergeLiterals(node.lookBody)
+          dec behindDepth
+          body
+        else:
+          mergeLiterals(node.lookBody),
     )
   of nkAtomicGroup:
     Node(kind: nkAtomicGroup, atomicBody: mergeLiterals(node.atomicBody))
@@ -6160,10 +6388,6 @@ proc reduceNestedQuantifier(node: Node) =
     node.setQuant(0, 1, qkLazy)
     inner.setQuant(1, -1, qkGreedy)
 
-const ExpandStringMaxLength = 100
-  ## Oniguruma's ``EXPAND_STRING_MAX_LENGTH``, in bytes, bounding both the
-  ## count and the result of [expandStringRepeat].
-
 proc foldsAnywhere(node: Node, flags: RegexFlags): bool =
   ## Whether case folding is in effect anywhere in the pattern -- the leading
   ## flags, or any ``(?i:...)`` scope inside it.  Answering per node would
@@ -6928,6 +7152,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   var calledAbsent = newSeq[int8](bodies.len)
   validateLookbehinds(ast, bodies, namedCaptures, false, false, calledAbsent)
   # Merge consecutive literals into nkString nodes
+  behindDepth = 0
   ast = mergeLiterals(ast)
   # Must run before any analysis that reads a quantifier's bounds or kind.
   normaliseInvertedRanges(ast)

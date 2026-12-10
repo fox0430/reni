@@ -2316,3 +2316,105 @@ suite "a flag group spanning the pattern":
         let option = re(body, on)
         for s in subjects:
           check spans(s, lifted) == spans(s, option)
+
+suite "adjacent repeats of one leaf":
+  # ``X{a,b}X{c,d}`` is ``X{a+c,b+d}`` when both are greedy or both lazy and
+  # nothing stands between them (notes ADJACENT_REPEAT_COLLAPSE: on valid
+  # UTF-8 libonig answers alike on both spellings).  The merged shape and
+  # the answers.
+  # A greedy repeat may come out possessive (auto-possessification), so a
+  # shape reads ``qkLazy`` against the rest.
+  proc shapes(pattern: string, flags: RegexFlags = {}): seq[(int, int, bool)] =
+    proc walk(node: Node, into: var seq[(int, int, bool)]) =
+      if node == nil:
+        return
+      if node.kind == nkQuantifier:
+        into.add (node.quantMin, node.quantMax, node.quantKind == qkLazy)
+      for child in node.childNodes:
+        walk(child, into)
+
+    walk(re(pattern, flags).ast, result)
+
+  test "two repeats of one leaf become one":
+    check shapes(".*.*=") == @[(0, -1, false)]
+    check shapes("x{1,2}x{2,}y") == @[(3, -1, false)]
+    check shapes("\\w{1,2}\\w?") == @[(1, 3, false)]
+    check shapes("[a-z]+?[a-z]*?=") == @[(1, -1, true)]
+    check shapes("a*a*a*b") == @[(0, -1, false)]
+    # An exact repeat has no choice to make, so it goes with a lazy one.
+    check shapes("\\d{2}\\d*?=") == @[(2, -1, true)]
+    # A multi-character fold source: (?i)ß also reads "ss".
+    check shapes("(?i)ß*ß*s") == @[(0, -1, false)]
+
+  test "through the head of a plain group":
+    check shapes(".*(?:.*=.*)") == @[(0, -1, false), (0, -1, false)]
+    check shapes(".*(?:.*)=") == @[(0, -1, false)]
+    check shapes("a+(?:(?:a*)b)") == @[(1, -1, false)]
+    # Past the (?:) an earlier merge leaves.
+    check shapes("a*(?:(?:a*)a*b)") == @[(0, -1, false)]
+    check shapes("a*(?:(?:a*)(?:)(?:a*b))") == @[(0, -1, false)]
+
+  test "a long run merges in linear time":
+    # Each merge used to shift the rest of the sequence, and each take
+    # through a group head to rescan the shells left in front: quadratic,
+    # seconds at 40,000 repeats.
+    check shapes(repeat("a*", 40_000) & "b") == @[(0, -1, false)]
+    check shapes("a*(?:" & repeat("(?:a*)", 20_000) & "b)") == @[(0, -1, false)]
+
+  test "what keeps them apart":
+    # A capture, a flag scope, mixed greediness, a possessive, another leaf.
+    check shapes("(.*)(.*)=").len == 2
+    check shapes(".*(.*)=").len == 2
+    check shapes("a*(?i:a*)").len == 2
+    check shapes(".*.*?=").len == 2
+    check shapes("a{0,2}?a{0,2}b").len == 2
+    check shapes("a*+a*").len == 2
+    check shapes("a*[a]*").len == 2
+    check shapes(".*(?m:.*)").len == 2
+    check shapes("a*(?:b|a*)").len == 2
+    # The first may match nothing and the second may not: on a stray lead
+    # byte libonig answers the two spellings apart (``é*é+`` on F0 C3 A9:
+    # none, ``é+``: 1..3).
+    check shapes("a*a+").len == 2
+    check shapes("\\w?\\w{2,3}").len == 2
+    check shapes("[a-z]*?[a-z]+?=").len == 2
+    check shapes("\\d*?\\d{2}=").len == 2
+    check shapes("a*(?:(?:a+)b)").len == 2
+    # An exact repeat of a literal is written out as a string the search
+    # reads for its hints; merged, it would be lost.
+    check shapes("x{2}x*y") == @[(0, -1, false)]
+    check shapes("x*x{2}y") == @[(0, -1, false)]
+    check shapes("a{60}a{60}").len == 0 # each written out, a{120} would not be
+    # Past Oniguruma's EXPAND_STRING_MAX_LENGTH (100 bytes) it is never
+    # written out, so it merges.  Under case folding it is not written out
+    # either but still kept apart: an exact repeat makes no choice to merge.
+    check shapes("(?i)x{2}x*y") == @[(2, 2, false), (0, -1, false)]
+    check shapes("a{101}a{101}") == @[(202, 202, false)]
+    check shapes("a{101}a{2}b") == @[(101, 101, false)] # a{2} still written out
+    check shapes("a{50}a{51}").len == 0 # 101 bytes once merged: kept apart
+    check shapes("é{50}é{2}b").len == 0 # 100 and 4 bytes, each written out
+
+  test "a look-behind body is left unmerged":
+    # Oniguruma measures a look-behind on the spelling written: merged,
+    # ``a+a{0,70000}`` would read as one repeat and compile where libonig
+    # returns -122.
+    check shapes("(?<=a*a*b)c").len == 2
+    check shapes("(?<!a?a?b)c").len == 2
+    check shapes("(?<=(?:a*a*)b)c").len == 2 # nested inside the body too
+    expect RegexError:
+      discard re("(?<=a+a{0,70000})b")
+
+  test "the answers are the unmerged ones":
+    let line = "x=" & repeat('x', 10_000)
+    # Quadratic before: past the step limit.
+    check search(line, re(".*.*=.*")).matchSpan == 0 .. line.len
+    check search(line, re(".*(?:.*=.*)")).matchSpan == 0 .. line.len
+    check search("xxxxy", re("x{1,2}x{2,}y")).matchSpan == 0 .. 5
+    check search("x=x=x", re(".*?.*?=x$")).matchSpan == 0 .. 5
+    check search("ssßss", re("(?i)ß*ß*s")).matchSpan == 0 .. 5
+    check search("\r\n\nx", re("\\R+\\R?x")).matchSpan == 0 .. 4
+    check not search("\xF0\xC3\xA9", re("é*é+")).found
+    check not search("a\xF0a", re("a*a+\\Z")).found
+    check search("xxyz", re("(?<=x*x*y)z")).matchSpan == 3 .. 4
+    let m = search("x=xx", re("(.*)(.*)="))
+    check m.boundaries.mapIt((it.a, it.b)) == @[(0, 2), (0, 1), (1, 1)]
