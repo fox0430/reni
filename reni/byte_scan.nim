@@ -51,6 +51,12 @@ const PrefixProbe {.intdefine: "reniPrefixProbe".} = 2
   ## Starts [findPrefix] tests one at a time before the block loop: where
   ## matches sit close together, the next begins a byte or so on.
 
+const LeadWindow {.intdefine: "reniLeadWindow".} = 4096
+  ## Starts the bucket scan of a ``leadSkip`` [PrefixScan] reads from each
+  ## ``lead`` byte ``memchr`` finds before it looks for the next by
+  ## ``memchr`` again.  Over text the byte leads most of, each window costs
+  ## one ``memchr`` call that returns at once.
+
 const PrefixMemchrAfter {.intdefine: "reniPrefixMemchrAfter".} = 256
   ## Starts [findPrefix] passes over, none with its first byte in its set,
   ## before it looks for a pair by ``memchr``, which reads text that lacks
@@ -120,6 +126,12 @@ type PrefixScan* = ref object
     ## candidate where some bucket holds at every one from it.  Laid out by
     ## [addBucket].
   rate*: float ## Under ``shuffle``, the share of positions it is expected to leave.
+  leadSkip*: bool
+    ## Under ``shuffle``, whether every start begins with the byte ``lead``,
+    ## which [findBuckets] looks for by ``memchr`` before it reads buckets:
+    ## a lead byte past ASCII that the text lacks is read past at
+    ## ``memchr``'s speed, one that leads most of the text by the buckets.
+  lead*: uint8 ## Under ``leadSkip``, that byte.
 
 func nibbleMasks*(bs: set[uint8]): tuple[lo, hi: uint16] =
   ## The low nibbles of the bytes of ``bs``, a bit each, and their high ones.
@@ -960,12 +972,10 @@ func bucketsHold(
   acc != 0
 
 when ShuffleScan:
-  proc findBuckets(
+  proc findBucketsIn(
       data: ptr UncheckedArray[char], start, starts: int, ps: PrefixScan
-  ): int {.noinline.} =
-    ## [findPrefix] under ``shuffle``, over the starts ``[start, starts)``.
-    ## Out of line: in it, the set scan's callers lost up to 9%
-    ## (``[0-9][0-9a-f]{3}`` under line mode).
+  ): int {.inline.} =
+    ## [findBuckets] without ``leadSkip``.
     var i = start
     let probe = min(starts, start + PrefixProbe)
     while i < probe:
@@ -992,6 +1002,38 @@ when ShuffleScan:
         return i
       inc i
     -1
+
+  proc findLeadBuckets(
+      data: ptr UncheckedArray[char], start, starts: int, ps: PrefixScan
+  ): int {.noinline.} =
+    ## [findBuckets] under ``leadSkip``: from each ``lead`` byte ``memchr``
+    ## finds, over [LeadWindow] starts at a time.  ``Шерлок|Джон`` over 9 MB
+    ## of source code, which lacks ``\xD0``: 0.31 ms by the buckets, 0.06 by
+    ## ``memchr``; over Russian text the buckets are 50 times as fast.  Its
+    ## own proc: the loop in [findBuckets] cost a bucket scan without it 8
+    ## instructions a call (``(?i)RESULT`` +0.6%).
+    var i = start
+    while i < starts:
+      let q = cMemchr(addr data[i], cint(ps.lead), csize_t(starts - i))
+      if q == nil:
+        return -1
+      let k = cast[int](q) -% cast[int](data)
+      let e = min(starts, k + LeadWindow)
+      let hit = findBucketsIn(data, k, e, ps)
+      if hit >= 0:
+        return hit
+      i = e
+    -1
+
+  proc findBuckets(
+      data: ptr UncheckedArray[char], start, starts: int, ps: PrefixScan
+  ): int {.noinline.} =
+    ## [findPrefix] under ``shuffle``, over the starts ``[start, starts)``.
+    ## Out of line: in it, the set scan's callers lost up to 9%
+    ## (``[0-9][0-9a-f]{3}`` under line mode).
+    if ps.leadSkip:
+      return findLeadBuckets(data, start, starts, ps)
+    findBucketsIn(data, start, starts, ps)
 
 proc findPrefix*(
     data: ptr UncheckedArray[char], start, size: int, ps: PrefixScan
