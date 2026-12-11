@@ -3470,12 +3470,19 @@ suite "the leading-repeat prefilter refuses only what no match can start with":
     check search("aA", re("(?i)(\\w)\\1")).matchSpan == 0 .. 2
 
   test "ascii case folding disqualifies the shape":
-    # The guard excludes both folding flags. Combined with ``rfIgnoreCase``,
-    # ASCII folds, so ``aA`` matches and a byte comparison would skip it.
-    check not leadRepeatOf("(\\w)\\1", {rfIgnoreCaseAscii})
-    check not leadRepeatOf("(?I)(\\w)\\1")
+    # Combined with ``rfIgnoreCase``, ASCII folds, so ``aA`` matches and a
+    # byte comparison would skip it.
     check not leadRepeatOf("(\\w)\\1", {rfIgnoreCase, rfIgnoreCaseAscii})
     check not leadRepeatOf("(?iI)(\\w)\\1")
+
+  test "rfIgnoreCaseAscii alone keeps the shape":
+    # Alone it folds nothing (Oniguruma's IGNORECASE_IS_ASCII), so ``\1``
+    # compares bytes and the byte comparison answers as the matcher does.
+    check leadRepeatOf("(\\w)\\1", {rfIgnoreCaseAscii})
+    check leadRepeatOf("(?I)(\\w)\\1")
+    check not search("aA", re("(\\w)\\1", {rfIgnoreCaseAscii})).found
+    check not search("aA", re("(?I)(\\w)\\1")).found
+    check search("xaa", re("(\\w)\\1", {rfIgnoreCaseAscii})).matchSpan == 1 .. 3
     check search("aa", re("(\\w)\\1", {rfIgnoreCaseAscii})).matchSpan == 0 .. 2
     check search("aA", re("(\\w)\\1", {rfIgnoreCase, rfIgnoreCaseAscii})).matchSpan ==
       0 .. 2

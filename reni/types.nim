@@ -2454,6 +2454,13 @@ proc hasNonAsciiFoldEquiv(cp: int32): bool =
       cp
   lower == ord('s') or lower == ord('k') # ſ (U+017F) ↔ s, K (U+212A) ↔ k
 
+proc foldsCase*(flags: RegexFlags): bool {.inline.} =
+  ## Whether ``flags`` fold case at all.  ``rfIgnoreCaseAscii`` (``(?I)``)
+  ## only narrows ``rfIgnoreCase`` to ASCII, as Oniguruma's
+  ## ``ONIG_OPTION_IGNORECASE_IS_ASCII`` does: alone it folds nothing, so a
+  ## gate that stands down under folding must not stand down for it.
+  rfIgnoreCase in flags
+
 proc foldsAboveAscii*(flags: RegexFlags): bool {.inline.} =
   ## Whether ``flags`` fold characters above U+007F: ``(?i)``, but not
   ## ``(?I)``, which folds ASCII letters among themselves alone and leaves
