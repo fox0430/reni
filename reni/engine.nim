@@ -4791,9 +4791,8 @@ proc runMachine(
           let body {.cursor.} = node.quantBody
           let nextLeaf {.cursor.} = node.quantNextLeaf
           # Leaf test needs folding off, then and now; both leaves single-way.
-          if nextLeaf != nil and
-              (ctx.flags * {rfIgnoreCase, rfIgnoreCaseAscii}).card == 0 and
-              ctx.isSingleWayLeaf(body) and ctx.isSingleWayLeaf(nextLeaf):
+          if nextLeaf != nil and not foldsCase(ctx.flags) and ctx.isSingleWayLeaf(body) and
+              ctx.isSingleWayLeaf(nextLeaf):
             # Mandatory reps, then scan to the first admissible position.
             let scalars = saveScalars(ctx)
             var count = 0'i32
@@ -6110,7 +6109,7 @@ proc concatLazyScan(
       # A literal's gate is never runnable, but with no fold
       # (``markConcatAnswer``) an ASCII one answers an ASCII byte by itself.
       when not defined(release):
-        doAssert (ctx.flags * {rfIgnoreCase, rfIgnoreCaseAscii}).card == 0
+        doAssert not foldsCase(ctx.flags)
       let r = if nextLeaf.kind == nkLiteral: nextLeaf.rune else: nextLeaf.escapedRune
       if int(r) < 0x80:
         nextAcc = {uint8(r)}

@@ -525,7 +525,7 @@ proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
   if ast == nil or ast.kind != nkConcat or ast.children.len < 2:
     return
   const Leaves = {nkString, nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}
-  let folds = (flags * {rfIgnoreCase, rfIgnoreCaseAscii}).card != 0
+  let folds = foldsCase(flags)
   var afterChoice = false
   for child in ast.children.view:
     case child.kind

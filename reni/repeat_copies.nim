@@ -55,8 +55,9 @@ proc initWalk*(on: bool, flags: RegexFlags): Walk =
   Walk(on: on, flags: flags * FoldFlags)
 
 proc folding(w: Walk): bool {.inline.} =
-  ## A string or literal here is compiled under ``(?i)`` or ``(?I)``.
-  w.flags * {rfIgnoreCase, rfIgnoreCaseAscii} != {}
+  ## A string or literal here is compiled under ``(?i)``, with or without
+  ## ``(?I)`` narrowing it: ``(?I)`` alone folds nothing.
+  foldsCase(w.flags)
 
 proc oneForOne(w: Walk): bool {.inline.} =
   ## ``(?i)`` here folds one character for one (``rfSimpleCaseFold``), as
@@ -191,7 +192,7 @@ proc strictReal(node: Node, folding: bool, oneForOne = false): bool =
   ## Oniguruma's ``is_strict_real_node``: a string, a class or a character
   ## type.  ``\R`` and ``\X`` are trees there, and so is a folded string
   ## its case fold splits ([foldSplits]).  ``folding``: whether ``node`` is
-  ## compiled under ``(?i)`` or ``(?I)``; ``oneForOne``: [oneForOne].
+  ## compiled under ``(?i)`` ([folding]); ``oneForOne``: [oneForOne].
   let node = bare(node)
   if node == nil:
     return false

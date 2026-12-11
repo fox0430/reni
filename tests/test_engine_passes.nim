@@ -585,11 +585,13 @@ suite "auto-possessification":
     check kinds("(?i)\\w+=") == @[qkGreedy]
     check kinds("\\w+=", {rfIgnoreCase}) == @[qkGreedy]
     check kinds("(?i:\\w+=)") == @[qkGreedy]
-    check kinds("(?I:\\w+=)") == @[qkGreedy]
     check kinds("(?i:a(?-i:\\w+=))") == @[qkGreedy]
 
   test "a switch that folds nothing is walked through":
     check kinds("(?m:\\w+=)") == @[qkPossessive]
+    # ``(?I)`` alone only narrows a ``(?i)`` that is not there.
+    check kinds("(?I:\\w+=)") == @[qkPossessive]
+    check kinds("\\w+=", {rfIgnoreCaseAscii}) == @[qkPossessive]
     check kinds("(?x) \\w+ =") == @[qkPossessive]
     check kinds("(?x:\\w+)=") == @[qkPossessive]
     check kinds("\\w+(?x:=)") == @[qkPossessive]
