@@ -4,7 +4,7 @@
 ## against a loop, and a search against the same ``Regex`` with its layouts
 ## cleared, which the search then reads a byte at a time.
 
-import std/[bitops, importutils, random, strutils, unittest]
+import std/[bitops, importutils, random, strutils, unittest, unicode]
 
 import reni
 import reni/byte_scan {.all.}
@@ -2587,3 +2587,172 @@ suite "a (?i) letter's folds past ASCII and their continuation bytes":
             check spans(s, fast) == spans(s, slow)
             for start in 0 .. s.len:
               check search(s, fast, start).matchSpan == search(s, slow, start).matchSpan
+
+suite "a (?i) character past ASCII by its fold class":
+  # A ``(?i)`` character past ASCII whose case variants are all past ASCII,
+  # fold one for one and stand in no multi-character fold leads with every
+  # byte the decode reads as one of them, and the prefix reads its
+  # continuation bytes by their low six bits (rebar's sherlock-casei-ru).
+  const Overlong = {0xE0'u8, 0xF0}
+
+  test "which characters fold plainly":
+    for s in ["ш", "Ш", "д", "ᲁ", "é", "Ω", "ω", "日"]:
+      check foldsPlainly(s.runeAt(0))
+    # An ASCII variant, a fold to several characters, a character of an
+    # expansion, ASCII itself.
+    for s in ["K", "ſ", "ß", "ẞ", "ι", "Ι", "ͅ", "̈", "ﬁ", "k"]:
+      check not foldsPlainly(s.runeAt(0))
+
+  test "the lead bytes of the fold class and its overlong forms":
+    check re("(?i)ш").firstCharInfo.bytes == {0xD0'u8, 0xD1} + Overlong
+    # ``ᲁ`` (U+1C81) folds as ``д``.
+    check re("(?i)д").firstCharInfo.bytes == {0xD0'u8, 0xE1} + Overlong
+    check re("(?i)Шерлок|Джон").firstCharInfo.bytes ==
+      {0xD0'u8, 0xD1, 0xE1} + Overlong
+    # No hint where the fold reaches ASCII or spans characters, nor where
+    # ``(?iI)`` keeps the folds to ASCII.
+    for pattern in ["(?i)K", "(?i)ß", "(?i)ι"]:
+      check re(pattern).firstCharInfo.kind == fcNone
+    check re("ш", {rfIgnoreCase, rfIgnoreCaseAscii}).firstCharInfo.kind != fcByteSet
+
+  when BlockScan:
+    test "the prefix reads the continuation bytes and ends with the character":
+      var p = MatchPrefix(whole: true, bits: WaysBit)
+      p.addPrefix(re("(?i)шер").ast, {rfIgnoreCase})
+      check p.len == 2 and not p.whole
+      # ``ш``, ``Ш``, and the overlong forms of both, which share ``\xF0``'s
+      # way, taken once.
+      check p.alts.len == 5
+      check p.sets[0] == {0xD0'u8, 0xD1} + Overlong
+      check {0x28'u8, 0x68, 0xA8, 0xE8, 0x08, 0x48, 0x88, 0xC8} <= p.sets[1]
+      if shuffleWidth() > 0:
+        let ps = re("(?i)Шерлок Холмс").prefixScan
+        check ps != nil and ps.shuffle > 0 and ps.len == 2
+
+  when BlockScan:
+    test "ways equal after MaxPrefixLen's cut are taken once":
+      # After ``xz`` each way keeps its lead byte alone: D0, D1, E0, F0.
+      var p = MatchPrefix(whole: true, bits: WaysBit)
+      p.addPrefix(re("(?i)xzш").ast, {rfIgnoreCase})
+      check p.len == MaxPrefixLen
+      check p.alts.len == 4
+
+  test "line mode weighs the fold class's lead bytes":
+    # The prefix leaves [prefixPicksLines] a set to weigh against it.
+    check re("(?i)ш", {rfLineMode}).lineLit.set == {0xD0'u8, 0xD1} + Overlong
+    # ``е`` leads with ``\xD0`` alone, lighter than ``ш``'s.
+    check re("(?i)шер", {rfLineMode}).lineLit.set == {0xD0'u8} + Overlong
+    check re("(?i)Шерлок|Джон|Ирен", {rfLineMode}).lineLit.kind == rlSet
+    check re("(?i)ạ", {rfLineMode}).lineLit.set == {0xE1'u8, 0xF0}
+
+  test "a fold class of two lead bytes reads them as a pair":
+    let fc = re("(?i)ạb").firstCharInfo
+    check fc.kind == fcByteSet and fc.bytes == {0xE1'u8, 0xF0}
+    check fc.pairOk and fc.pair == [0xE1'u8, 0xF0]
+
+  test "agree with the search that reads no hint":
+    const
+      patterns = [
+        "(?i)Шерлок Холмс",
+        "(?i)шер",
+        "(?i)x(?:ш|д)",
+        "(?i)д[а-я]",
+        "(?i)Шерлок|Джон|Ирен",
+        "Шерлок|Джон|Ирен|инспектор",
+        "(?i)ω+x",
+        "(?i)(?:é|ш)e",
+        "(?i)日本",
+        "(?i)ạb",
+        "(?i)ш",
+        # A class of mixed widths (ω is two bytes, Ω U+2126 three; å two,
+        # Å U+212B three), one of four-byte characters past MaxPrefixLen,
+        # and a prefix cut by it after the lead byte.
+        "(?i)ωx",
+        "(?i)åx",
+        "(?i)\u{10400}x",
+        "(?i)\u{10428}",
+        "(?i)xzш",
+        "(?i)xz(?:ш|д)",
+      ]
+      pieces = [
+        "ш", "Ш", "е", "Е", "р", "д", "Д", "ᲁ", "Шерлок", "ШЕРЛОК",
+        "Джон", "Ирен", "инспектор", "x", "e", " ", "\n", "é", "É",
+        "ω", "Ω", "日", "本", "\xD0(", "\xD1\x08", "\xD0\xE8", "\xE0\x90\xA8",
+        "\xE0\x10\x28", "\xE0\x91\x88", "\xF0\x80\x90\xA8", "\xF0\xC0\x11\xC8",
+        "\xE1\xB2\x81", "\xE1\x32\x41", "ạ", "Ạ", "b", "\xF0\x81\xBA\xA1", "\xD0",
+        "\xE0", "\xF0", "\x80", "\xC3\x29", "\u2126", "\u212B", "å", "Å", "\u{10400}",
+        "\u{10428}", "xz", "\xE0\x8F\x89", "\xE0\x83\xA5", "\xF0\x80\x8F\x89",
+        "\xF8\x90\x90\x80", "\xF0\x90\x50\xA8", "\xF0\x90\x90",
+      ]
+    var r = initRand(20261211)
+    for pattern in patterns:
+      for flags in [RegexFlags({}), {rfLineMode}]:
+        let fast = re(pattern, flags)
+        let slow = byteAtATime(fast)
+        var bare = slow
+        bare.firstCharInfo = FirstCharInfo(kind: fcNone)
+        bare.requiredLit = RequiredLiteral()
+        bare.lineLit = RequiredLiteral()
+        for _ in 0 ..< 300:
+          var s = ""
+          for _ in 0 ..< r.rand(30):
+            s.add pieces[r.rand(pieces.high)]
+          let want = spans(s, bare)
+          check spans(s, fast) == want
+          check spans(s, slow) == want
+          for start in 0 .. s.len:
+            check search(s, fast, start).matchSpan == search(s, bare, start).matchSpan
+
+suite "a lead byte past ASCII looked for by memchr before the buckets":
+  test "which patterns take it":
+    when ShuffleScan:
+      if shuffleWidth() != 0:
+        let ps = re("Шерлок|Джон").prefixScan
+        check ps != nil and ps.shuffle != 0
+        check ps.leadSkip and ps.lead == 0xD0'u8
+        check re("é[a-z]|ü[a-z]").prefixScan.lead == 0xC3'u8
+    # A fold class begins with a set of bytes, not one.
+    let fold = re("(?i)Шерлок Холмс").prefixScan
+    check fold == nil or not fold.leadSkip
+    # An ASCII lead byte keeps the buckets alone.
+    let ascii = re("(?i):todo").prefixScan
+    check ascii == nil or not ascii.leadSkip
+
+  test "agree with the search that reads no hint, past a window":
+    const
+      patterns = [
+        "Шерлок|Джон", "é[a-z]|ü[a-z]", "über|ändern",
+        "Шерлок Холмс|Джон Уотсон",
+      ]
+      pieces = [
+        "Шерлок", "Джон", "Холмс", "éa", "üb", "über", "ändern",
+        "д", "\xD0", "\xC3", "é",
+      ]
+    var r = initRand(20261211)
+    for pattern in patterns:
+      let fast = re(pattern)
+      when ShuffleScan:
+        if shuffleWidth() != 0:
+          check fast.prefixScan != nil and fast.prefixScan.leadSkip
+      var bare = byteAtATime(fast)
+      bare.firstCharInfo = FirstCharInfo(kind: fcNone)
+      bare.requiredLit = RequiredLiteral()
+      for round in 0 ..< 40:
+        # Filler without the lead byte, pieces sparse or dense, some at the
+        # window's edges from the previous lead byte.
+        var s = ""
+        let dense = round mod 2 == 1
+        for _ in 0 ..< r.rand(1 .. 6):
+          let gap =
+            if dense:
+              r.rand(8)
+            else:
+              [LeadWindow - 1, LeadWindow, LeadWindow + 1, r.rand(3 * LeadWindow)][
+                r.rand(3)
+              ]
+          s.add repeat('x', gap)
+          s.add pieces[r.rand(pieces.high)]
+        let want = spans(s, bare)
+        check spans(s, fast) == want
+        for start in [0, 1, s.len div 2, max(0, s.len - 7)]:
+          check search(s, fast, start).matchSpan == search(s, bare, start).matchSpan

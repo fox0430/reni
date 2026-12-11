@@ -3844,9 +3844,17 @@ proc reqRune(w: var ReqWalk, cp: int32, flags: RegexFlags, next: openArray[Rune]
       w.run.add buf[i]
       w.addFold(buf[i])
   elif cp >= 0x80:
-    # A fold reaches other encodings; nothing is stated.  It may still spell
-    # a fold with the letters around it (``ʼn``), so ``hist`` keeps it.
     w.flushRun()
+    if foldsAboveAscii(flags) and foldsPlainly(Rune(cp)):
+      # Its fold class alone matches it, each member by any lead byte
+      # [decodeAt] reads ([foldClassLeads]): ``(?i)ш`` holds one of
+      # ``[\xD0\xD1\xE0\xF0]``.  Line mode's prefix for it ([addFoldClass])
+      # leaves [prefixPicksLines] this set to weigh.
+      let bs = foldClassLeads(Rune(cp))
+      w.offerSet(bs, setWeight(bs), w.atStart)
+    # Else a fold reaches other encodings, and nothing is stated.  It may
+    # still spell a fold with the letters around it (``ʼn``), so ``hist``
+    # keeps it.
     w.atStart = false
     w.histAdd cp
     return
@@ -3897,6 +3905,10 @@ proc offerByte(p: var ReqPair, cp: int32, flags: RegexFlags) =
     p.offer({b}, ByteWeight[b])
   elif cp < 0x80:
     p.offer(FoldedLeadBytes[cp], FoldedWeight[cp])
+  elif foldsAboveAscii(flags) and foldsPlainly(Rune(cp)):
+    # As [reqRune] has it: ``(?i)Шерлок|Джон`` joins its branches' sets.
+    let bs = foldClassLeads(Rune(cp))
+    p.offer(bs, setWeight(bs))
 
 proc reqUnion(node: Node, flags: RegexFlags): ReqPair {.gcsafe.}
 
@@ -4626,6 +4638,83 @@ proc add(p: var MatchPrefix, bs: set[uint8], goesOn: bool, folded = false) =
   if p.len == MaxPrefixLen or not goesOn or not p.early and high:
     p.whole = false
 
+proc join(all: var MatchPrefix, b: MatchPrefix, first: bool) {.inline.} =
+  ## One more way ``b`` of an alternation into ``all``, the ways so far, for
+  ## [addPrefix]; ``first`` where ``b`` is the first, which ``all`` becomes.
+  if first:
+    all = b
+    return
+  if all.ways:
+    # Before the union below: the first branch's sets are its way.
+    if all.alts.len == 0:
+      all.alts = @[all.sets]
+    if all.alts.len + max(b.alts.len, 1) > MaxPrefixAlts:
+      all.bits = all.bits and not WaysBit
+      all.alts = @[]
+    elif b.alts.len == 0:
+      all.alts.add b.sets
+    else:
+      all.alts.add b.alts
+  all.whole = all.whole and b.whole and all.len == b.len
+  all.len = min(all.len, b.len)
+  all.merge(b.unfolded, b.sets)
+
+proc addFoldClass(p: var MatchPrefix, r: Rune) =
+  ## A ``(?i)`` character past ASCII that [foldsPlainly]: an alternation of
+  ## the ways the subject may spell the characters sharing its fold, each as
+  ## [decodeAt] reads it.  Every byte that leads one ([readLeadBytes]), then
+  ## for each continuation byte the four whose payload bits are the same
+  ## (``ш`` takes ``\xD1`` and ``[\x08\x48\x88\xC8]``).  The ways are cut
+  ## to the shortest: an overlong form (``\xE0`` for ``ш``) is longer than
+  ## the character's own, so what follows is not known after it, and the
+  ## prefix ends here.
+  var n = 4 ## The shortest spelling's length.
+  for v in caseFoldVariants(r):
+    let cp = int32(v)
+    n = min(
+      n,
+      if cp < 0x800:
+        2
+      elif cp < 0x10000:
+        3
+      else:
+        4,
+    )
+  var all: MatchPrefix
+  var first = true
+  var seen: seq[(uint8, array[3, uint8])]
+    ## The ways taken, by lead byte and payload bits: ``ш``'s and ``Ш``'s
+    ## ``\xF0`` forms share their first two bytes' sets, and a way taken
+    ## twice would count twice towards [MaxPrefixAlts].  Only the bytes the
+    ## prefix keeps: after ``(?i)xz`` a way keeps its lead byte alone, and
+    ## ``ш``'s and ``Ш``'s ``\xE0`` forms are one way.
+  let keep = min(n, MaxPrefixLen - p.len)
+  for v in caseFoldVariants(r):
+    let cp = int32(v)
+    for lead in readLeadBytes(cp):
+      let len = encLen(lead)
+      let shown = if keep > 0: lead else: 0'u8
+      var key = (shown, [0'u8, 0, 0])
+      for j in 1 ..< keep:
+        key[1][j - 1] = uint8((cp shr (6 * (len - 1 - j))) and 0x3F)
+      if key in seen:
+        continue
+      seen.add key
+      var b = p
+      for j in 0 ..< n:
+        if b.len == MaxPrefixLen:
+          break
+        b.markUnfolded(b.len)
+        if j == 0:
+          b.put({lead})
+        else:
+          let bits = uint8((cp shr (6 * (len - 1 - j))) and 0x3F)
+          b.put({bits, bits or 0x40, bits or 0x80, bits or 0xC0})
+      all.join(b, first)
+      first = false
+  all.whole = false
+  p = all
+
 proc addRune(p: var MatchPrefix, cp: int32, flags: RegexFlags) =
   ## A literal character.
   if not flags.foldsCase:
@@ -4639,7 +4728,10 @@ proc addRune(p: var MatchPrefix, cp: int32, flags: RegexFlags) =
     if p.len == MaxPrefixLen:
       p.whole = false
   elif cp >= 0x80:
-    p.whole = false
+    if foldsAboveAscii(flags) and foldsPlainly(Rune(cp)):
+      p.addFoldClass(Rune(cp))
+    else:
+      p.whole = false
   else:
     # No run of ASCII characters stands for one ASCII character.
     p.add(FoldedLeadBytes[cp], true, folded = true)
@@ -4706,23 +4798,7 @@ proc addPrefix(p: var MatchPrefix, node: Node, flags: RegexFlags) =
     for i, alt in node.alternatives.view:
       var b = p
       b.addPrefix(alt, flags)
-      if i == 0:
-        all = b
-      else:
-        if all.ways:
-          # Before the union below: the first branch's sets are its way.
-          if all.alts.len == 0:
-            all.alts = @[all.sets]
-          if all.alts.len + max(b.alts.len, 1) > MaxPrefixAlts:
-            all.bits = all.bits and not WaysBit
-            all.alts = @[]
-          elif b.alts.len == 0:
-            all.alts.add b.sets
-          else:
-            all.alts.add b.alts
-        all.whole = all.whole and b.whole and all.len == b.len
-        all.len = min(all.len, b.len)
-        all.merge(b.unfolded, b.sets)
+      all.join(b, i == 0)
       if all.len == p.len and not all.whole:
         # No branch can make it longer again.
         break
@@ -7248,16 +7324,29 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   var prefixBranched = false
   var prefix = matchPrefix(ast, finalFlags, firstChar, prefixBranched)
   # [matchPrefix] takes no ``fcByte`` hint, so ``prefix`` is nil here.
-  if firstChar.kind == fcByte and firstChar.byte in CommonLeads and
+  if firstChar.kind == fcByte and
+      (firstChar.byte in CommonLeads or firstChar.byte >= 0xC2'u8) and
       leadStringShort(ast, finalFlags):
     # One byte every match begins with, then a set: ``(?i):todo``.  Looked
     # for by ``memchr``, a common byte leaves an attempt at each, where the
     # buckets test the set after it too.  A string past the byte is left to
     # ``memchr`` and the pair scan ([leadLiteral], [lineLiteral]).
+    #
+    # A lead byte past ASCII too: ``ByteWeight`` reads every such byte as
+    # rare, but a script's lead byte leads most characters of its text.
+    # ``Шерлок Холмс|Джон Уотсон|…`` (rebar's sherlock-ru) begins with
+    # ``\xD0``, half the bytes of Russian text: 22 ms over its 1.5 MB by
+    # ``memchr``, 1.5 by the buckets.
     let asSet = FirstCharInfo(kind: fcByteSet, bytes: {firstChar.byte})
     var branched = false
     let s = matchPrefix(ast, finalFlags, asSet, branched)
     if s != nil and s.shuffle != 0 and s.sets[1].card > 1:
+      # A text may lack a lead byte past ASCII as wholly as another is made
+      # of it, which no weight tells apart: ``memchr`` looks for it before
+      # the buckets ([findBuckets]).
+      if firstChar.byte >= 0xC2'u8:
+        s.leadSkip = true
+        s.lead = firstChar.byte
       firstChar = asSet
       prefix = s
       prefixBranched = branched

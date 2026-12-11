@@ -239,9 +239,18 @@ static:
   # matcher compares equal to it (a shared simple case fold), every byte that
   # leads a subject character read as the expansion's source must be named,
   # or the scan would pass the match over.  A non-ASCII first character takes
-  # no ``(?i)`` hint at all.
+  # a ``(?i)`` hint only where its fold class matches it alone
+  # ([foldsPlainly]): the lead bytes of every spelling, overlong forms
+  # included ([foldClassLeads]), checked below.
   for cp in [0x017F'i32, 0x212A'i32]:
     doAssert readLeadBytes(cp) == decodeLeads(cp), "a lenient form is no hint"
+  # ``foldClassLeads`` and the prefix of a ``(?i)`` character past ASCII
+  # read [readLeadBytes] for any code point: the two agree on each side of
+  # every length's and every overlong form's bound.
+  for cp in [
+    0x80'i32, 0x7FF, 0x800, 0xFFF, 0x1000, 0xFFFF, 0x10000, 0x3FFFF, 0x40000, 0x10FFFF
+  ]:
+    doAssert readLeadBytes(cp) == decodeLeads(cp), "a lead byte is no hint"
   for i, f in MultiCharFolds:
     var need: set[uint8]
     for k in 0 ..< FoldSourceRunesTable[i].len:

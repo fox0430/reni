@@ -2389,7 +2389,8 @@ proc byteSetHint(bs: set[uint8]): FirstCharInfo =
   ## bytes, so the search reads ``pair`` rather than walking the set per call.
   ## Every ``fcByteSet`` is built through this but in [firstCharFromRune],
   ## which fills a letter's case pair itself, in the same ascending order,
-  ## in [extractFirstChar]'s string arm, whose sets hold three bytes or
+  ## and keeps a fold class below U+0800, which leads with three bytes or
+  ## more, in [extractFirstChar]'s string arm, whose sets hold three bytes or
   ## more, and in ``re``'s common lead byte, a set of one.  A set of one is
   ## also kept from a class's narrowed lead bytes (``[😀]`` leads with
   ## {F0}), by [classFirstChar], [mergeFirstChar] and [meetFirstChar].
@@ -2664,6 +2665,41 @@ proc readLeadBytes*(cp: int32): set[uint8] =
   if cp < 0x10000:
     result.incl 0xF0'u8
 
+const FoldExpansionKin = block:
+  ## Every character sharing a simple case fold with a character of some
+  ## [MultiCharFolds] expansion: ``ι``, ``Ι`` and the combining marks for
+  ## ``ΐ``.  A ``(?i)`` pattern character among them may be matched together
+  ## with the one before or after it by one subject character.
+  var cps: set[uint16]
+  for f in MultiCharFolds:
+    for j in 0 ..< f.len:
+      for v in resolveCaseFold(Rune(f.expansion[j])):
+        doAssert int32(v) <= 0xFFFF, "a fold expansion above the BMP"
+        cps.incl uint16(v)
+  cps
+
+proc foldsPlainly*(r: Rune): bool =
+  ## Whether a ``(?i)`` pattern character ``r`` past ASCII matches exactly
+  ## the characters sharing its simple case fold, under flags that fold past
+  ## ASCII: none of them is ASCII (``K`` and ``k``), folds to several
+  ## characters (``ẞ``, which shares ``ß``'s fold), or shares a fold with a
+  ## character of an expansion ([FoldExpansionKin]), each of which the
+  ## matcher also reads a run of characters against.  The subject spells
+  ## each of them in any way [decodeAt] reads as it ([foldClassLeads]).
+  if int32(r) < 0x80:
+    return false
+  for v in resolveCaseFold(r):
+    let cp = int32(v)
+    if cp < 0x80 or foldSource(v) or cp <= 0xFFFF and uint16(cp) in FoldExpansionKin:
+      return false
+  true
+
+proc foldClassLeads*(r: Rune): set[uint8] =
+  ## For a [foldsPlainly] ``r``: every byte that leads a subject character
+  ## it matches under ``(?i)`` ([readLeadBytes]).
+  for v in resolveCaseFold(r):
+    result.incl readLeadBytes(int32(v))
+
 const
   LongSLeads = readLeadBytes(0x017F) ## ``ſ``, which folds with ``s``.
   KelvinSignLeads = readLeadBytes(0x212A) ## ``K``, which folds with ``k``.
@@ -2728,8 +2764,21 @@ proc firstCharFromRune(cp: int32, flags: RegexFlags): FirstCharInfo =
       # what one byte already answers.
       FirstCharInfo(kind: fcByte, byte: b)
   elif rfIgnoreCase in flags and not spelledAlone(Rune(cp), flags):
-    # Case-insensitive non-ASCII: skip optimization (fold targets may differ)
-    FirstCharInfo(kind: fcNone)
+    # Case-insensitive non-ASCII: the lead bytes of its fold class where it
+    # matches that class alone (``(?i)ш``: ``[\xD0\xD1\xE0\xF0]``, the
+    # overlong forms too).  Else no hint: a character past ASCII may stand for
+    # an ASCII one (``K``), or a fold may span characters (``ß``).
+    if foldsAboveAscii(flags) and foldsPlainly(Rune(cp)):
+      # Three bytes or more below U+0800 (its own lead, ``\xE0`` and
+      # ``\xF0``), where [byteSetInfo] would only ask ``card``, a libgcc
+      # call.  Above, a class of one lead byte has two (``(?i)ạ``:
+      # ``[\xE1\xF0]``), which [byteSetHint] reads as a pair.
+      if cp < 0x800:
+        FirstCharInfo(kind: fcByteSet, bytes: foldClassLeads(Rune(cp)))
+      else:
+        byteSetInfo(foldClassLeads(Rune(cp)))
+    else:
+      FirstCharInfo(kind: fcNone)
   else:
     # Non-ASCII case-sensitive: use the UTF-8 lead byte for fast skip
     FirstCharInfo(kind: fcByte, byte: utf8LeadByte(cp))
