@@ -146,9 +146,10 @@ suite "rfLineMode: a line is a subject of its own":
 
   test "the step budget covers the whole call, not each line":
     # Each line alone stays under the limit; 2,000 of them do not, as the
-    # same buffer searched without the flag does not.
+    # same buffer searched without the flag does not.  The capture keeps the
+    # two ``a*`` from merging into one (``mergeRepeatInto``).
     let line = repeat('a', 12)
-    let pat = "a+a*a*(?<!a)"
+    let pat = "a+(a*)a*(?<!a)"
     discard search(line, re(pat), stepLimit = 20_000)
     expect RegexLimitError:
       discard search(repeat(line & "\n", 2000), lm(pat), stepLimit = 20_000)
