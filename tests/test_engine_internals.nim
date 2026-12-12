@@ -4304,8 +4304,23 @@ suite "a whole pattern that is a sequence the matcher answers in place":
       ("\\p{L}+?\\s", {}, true),
       ("\".*?\"", {rfIgnoreCase}, false),
       ("\".*?(?=\")", {}, false),
-      ("\\w+\\w+", {}, false),
-      ("\\w+?\\w+", {}, false),
+      # A possessive repeat after the choice, or a greedy one ending the
+      # pattern: its longest run is its only answer.
+      ("\\w+\\w+", {}, false), # one repeat after the collapse
+      ("\\w+\\d+", {}, true),
+      ("\\w+?\\w+", {}, true),
+      (".*=.*", {}, true),
+      (".*.*=.*", {}, true),
+      ("\".*\"\\w*", {}, true),
+      ("\\w+=\\d++x", {}, true),
+      ("\\w+ \\d++", {}, true),
+      ("\\w*\\d{2,3}", {}, true),
+      ("\\w+?5\\p{L}+", {}, true),
+      (".*=.*", {rfMultiLine}, true),
+      ("\\w+\\d+\\b", {}, false),
+      ("\\w+\\d+?", {}, false),
+      ("\\w+\\d*x", {}, true), # ``\d*`` possessified before ``x``
+      ("\\w+\\d*\\w", {}, false),
       ("a\\Kb", {}, false),
       ("(\\w)+x", {}, false),
       ("\\w+(?<=a)", {}, false),
@@ -4320,6 +4335,8 @@ suite "a whole pattern that is a sequence the matcher answers in place":
       "\xC2\xA0\xD9\xA3\xE2\x80\xA8x", "say \"hi\" and \"\xC3\xA9t\xC3\xA9\" end",
       "\"a\"b\"c\"\n\"d", "\"\"\"x", "a12b a1234567b axb\xC3\xA9b",
       "x5 15 555 \xE4\xB8\xAD5", "\"\xE0\"x\"\x80\"",
+      "x=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "a=b=c\nd=\n=e", "=\xC3\xA9=\x80",
+      "ab12 ab 1 a=12x a=1x 12345 ab5\xC3\xA9",
     ]
     var bad = 0
     for (p, flags, takes) in cases:

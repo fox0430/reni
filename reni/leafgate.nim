@@ -528,7 +528,9 @@ proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
   ## one repeat leaves a choice: a greedy one, or a lazy one the machine
   ## would scan ([lazyScanAdvance]: a next leaf, no fold).  After it come
   ## only the items whose failure it can answer by handing a repetition
-  ## back or taking one more: single-way leaves and anchors.  Not ``\B`` or
+  ## back or taking one more: single-way leaves, anchors, possessive
+  ## repeats, and a greedy repeat that ends the pattern (``.*=.*``), whose
+  ## longest run nothing after it can refuse.  Not ``\B`` or
   ## ``\<``, which fail at the end of every run of word characters and give
   ## back what the machine would not (``\w+\B`` 1.8x main).
   if ast == nil or ast.kind != nkConcat or ast.children.len < 2:
@@ -536,6 +538,7 @@ proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
   const Leaves = {nkString, nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}
   let folds = foldsCase(flags)
   var afterChoice = false
+  let last {.cursor.} = ast.children[^1]
   for child in ast.children.view:
     case child.kind
     of nkAnchor:
@@ -551,8 +554,15 @@ proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
         return
     of nkQuantifier:
       let body {.cursor.} = child.quantBody
-      if afterChoice or body == nil or body.kind notin Leaves or
-          not singleWayLeaf(body, flags):
+      if body == nil or body.kind notin Leaves or not singleWayLeaf(body, flags):
+        return
+      if afterChoice:
+        # Its longest run is its only answer: a possessive one's always, a
+        # greedy one's when it ends the pattern, since nothing after it can
+        # refuse that run.  The choice before it answers its failure.
+        if child.quantKind == qkPossessive or
+            child.quantKind == qkGreedy and child == last:
+          continue
         return
       case child.quantKind
       of qkGreedy:

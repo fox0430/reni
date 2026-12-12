@@ -492,6 +492,30 @@ when BlockScan:
         confirm(q, m)
     -1
 
+  proc rfindByteBlocks(data: Bytes, start, size: int, c: char): int {.noinline.} =
+    ## [rfindByte] over ``[start, size)``, at least sixteen bytes long.
+    let want = mmSet1(cast[int8](c))
+    template maskAt(q: int): uint32 =
+      cast[uint32](mmMoveMask(mmCmpEq(mmLoadu(cast[ptr M128i](addr data[q])), want)))
+
+    var e = size # Bytes at and past ``e`` are read.
+    while e - 32 >= start:
+      let m = maskAt(e - 32) or (maskAt(e - 16) shl 16)
+      if m != 0:
+        return e - 32 + 31 - countLeadingZeroBits(m)
+      e -= 32
+    if e - 16 >= start:
+      let m = maskAt(e - 16)
+      if m != 0:
+        return e - 16 + 31 - countLeadingZeroBits(m)
+      e -= 16
+    if e > start:
+      # The first sixteen bytes, of which those at and past ``e`` are read.
+      let m = maskAt(start) and ((1'u32 shl (e - start)) - 1)
+      if m != 0:
+        return start + 31 - countLeadingZeroBits(m)
+    -1
+
   proc newlineOrHighBlocks(data: Bytes, start, size: int): int {.noinline.} =
     ## [findNewlineOrHigh] over ``[start, size)``, at least sixteen bytes long.
     ## A byte past ASCII has its sign bit set, and so does a ``\n`` once
@@ -919,6 +943,27 @@ proc rfindAnyByte*(
   while e > start:
     dec e
     if uint8(data[e]) in bs:
+      return e
+  -1
+
+proc rfindByte*(
+    data: ptr UncheckedArray[char], start, size: int, c: char
+): int {.inline.} =
+  ## Index of the last ``c`` in ``data[start ..< size]``, or -1.  A greedy
+  ## run hands repetitions back to the byte that must follow it with this.
+  ## The last bytes one at a time first: the byte is often close.
+  var e = size
+  let probe = max(start, size - ScalarProbe)
+  while e > probe:
+    dec e
+    if data[e] == c:
+      return e
+  when BlockScan:
+    if e - start >= 16:
+      return rfindByteBlocks(data, start, e, c)
+  while e > start:
+    dec e
+    if data[e] == c:
       return e
   -1
 

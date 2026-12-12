@@ -219,6 +219,27 @@ proc naiveLineTail(s: string, start, size: int, tail: set[uint8]): int =
       return q
   -1
 
+suite "rfindByte":
+  test "a hit at each place in and around a block":
+    for n in [1, 4, 5, 15, 16, 17, 20, 31, 32, 33, 47, 48, 64, 70]:
+      for at in 0 ..< n:
+        for hit in ['=', '\x80', '\xFF', '\0']:
+          var s = newString(n)
+          for i in 0 ..< n:
+            s[i] = char(0x41 + i mod 0x30) # ASCII, never ``=`` nor NUL
+          s[at] = hit
+          for start in 0 .. n:
+            for size in start .. n:
+              check rfindByte(bytesOf(s), start, size, hit) ==
+                (if start <= at and at < size: at else: -1)
+
+  test "the last of several":
+    let s = "a=bcdefghijklmnopqrstuvwxyz=abcdefghijklmnopqrstuvwxyz=ab"
+    check rfindByte(bytesOf(s), 0, s.len, '=') == 54
+    check rfindByte(bytesOf(s), 0, 54, '=') == 27
+    check rfindByte(bytesOf(s), 0, 27, '=') == 1
+    check rfindByte(bytesOf(s), 2, 27, '=') == -1
+
 suite "findLineTail":
   test "agrees with a byte at a time":
     var r = initRand(20261207)

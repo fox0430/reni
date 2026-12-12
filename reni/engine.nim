@@ -4008,8 +4008,10 @@ proc retreatToFollowByte(
       return
     dec result
   # The run is contiguous bytes, so this is a backward scan over one stretch.
-  while result >= minRep and ctx.subject[start + int(result)] != want:
-    dec result
+  if result >= minRep:
+    let q =
+      rfindByte(ctx.subject.data, start + int(minRep), start + int(result) + 1, want)
+    result = (if q < 0: minRep - 1 else: int32(q - start))
 
 proc ensureRepCap(ctx: MatchContext, n: int) {.inline.} =
   ## Room for ``n`` entries in ``repPositions``.
@@ -6254,6 +6256,13 @@ proc concatAnswer(ctx: MatchContext, node: Node): bool =
           ok = concatLazyScan(ctx, body, child.quantNextLeaf, repCount, child.quantMax)
         if ok:
           choice = i
+      elif choice >= 0:
+        # After the choice (which is never run again itself): a possessive
+        # repeat, or a greedy one ending the pattern, whose longest run is
+        # its only answer (nothing after a last item can refuse it), so it
+        # leaves the choice's count alone.
+        var count: int
+        ok = leafRepeatRun(ctx, child, count)
       else:
         repStart = ctx.pos
         ok = leafRepeatRun(ctx, child, repCount)
@@ -6292,9 +6301,11 @@ proc concatAnswer(ctx: MatchContext, node: Node): bool =
       var back = repCount - 1
       if choiceEnd - repStart == repCount:
         # One byte a repetition: repetition ``k`` ends ``k`` bytes in.
-        if follow >= 0:
-          while back >= minRep and ctx.subject[repStart + back] != char(follow):
-            dec back
+        if follow >= 0 and back >= minRep:
+          let q = rfindByte(
+            ctx.subject.data, repStart + minRep, repStart + back + 1, char(follow)
+          )
+          back = (if q < 0: minRep - 1 else: q - repStart)
         if back < minRep:
           ctx.pos = startPos
           return false
