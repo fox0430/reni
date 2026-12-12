@@ -202,6 +202,88 @@ proc everyEntryPoint(run: int): Hash =
 proc answerInThread(run: int) {.thread.} =
   threadAnswers[run] = everyEntryPoint(run)
 
+suite "next candidate start":
+  test "the README's example":
+    let ctx = newMatchContext()
+    let r = re(r"foo\d")
+    check nextCandidateIntoCtx(ctx, "a foo foo1", r) == 2
+    check nextCandidateIntoCtx(ctx, "a foo foo1", r, start = 3) == 6
+    check nextCandidateIntoCtx(ctx, "no match", r) == -1
+
+  test "no match begins before the answer":
+    # Every match ``search`` finds is at a candidate, and the walk over the
+    # candidates reaches each one.
+    let ctx = newMatchContext()
+    let subject = "let x = a?.b<T>(c) /* d */ / 2; return /re/g; \u00e9t\u00e9"
+    for pat in [
+      r"(?<=[(=,])\s*(\w+)?", r"[_$[:alpha:]][_$[:alnum:]]*", r"\bre", r"/(?![/*])",
+      r"(?=\w)\b", r"x(?=y)", r"\Aq", r"\s*$", r"(?i)RETURN",
+    ]:
+      let r = re(pat)
+      var starts: seq[int]
+      var p = 0
+      while p <= subject.len:
+        let m = search(subject, r, start = p)
+        if not m.found:
+          break
+        starts.add m.matchSpan.a
+        p = nextRunePos(subject, m.matchSpan.a)
+      var cands: seq[int]
+      p = 0
+      while p <= subject.len:
+        let c = nextCandidateIntoCtx(ctx, subject, r, p, sameSubject = p > 0)
+        if c < 0:
+          break
+        check c >= p
+        cands.add c
+        if c >= subject.len:
+          break
+        p = nextRunePos(subject, c)
+      checkpoint pat
+      for s in starts:
+        check s in cands
+
+  test "a pattern led by \\G answers its start alone":
+    # ``\G`` holds at the start a search is asked from, so an answer for one
+    # start says nothing of the next: every start is its own candidate.
+    let ctx = newMatchContext()
+    check nextCandidateIntoCtx(ctx, "x foo", re(r"\Gfoo"), 0) == 0
+    check nextCandidateIntoCtx(ctx, "x foo", re(r"\Gfoo"), 2) == 2
+    check nextCandidateIntoCtx(ctx, " ab", re(r"\G\w+"), 0) == 0
+    check search(" ab", re(r"\G\w+"), start = 1).found
+
+  test "the end after a truncated last character is a candidate":
+    # The scan steps past a lead byte by the length it declares and stops
+    # short of an end it would overshoot, but ``nextRunePos`` stops at the
+    # end, and a search asked from there tries it.
+    let ctx = newMatchContext()
+    let s = "\xC3\xA9\xC3\xA9\xC3"
+    check nextRunePos(s, 4) == 5
+    check search(s, re"$", start = 5).found
+    for p in 0 .. 4:
+      check nextCandidateIntoCtx(ctx, s, re"$", p) == 5
+    check nextCandidateIntoCtx(ctx, s, re"x", 0) == -1
+
+  test "an answer given without a search drops the region memo":
+    # A call without the ``sameSubject`` promise drops what the last call
+    # kept, also when it answers ``start`` without searching.
+    let ctx = newMatchContext()
+    let r = re"(?:[a-z][0-9])+"
+    for other in [re("b", {rfLineMode}), re"\Gb"]:
+      var s = newStringOfCap(64)
+      s.add " aab!b2!2 x91b"
+      var m: Match
+      check searchIntoCtx(ctx, s, r, m)
+      check m.boundaries[0] == 5 .. 7
+      s[7] = 'a'
+      check nextCandidateIntoCtx(ctx, s, other, 0) == 0
+      check searchIntoCtx(ctx, s, r, m, sameSubject = true)
+      check m.boundaries[0] == 5 .. 9
+
+  test "a start past the subject is refused":
+    expect ValueError:
+      discard nextCandidateIntoCtx(newMatchContext(), "ab", re("a"), start = 3)
+
 suite "threads":
   test "each thread compiles and runs its own Regex":
     var threads: array[ThreadRuns, Thread[int]]
@@ -311,6 +393,7 @@ suite "the README's export list is the whole export list":
     mustExport searchIntoCtx
     mustExport searchBackwardIntoCtx
     mustExport matchAtIntoCtx
+    mustExport nextCandidateIntoCtx
     mustExport MatchContext
     mustExport newMatchContext
     mustExport MatchScanner

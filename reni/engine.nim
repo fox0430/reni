@@ -6727,7 +6727,7 @@ template runAttempt(ctx: MatchContext, startPos, searchStart: int, attempt: unty
         if not stepLimitLagged(ctx, attemptSteps, startPos):
           raise
 
-template searchScan(foldRegion: static bool) {.dirty.} =
+template searchScan(foldRegion: static bool, candidate: static bool = false) {.dirty.} =
   ## The scan over start positions behind ``searchImplInto``, from ``start``
   ## over ``subject``: the whole string, or in line mode one line's view
   ## (``line_mode``).  A match is written into ``m``, in ``subject``'s
@@ -7164,26 +7164,35 @@ template searchScan(foldRegion: static bool) {.dirty.} =
           ctx.leadLeafOff = true
           ctx.leadLeafCool = LeadLeafRetry
 
-    if not prefiltered:
-      prefilterDirty = true
-      var matched = answered
-      if not answered:
-        runAttempt(ctx, startPos, start):
-          if findLongest:
-            # Find longest: try all match alternatives at this position.  The
-            # ckFindLongestRec frame mutates ``ctx.flBestMatch`` whenever a
-            # longer match is found and returns false to force backtracking.
-            # A rerun finds the same ones again, which leaves it as it was.
-            let fid = pushFrame(
-              ctx, Frame(kind: ckFindLongestRec, parent: TrueCont, flStartPos: startPos)
-            )
-            discard matchWithCont(ctx, regex.ast, fid)
-            ctx.framesLen = fid
-          else:
-            matched = matchNode(ctx, regex.ast)
-      if matched:
-        writeFoundAttempt(ctx, m, startPos)
+    when candidate:
+      # [nextCandidateImplInto]: the first start the skips and the lead
+      # prefilter leave, which an attempt would try next.  A start the lead
+      # chain answers is one too: its match is the attempt's.
+      if not prefiltered:
+        result = startPos
         return
+    else:
+      if not prefiltered:
+        prefilterDirty = true
+        var matched = answered
+        if not answered:
+          runAttempt(ctx, startPos, start):
+            if findLongest:
+              # Find longest: try all match alternatives at this position.  The
+              # ckFindLongestRec frame mutates ``ctx.flBestMatch`` whenever a
+              # longer match is found and returns false to force backtracking.
+              # A rerun finds the same ones again, which leaves it as it was.
+              let fid = pushFrame(
+                ctx,
+                Frame(kind: ckFindLongestRec, parent: TrueCont, flStartPos: startPos),
+              )
+              discard matchWithCont(ctx, regex.ast, fid)
+              ctx.framesLen = fid
+            else:
+              matched = matchNode(ctx, regex.ast)
+        if matched:
+          writeFoundAttempt(ctx, m, startPos)
+          return
 
     # Advance to the next candidate start position: one byte under the byte
     # scan, past the leading run a failed attempt refuted, or else by the
@@ -7204,7 +7213,14 @@ template searchScan(foldRegion: static bool) {.dirty.} =
       # ([semiEndScanStart]) set ``startPos`` themselves.
       let next = startPos + encLen(subject[startPos].uint8)
       if next > subject.len:
-        break
+        when candidate:
+          # [nextCandidateImplInto] answers starts a caller walks with
+          # ``nextRunePos``, which stops at the end rather than step past it,
+          # and a search asked from the end tries it: weigh the end too.
+          startPos = subject.len
+          continue
+        else:
+          break
       startPos = next
 
 template searchBackwardScan() {.dirty.} =
@@ -7279,7 +7295,9 @@ template searchBackwardScan() {.dirty.} =
       else:
         prevCharHead(subject, startPos)
 
-template searchImplBody(foldRegion: static bool) {.dirty.} =
+template searchImplBody(
+    foldRegion: static bool, candidate: static bool = false
+) {.dirty.} =
   ## The body of [searchImplInto], and under ``foldRegion`` of
   ## ``fold_scan``'s ``searchFoldInto``, whose region starts from
   ## ``regex.regionFold`` ([searchScan]).  The callers pick: tested here, a
@@ -7326,8 +7344,8 @@ template searchImplBody(foldRegion: static bool) {.dirty.} =
     ctx, subject, unsafeAddr regex, stepLimit, maxRecursionDepth, sameSubject
   )
   ctx.budgetOrigin = start
-  searchScan(foldRegion)
-  if findLongest and ctx.flBestMatch.found:
+  searchScan(foldRegion, candidate)
+  if not candidate and findLongest and ctx.flBestMatch.found:
     # ctx.flBestMatch lives on the reusable context.  Copy its
     # boundaries into ``m`` so the next call may overwrite the slot.
     writeFoundCopy(
@@ -7361,6 +7379,25 @@ proc searchImplInto*(
   ## ``distExact`` is taken where Oniguruma takes another start on malformed
   ## input.
   searchImplBody(false)
+
+proc nextCandidateImplInto*(
+    ctx: MatchContext,
+    subject: string,
+    regex: Regex,
+    start: int = 0,
+    sameSubject: bool = false,
+): int =
+  ## The first start at or after ``start`` that [searchImplInto] would try,
+  ## or -1 when it would try none: what its skips and its lead prefilter
+  ## leave, with no attempt run.  No match of ``regex`` begins between
+  ## ``start`` and the answer, so it answers any later start up to it too, and
+  ## -1 any later start at all.
+  result = -1
+  var m: Match
+  const stepLimit = DefaultStepLimit
+  const maxRecursionDepth = DefaultMaxRecursionDepth
+  const options: MatchOptions = {}
+  searchImplBody(false, true)
 
 proc searchImpl*(
     subject: string,

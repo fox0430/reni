@@ -245,6 +245,29 @@ assert m.found
 assert m.boundaries[0] == 3 .. 6
 ```
 
+### Next candidate start
+
+`nextCandidateIntoCtx` returns where `searchIntoCtx` would try its next
+match, without trying it: the first position at or after `start` that its
+quick rejects and skips leave, or -1. No match begins before it, so a caller
+trying many patterns along a line, as a TextMate tokenizer does, can keep
+each pattern's answer and call `matchAtIntoCtx` only where one is due,
+stepping past a refused candidate with `nextRunePos`. Under `rfLineMode`,
+for patterns searched by their own caseless scans, and for patterns whose
+every match begins with `\G`, the answer is `start`; with `\G` it holds for
+that start alone. Under `rfLineMode`, step one byte where no well-formed
+character begins, since `nextRunePos` would skip the starts inside a
+malformed sequence, a line end among them; or walk the line with
+`MatchScanner`.
+
+```nim
+let ctx = newMatchContext()
+let r = re(r"foo\d")
+assert nextCandidateIntoCtx(ctx, "a foo foo1", r) == 2
+assert nextCandidateIntoCtx(ctx, "a foo foo1", r, start = 3) == 6
+assert nextCandidateIntoCtx(ctx, "no match", r) == -1
+```
+
 ### Find all
 
 ```nim
