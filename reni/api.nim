@@ -107,6 +107,48 @@ proc searchIntoCtx*(
     )
   m.found
 
+proc nextCandidateIntoCtx*(
+    ctx: MatchContext,
+    subject: string,
+    regex: Regex,
+    start: int = 0,
+    sameSubject: bool = false,
+): int =
+  ## The first position at or after ``start`` where ``searchIntoCtx`` would
+  ## try a match, or -1 when it would try none: what its quick rejects, its
+  ## first-byte skips and its lead prefilter leave, with no attempt run.
+  ## No match begins at a position between ``start`` and the answer, so a
+  ## caller walking ``subject`` forward, such as a set of patterns tried
+  ## position by position, may keep the answer for any later start up to
+  ## it, and -1 for the rest of the subject.  A refused candidate ``q`` is
+  ## stepped past with ``nextRunePos(subject, q)``.  The end of a subject
+  ## whose last character it truncates is weighed as a candidate too: the
+  ## scan's steps pass it, but ``nextRunePos`` stops there, and a search
+  ## asked from it tries it.
+  ##
+  ## Under ``rfLineMode``, for a pattern ``searchIntoCtx`` hands to its
+  ## caseless or distance scans, and for one that every match begins with
+  ## ``\G``, the answer is ``start`` itself: those skips are not read here,
+  ## and ``\G`` holds only at the start a search is asked from, so no answer
+  ## for one start would hold for the next.  Under ``rfLineMode`` step past a
+  ## refused ``q`` one byte when no well-formed character begins there, not
+  ## with ``nextRunePos``, which steps the length a malformed lead byte
+  ## declares and passes the starts inside, a line's end among them; or drive
+  ## the walk with ``MatchScanner``.  ``sameSubject`` is the promise
+  ## ``searchIntoCtx`` documents.
+  if not sameSubject:
+    forgetLine(ctx)
+  if start < 0 or start > subject.len:
+    raise newException(ValueError, "start index out of range: " & $start)
+  if rfLineMode in regex.flags or regex.altScan or akSearchBegin in regex.leadAnchors:
+    # Answered without a search, so drop the region memo as one would
+    # ([forgetRegion]).
+    if not sameSubject:
+      forgetRegion(ctx)
+    start
+  else:
+    nextCandidateImplInto(ctx, subject, regex, start, sameSubject)
+
 proc searchBackwardIntoCtx*(
     ctx: MatchContext,
     subject: string,
