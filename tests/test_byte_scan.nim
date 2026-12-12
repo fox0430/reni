@@ -2552,9 +2552,9 @@ suite "a (?i) letter's folds past ASCII and their continuation bytes":
     for f in FoldFollows[int('k')]:
       leads.incl f.lead
       if f.lead == 0xE2:
-        check f.next == [mask(0x04), mask(0x2A)]
+        check f.next == [mask(0x04), mask(0x2A), {0'u8 .. 0xFF'u8}]
       elif f.lead == 0xF0:
-        check f.next == [mask(0x02), mask(0x04)]
+        check f.next == [mask(0x02), mask(0x04), mask(0x2A)]
     check leads == {0xE2'u8, 0xF0}
     # ``ſ`` (``\xC5\xBF``) ends after one: every byte follows.
     for f in FoldFollows[int('s')]:
@@ -2637,26 +2637,85 @@ suite "a (?i) character past ASCII by its fold class":
     check re("ш", {rfIgnoreCase, rfIgnoreCaseAscii}).firstCharInfo.kind != fcByteSet
 
   when BlockScan:
-    test "the prefix reads the continuation bytes and ends with the character":
+    test "the prefix reads the continuation bytes and goes on after the character":
       var p = MatchPrefix(whole: true, bits: WaysBit)
-      p.addPrefix(re("(?i)шер").ast, {rfIgnoreCase})
-      check p.len == 2 and not p.whole
+      p.addPrefix(re("(?i)ш").ast, {rfIgnoreCase})
+      check p.len == 2 and p.whole
       # ``ш``, ``Ш``, and the overlong forms of both, which share ``\xF0``'s
-      # way, taken once.
+      # way, taken once.  The overlong ways end: every byte follows them.
       check p.alts.len == 5
       check p.sets[0] == {0xD0'u8, 0xD1} + Overlong
       check {0x28'u8, 0x68, 0xA8, 0xE8, 0x08, 0x48, 0x88, 0xC8} <= p.sets[1]
+      var ended = 0
+      for a in p.alts:
+        if a[MaxPrefixLen - 1] == AllBytes:
+          inc ended
+          check a[0] <= Overlong
+        else:
+          check a[0] <= {0xD0'u8, 0xD1}
+      check ended == 3
+      # ``е`` after it: one way after each of the two that go on, and a copy
+      # of each led by ``е``'s overlong forms, which ends.
+      p.addPrefix(re("(?i)е").ast, {rfIgnoreCase})
+      check p.len == 4 and not p.whole
+      check p.alts.len == 7
+      for a in p.alts:
+        if a[MaxPrefixLen - 1] != AllBytes:
+          check a[2] == {0xD0'u8}
+          check a[3] == {0x15'u8, 0x55, 0x95, 0xD5, 0x35, 0x75, 0xB5, 0xF5}
       if shuffleWidth() > 0:
         let ps = re("(?i)Шерлок Холмс").prefixScan
-        check ps != nil and ps.shuffle > 0 and ps.len == 2
+        check ps != nil and ps.shuffle > 0 and ps.len == 4
+        # Two two-byte characters, case-sensitive too; not a fourth position
+        # that only begins a character, nor one after three ASCII ones.
+        check re("Шерлок|Джон").prefixScan.len == 4
+        check re("夏洛克·福尔摩斯|约翰华生|阿德勒").prefixScan.len == 3
+        check re("abcШ|bcdЖ").prefixScan.len == 3
+        check re("(?i)abcш|bcdж").prefixScan.len <= 3
+        # ``Ш``'s lead byte third, alone there: its continuation byte fourth.
+        check re("abШ|cdЖ").prefixScan.len == 4
+
+    test "a way that ended keeps every byte where ways are dropped":
+      # Past [MaxPrefixAlts] ways the union cannot tell an ended way from
+      # the rest, so the prefix ends there.
+      var p = MatchPrefix(whole: true, bits: WaysBit)
+      var pattern = "(?i)(?:"
+      for i in 0 ..< 20:
+        if i > 0:
+          pattern.add '|'
+        pattern.add "ш" & $char(ord('a') + i)
+      pattern.add ")"
+      p.addPrefix(re(pattern).ast, {rfIgnoreCase})
+      check not p.whole or p.ways
+      # Ways dropped by earlier branches, none ended: a later fold class
+      # brings ended ways into the union all the same.
+      var digits = "(?i)(?:"
+      for i in 0 .. MaxPrefixAlts:
+        digits.add align($i, 2, '0') & '|'
+      var q = MatchPrefix(whole: true, bits: WaysBit)
+      q.addPrefix(re(digits & "ш)").ast, {rfIgnoreCase})
+      check not q.whole
+      # ``ш`` overlong, then ``5``: the search finds what matchAt does.
+      let fast = re(digits & "ш)5")
+      var bare = byteAtATime(fast)
+      bare.firstCharInfo = FirstCharInfo(kind: fcNone)
+      bare.requiredLit = RequiredLiteral()
+      bare.lineLit = RequiredLiteral()
+      for s in ["\xE0\x81\x885", "xx\xE0\x81\x885", "ш5", "x\xF0\x80\x91\x885"]:
+        check search(s, fast).matchSpan == search(s, bare).matchSpan
 
   when BlockScan:
     test "ways equal after MaxPrefixLen's cut are taken once":
-      # After ``xz`` each way keeps its lead byte alone: D0, D1, E0, F0.
+      # After ``xz`` each way keeps two bytes: ``ш``'s and ``Ш``'s own, and
+      # their ``\xE0`` forms, but their ``\xF0`` forms share both bytes' sets.
       var p = MatchPrefix(whole: true, bits: WaysBit)
       p.addPrefix(re("(?i)xzш").ast, {rfIgnoreCase})
       check p.len == MaxPrefixLen
-      check p.alts.len == 4
+      check p.alts.len == 5
+      # Three ASCII positions take no fourth ([limit]): ``ш`` adds none.
+      var q = MatchPrefix(whole: true, bits: WaysBit)
+      q.addPrefix(re("(?i)xzxш").ast, {rfIgnoreCase})
+      check q.len == MaxSetPrefixLen and not q.whole
 
   test "line mode weighs the fold class's lead bytes":
     # The prefix leaves [prefixPicksLines] a set to weigh against it.
@@ -2694,6 +2753,22 @@ suite "a (?i) character past ASCII by its fold class":
         "(?i)\u{10428}",
         "(?i)xzш",
         "(?i)xz(?:ш|д)",
+        "(?i)xzxш",
+        # The prefix goes on past a fold class.
+        "(?i)Шерлок Холмс|Джон Уотсон|Ирен Адлер|инспектор Лестрейд|профессор Мориарти",
+        "(?i)шш",
+        "(?i)ш{2}",
+        "(?i)(?:ш|x)y",
+        "(?i)шx",
+        "(?i)ш(?:е|ж)",
+        "(?i)ш[а-я]",
+        "(?i)(?:шер|дж|x)",
+        "(?i)ш(?:a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|y|z)",
+        "(?i)(?:ш|ᲁ)е",
+        "(?i)дω",
+        # A longer branch's bytes past the join.
+        "(?i)(?:шx(?m:.)|ж)е",
+        "(?i)(?:ш[\\s\\S]{2}|ж)ел",
       ]
       pieces = [
         "ш", "Ш", "е", "Е", "р", "д", "Д", "ᲁ", "Шерлок", "ШЕРЛОК",
@@ -2703,8 +2778,12 @@ suite "a (?i) character past ASCII by its fold class":
         "\xE1\xB2\x81", "\xE1\x32\x41", "ạ", "Ạ", "b", "\xF0\x81\xBA\xA1", "\xD0",
         "\xE0", "\xF0", "\x80", "\xC3\x29", "\u2126", "\u212B", "å", "Å", "\u{10400}",
         "\u{10428}", "xz", "\xE0\x8F\x89", "\xE0\x83\xA5", "\xF0\x80\x8F\x89",
-        "\xF8\x90\x90\x80", "\xF0\x90\x50\xA8", "\xF0\x90\x90",
+        "\xF8\x90\x90\x80", "\xF0\x90\x50\xA8", "\xF0\x90\x90", "\xE0\x90\xB5",
+        "\xF0\x80\x90\x95", "\xD0\x35", "\xD0\xF6", "ж", "Ж", "шш", "ШШ", "y",
+        "Y", "a", "z", "шел", "жел", "шxЖе",
       ]
+    # The pieces after ``\xF0\x90\x90``: ``е`` and ``ж`` overlong and by
+    # their continuation bytes' low bits, then the prefix past a fold class.
     var r = initRand(20261211)
     for pattern in patterns:
       for flags in [RegexFlags({}), {rfLineMode}]:
