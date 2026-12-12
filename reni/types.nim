@@ -2393,7 +2393,9 @@ proc byteSetHint(bs: set[uint8]): FirstCharInfo =
   ## more, in [extractFirstChar]'s string arm, whose sets hold three bytes or
   ## more, and in ``re``'s common lead byte, a set of one.  A set of one is
   ## also kept from a class's narrowed lead bytes (``[😀]`` leads with
-  ## {F0}), by [classFirstChar], [mergeFirstChar] and [meetFirstChar].
+  ## {F0}), by [classFirstChar], [mergeFirstChar] and [meetFirstChar], and
+  ## by [extractFirstChar]'s alternation arm and its concat arm's join of
+  ## optional leads (``[😀]?😀``), which build their sets the same way.
   result = FirstCharInfo(kind: fcByteSet, bytes: bs)
   if bs.card == 2:
     var i = 0
@@ -3376,11 +3378,58 @@ proc extractFirstCharUncached(
     # the match starts on (``ahead`` only).  It waits for that child's own
     # hint to narrow, and answers alone where the child states none.
     var seen = FirstCharInfo(kind: fcNone)
+    # The bytes the optional children before the first required one begin
+    # with (``-?\d``): the match begins with one of them or with the required
+    # child's.  Joined as the alternation arm joins its branches.
+    var optional = false
+    var optBytes: set[uint8]
+    var optSingle = true
+    var optLeads = false
+    template addOptional(h: FirstCharInfo) =
+      case h.kind
+      of fcByte:
+        optSingle = optSingle and (not optional or h.byte in optBytes)
+        optBytes.incl h.byte
+      else:
+        optSingle = false
+        optBytes = optBytes + h.bytes
+        optLeads = optLeads or h.classLeads
+      optional = true
+
     for child in node.children.view:
       # Accumulate flags from bare flag groups (e.g., (?i) sets case-insensitive)
       if child.kind == nkFlagGroup and child.flagBody == nil:
         currentFlags = currentFlags + child.flagsOn - child.flagsOff
         continue
+      if child.kind == nkQuantifier and child.quantMin == 0:
+        # ``X?``, ``X*``: the match begins with ``X`` or with what follows.
+        if consumesNothing(child):
+          continue
+        if lineStart:
+          break
+        let body = sub(child.quantBody, currentFlags)
+        if body.kind notin {fcByte, fcByteSet}:
+          break
+        addOptional(body)
+        continue
+      if optional:
+        # Past an optional child, a zero-width child may stand where the
+        # match does not begin, so it narrows nothing, nor is an anchor the
+        # hint: passed over before its hint is read.  The next child that
+        # must consume ends the walk.
+        if child.kind in
+            {nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp} or
+            consumesNothing(child):
+          continue
+        let info = sub(child, currentFlags)
+        if info.kind notin {fcByte, fcByteSet}:
+          break
+        addOptional(info)
+        if optSingle:
+          return meetFirstChar(seen, info)
+        var joined = byteSetHint(optBytes)
+        joined.classLeads = optLeads
+        return meetFirstChar(seen, joined)
       let info = sub(child, currentFlags)
       if child.kind == nkLookaround:
         # Zero-width; a byte hint at most (the arm below).

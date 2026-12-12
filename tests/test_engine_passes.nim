@@ -218,6 +218,80 @@ suite "a leading positive look-ahead's first byte":
     let r = re("(?<=b\\g<1>)a((?=a)|x){0}")
     check search("ba", r).matchSpan == 1 .. 2
 
+  test "an optional lead joins its bytes to the next child's":
+    # ``-?\d``: the match begins with ``-`` or a digit.  Without the join a
+    # branch led by one stated nothing, and so did its whole alternation:
+    # rebar's ``03-date`` tried every position.
+    let r = re("-?[0-9]+")
+    check r.firstCharInfo.kind == fcByteSet
+    check r.firstCharInfo.bytes == {uint8('-'), uint8('0') .. uint8('9')}
+    check search("a-12", r).matchSpan == 1 .. 4
+    let alt = re("(?:-?[0-9]{4}-|x)")
+    check alt.firstCharInfo.kind == fcByteSet
+    check alt.firstCharInfo.bytes == {uint8('-'), uint8('0') .. uint8('9'), uint8('x')}
+    check re("a?a").firstCharInfo.kind == fcByte
+    let lazy = re("a??b*c").firstCharInfo
+    check lazy.kind == fcByteSet
+    if lazy.kind == fcByteSet:
+      check lazy.bytes == {uint8('a') .. uint8('c')}
+    # Nothing to join: every child optional, or an optional child or the
+    # next one stating nothing.  ``^`` before it keeps the line-start hint.
+    for p in ["a?b*", "(?:a|)?b", "a?(?:b|)c"]:
+      check re(p).firstCharInfo.kind == fcNone
+    check re("^a?b").firstCharInfo.kind == fcLineStart
+    # A look-ahead past an optional child may stand where the match does not
+    # begin, so it narrows nothing.
+    let ahead = re("a?(?=b)[bc]")
+    check ahead.firstCharInfo.kind == fcByteSet
+    if ahead.firstCharInfo.kind == fcByteSet:
+      check uint8('a') in ahead.firstCharInfo.bytes
+    check search("xab", ahead).matchSpan == 1 .. 3
+
+  test "an optional lead never turns a match away":
+    # Each search against the first start ``matchAt`` takes, trying every
+    # character, for both the search's hint and a branch's.
+    proc firstStart(subject: string, r: Regex): string =
+      var p = 0
+      while true:
+        let m = matchAt(subject, r, p)
+        if m.found:
+          return $m.matchSpan
+        if p >= subject.len:
+          return "none"
+        p += encLen(subject[p].uint8)
+        if p > subject.len:
+          return "none"
+
+    const shapes = [
+      "a?b", "a*?b", "a{0,2}b", "(?:ab)?c", "(a?)?b", "a?\\bb", "a?(?=b)\\w",
+      "(?=a)b?a", "a?(?!b)\\w", "a?(?<=a)b", "a?$", "a?\\Z", "(?i)a?k", "a?é", "é?a",
+      "(?:a?b|c)", "x(?:a?b|c)", "(?:a?b|c?d)e", "(?i:a?)b", "a?(?i)b", "(?:a?)+b",
+      "[^a]?b", "\\s?b", "\\ba?b", "a?^b", "(?m)a?.b",
+    ]
+    # Whole characters only: a stray lead byte's positions are another matter
+    # (notes/MALFORMED_SUBJECTS.md).
+    const chars =
+      ["a", "b", "c", "d", "e", "k", "K", "x", " ", "\n", "é", "\xE2\x84\xAA"]
+    var wrong: seq[string]
+    for shape in shapes:
+      let r = re(shape)
+      for a in chars:
+        for b in chars:
+          for c in @[""] & @chars:
+            let subject = a & b & c
+            let m = search(subject, r)
+            let got =
+              if m.found:
+                $m.matchSpan
+              else:
+                "none"
+            let want = firstStart(subject, r)
+            if got != want:
+              wrong.add shape & " on " & subject.escape & ": " & got & " / " & want
+    check wrong.len == 0
+    for w in wrong[0 ..< min(wrong.len, 5)]:
+      echo w
+
 suite "leadRun scan skip":
   # A broken disqualifier silently drops matches, so each is pinned twice:
   # the ``leadRun`` verdict and, where a wrong skip drops a match, the match.
