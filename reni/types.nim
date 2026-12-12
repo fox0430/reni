@@ -409,10 +409,11 @@ type
         ## answers item by item without the machine: anchors, leaf
         ## look-aheads, single-way leaves and greedy, possessive or lazy
         ## repeats of them.  At most one repeat leaves a choice, greedy or
-        ## lazy, and only single-way leaves and anchors come after it (not
-        ## ``\B`` or ``\<``); ``concatAnswer`` gives back or takes one more
-        ## itself, never handing over to the machine.  Derived under
-        ## ``Regex.flags``, which every attempt starts from.
+        ## lazy, and only single-way leaves, anchors (not ``\B`` or ``\<``),
+        ## possessive repeats and a greedy repeat that ends the pattern
+        ## (``.*=.*``) come after it; ``concatAnswer`` gives back or takes
+        ## one more itself, never handing over to the machine.  Derived
+        ## under ``Regex.flags``, which every attempt starts from.
     of nkAlternation:
       alternatives*: seq[Node]
       altFirst*: seq[FirstCharInfo]
