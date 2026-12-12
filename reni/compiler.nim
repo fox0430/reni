@@ -4616,11 +4616,53 @@ func branched(p: MatchPrefix): bool =
   ## patterns plain and in line mode took 0.29% more instructions.
   p.alts.len > 1 or not p.ways
 
+template ended(a: array[MaxPrefixLen, set[uint8]]): bool =
+  ## Whether way ``a`` ended before the prefix did ([addFoldClass]): every
+  ## byte at each position after its own.
+  a[MaxPrefixLen - 1] == AllBytes
+
+const LeadBytes = {0xC0'u8 .. 0xFF'u8} ## The bytes that begin a character past ASCII.
+
+func limit(p: MatchPrefix): int =
+  ## The positions ``p`` may take: [MaxPrefixLen] where one of the first
+  ## [MaxSetPrefixLen] holds bytes past ASCII alone, else those.  Only the
+  ## bucket scan reads a fourth, and not a lead byte alone ([add],
+  ## [addRune], [addFoldClass]): ``夏洛克`` would read its second character's
+  ## lead byte, common in Chinese text, and the bucket scan took 5.5% longer
+  ## over rebar's ``sherlock-zh``.  It took Russian text from a candidate
+  ## every 60 bytes to one every 190 (``Шерлок|Джон``'s lead bytes lead
+  ## every other character there), but ASCII words are told apart by three
+  ## already: the fourth's table cost ``\b(proc|func|method|iterator)\b``
+  ## 8.9% more instructions over the bench's code, and a fourth character
+  ## took the grammars' long alternations past [MaxPrefixAlts] ways.
+  if p.len < MaxSetPrefixLen:
+    return MaxPrefixLen
+  # Such a position is [MatchPrefix.unfolded]: tested first, so that the
+  # sets of an ASCII prefix are not.
+  if (p.unfolded and uint8((1 shl MaxSetPrefixLen) - 1)) == 0:
+    return MaxSetPrefixLen
+  for k in 0 ..< MaxSetPrefixLen:
+    if p.sets[k] != {} and p.sets[k] <= HighBytes:
+      return MaxPrefixLen
+  MaxSetPrefixLen
+
 proc put(p: var MatchPrefix, bs: set[uint8]) =
-  ## ``bs`` at the next position, in every way too.
-  p.sets[p.len] = bs
+  ## ``bs`` at the next position, in every way too but one that holds every
+  ## byte there already, as one that [ended] does, and so does the union
+  ## then.  Read at the position itself, not as [ended]: a way longer than
+  ## the alternation it was joined in keeps its bytes past the join's
+  ## length, and every byte at its last would have kept the bytes it had
+  ## here too (``(?i)(?:шx[\x00-\xFF]|ж)е`` would have kept ``x`` for ``е``).
+  ## Every byte holds whatever comes.
+  var all = bs
   for a in p.alts.mitems:
-    a[p.len] = bs
+    if a[p.len] == AllBytes:
+      all = AllBytes
+    else:
+      a[p.len] = bs
+  if all != bs:
+    p.markUnfolded(p.len)
+  p.sets[p.len] = all
   inc p.len
 
 proc add(p: var MatchPrefix, bs: set[uint8], goesOn: bool, folded = false) =
@@ -4628,14 +4670,15 @@ proc add(p: var MatchPrefix, bs: set[uint8], goesOn: bool, folded = false) =
   ## below 0x80 is known to be all of its character, and ``goesOn`` says
   ## whether even that is.  ``folded``: its bytes past ASCII are an ASCII
   ## character's folds ([MatchPrefix.unfolded]).
-  if bs == {}:
+  if bs == {} or p.len == MaxSetPrefixLen and bs <= LeadBytes:
+    # A fourth position that only begins a character tells little ([limit]).
     p.whole = false
     return
   let high = bs.hasHigh
   if high and not folded:
     p.markUnfolded(p.len)
   p.put(bs)
-  if p.len == MaxPrefixLen or not goesOn or not p.early and high:
+  if p.len >= p.limit or not goesOn or not p.early and high:
     p.whole = false
 
 proc join(all: var MatchPrefix, b: MatchPrefix, first: bool) {.inline.} =
@@ -4644,17 +4687,32 @@ proc join(all: var MatchPrefix, b: MatchPrefix, first: bool) {.inline.} =
   if first:
     all = b
     return
+  var dropped = not all.ways ## Whether ``b`` joins a union of no ways.
   if all.ways:
     # Before the union below: the first branch's sets are its way.
     if all.alts.len == 0:
       all.alts = @[all.sets]
     if all.alts.len + max(b.alts.len, 1) > MaxPrefixAlts:
+      for a in all.alts:
+        if a.ended:
+          all.whole = false
       all.bits = all.bits and not WaysBit
       all.alts = @[]
+      dropped = true
     elif b.alts.len == 0:
       all.alts.add b.sets
     else:
       all.alts.add b.alts
+  if dropped:
+    # A way that [ended] is not told from the others in the union, which
+    # then cannot go on: ``b``'s too where earlier branches dropped the ways
+    # (``(?i)(?:00|…|64|ш)5`` would have put ``5`` where an overlong ``ш``
+    # has its last byte).
+    for a in b.alts:
+      if a.ended:
+        all.whole = false
+    if b.alts.len == 0 and b.sets.ended:
+      all.whole = false
   all.whole = all.whole and b.whole and all.len == b.len
   all.len = min(all.len, b.len)
   all.merge(b.unfolded, b.sets)
@@ -4666,8 +4724,15 @@ proc addFoldClass(p: var MatchPrefix, r: Rune) =
   ## for each continuation byte the four whose payload bits are the same
   ## (``ш`` takes ``\xD1`` and ``[\x08\x48\x88\xC8]``).  The ways are cut
   ## to the shortest: an overlong form (``\xE0`` for ``ш``) is longer than
-  ## the character's own, so what follows is not known after it, and the
-  ## prefix ends here.
+  ## the character's own, so what follows is not known after it.
+  ##
+  ## Where ways are kept and room is left, the prefix goes on after the
+  ## shortest spellings, and a longer one's way [ended]: every byte follows
+  ## it.  ``(?i)Шерлок`` is ``[\xD0][\x28…][\xD0…][\x35…]`` and the like,
+  ## where by ``ш`` alone the Russian text left five starts in six of the
+  ## ones a case-sensitive prefix of four leaves.  The character after one
+  ## that went on so is one way, the union of its spellings, after every way
+  ## that did not end: a way for each would leave too many to keep.
   var n = 4 ## The shortest spelling's length.
   for v in caseFoldVariants(r):
     let cp = int32(v)
@@ -4680,6 +4745,65 @@ proc addFoldClass(p: var MatchPrefix, r: Rune) =
       else:
         4,
     )
+  if p.len >= MaxSetPrefixLen:
+    # Its lead byte would be the fourth position ([limit]).
+    p.whole = false
+    return
+  let keep = min(n, p.limit - p.len)
+  var after = false ## Whether ``p`` went on past an earlier such character.
+  for a in p.alts:
+    if a.ended:
+      after = true
+      break
+  if after:
+    # The shortest spellings' bytes after every way that goes on, and the
+    # longer ones' lead bytes after a copy of it that then ends: they lead
+    # an overlong form, which would widen the shortest ones' sets.
+    var u: array[MaxPrefixLen, set[uint8]]
+    var longLeads: set[uint8]
+    for v in caseFoldVariants(r):
+      let cp = int32(v)
+      for lead in readLeadBytes(cp):
+        let len = encLen(lead)
+        if len > n:
+          longLeads.incl lead
+          continue
+        u[0].incl lead
+        for j in 1 ..< keep:
+          let bits = uint8((cp shr (6 * (len - 1 - j))) and 0x3F)
+          u[j] = u[j] + {bits, bits or 0x40, bits or 0x80, bits or 0xC0}
+    var live: seq[array[MaxPrefixLen, set[uint8]]]
+      ## The ways that go on, as they are before the character.
+    for a in p.alts:
+      if not a.ended:
+        live.add a
+    let copies = longLeads != {} and p.alts.len + live.len <= MaxPrefixAlts
+    if longLeads != {} and not copies:
+      for j in 0 ..< keep:
+        if j == 0:
+          u[0] = u[0] + longLeads
+        else:
+          u[j] = AllBytes
+    let at = p.len
+    for j in 0 ..< keep:
+      p.markUnfolded(p.len)
+      p.put(u[j])
+    if copies:
+      # After [put]: a copy holds the lead bytes at ``at``, not every byte,
+      # and would take the shortest spellings' bytes there.
+      for a in live.mitems:
+        a[at] = longLeads
+        for k in at + 1 ..< MaxPrefixLen:
+          a[k] = AllBytes
+        p.alts.add a
+      p.sets[at] = p.sets[at] + longLeads
+      for k in at + 1 ..< p.len:
+        p.sets[k] = AllBytes
+    # Some spelling is longer than the shortest: an overlong one is.
+    p.whole = false
+    return
+  let goesOn = p.ways and p.len + n < MaxPrefixLen
+    ## Whether the shortest spellings' ways go on past the character.
   var all: MatchPrefix
   var first = true
   var seen: seq[(uint8, array[3, uint8])]
@@ -4688,7 +4812,6 @@ proc addFoldClass(p: var MatchPrefix, r: Rune) =
     ## twice would count twice towards [MaxPrefixAlts].  Only the bytes the
     ## prefix keeps: after ``(?i)xz`` a way keeps its lead byte alone, and
     ## ``ш``'s and ``Ш``'s ``\xE0`` forms are one way.
-  let keep = min(n, MaxPrefixLen - p.len)
   for v in caseFoldVariants(r):
     let cp = int32(v)
     for lead in readLeadBytes(cp):
@@ -4702,7 +4825,7 @@ proc addFoldClass(p: var MatchPrefix, r: Rune) =
       seen.add key
       var b = p
       for j in 0 ..< n:
-        if b.len == MaxPrefixLen:
+        if b.len >= b.limit:
           break
         b.markUnfolded(b.len)
         if j == 0:
@@ -4710,9 +4833,14 @@ proc addFoldClass(p: var MatchPrefix, r: Rune) =
         else:
           let bits = uint8((cp shr (6 * (len - 1 - j))) and 0x3F)
           b.put({bits, bits or 0x40, bits or 0x80, bits or 0xC0})
+      if goesOn and len > n:
+        for k in b.len ..< MaxPrefixLen:
+          b.sets[k] = AllBytes
+          for a in b.alts.mitems:
+            a[k] = AllBytes
       all.join(b, first)
       first = false
-  all.whole = false
+  all.whole = goesOn and all.whole and all.ways
   p = all
 
 proc addRune(p: var MatchPrefix, cp: int32, flags: RegexFlags) =
@@ -4720,12 +4848,16 @@ proc addRune(p: var MatchPrefix, cp: int32, flags: RegexFlags) =
   if not flags.foldsCase:
     # Compared byte for byte, a non-ASCII character too.
     var buf: array[4, char]
+    if cp >= 0x80 and p.len == MaxSetPrefixLen:
+      # Its lead byte alone would be the fourth position ([limit]).
+      p.whole = false
+      return
     for i in 0 ..< utf8Encode(cp, buf):
-      if p.len < MaxPrefixLen:
+      if p.len < p.limit:
         if cp >= 0x80:
           p.markUnfolded(p.len)
         p.put({uint8(buf[i])})
-    if p.len == MaxPrefixLen:
+    if p.len >= p.limit:
       p.whole = false
   elif cp >= 0x80:
     if foldsAboveAscii(flags) and foldsPlainly(Rune(cp)):
@@ -4844,8 +4976,9 @@ const CommonLeads = {
   ## begins with one, and they would take a bucket slot only for plain
   ## patterns led by a line break.
 
-proc prefixRate(p: MatchPrefix | PrefixScan): float =
-  ## The share of positions ``p`` is expected to leave.  A set the prefix has
+proc prefixRate(p: MatchPrefix | PrefixScan, len = MaxPrefixLen): float =
+  ## The share of positions ``p``'s first ``len`` sets, at most, are expected
+  ## to leave.  A set the prefix has
   ## already counts for nothing: what is in it comes in runs (``[A-Z]{3}``).
   ## A wider one counts in full: to count it for nothing too took
   ## ``[0-9][0-9a-f]{3}`` from 250 ms to 897 over the GREP corpus, and
@@ -4853,7 +4986,7 @@ proc prefixRate(p: MatchPrefix | PrefixScan): float =
   ## ``fc.bytes``: without its second set ``(?i)ss|zz`` took 4.0 ms over 2 MB
   ## of words and 0.6 with it.
   result = 1.0
-  for k in countdown(p.len - 1, 0):
+  for k in countdown(min(p.len, len) - 1, 0):
     let bs = p.sets[k]
     if k == 0 or bs notin p.sets.toOpenArray(0, k - 1):
       if p.early:
@@ -4871,20 +5004,24 @@ proc scanRate(p: PrefixScan): float =
   else:
     prefixRate(p)
 
-proc prefixServes(p: MatchPrefix | PrefixScan, share: float): bool =
-  ## Whether ``p`` leaves few enough positions next to one that leaves
-  ## ``share`` of them.
-  let rate = prefixRate(p)
+proc prefixServes(p: MatchPrefix | PrefixScan, share: float, len = MaxPrefixLen): bool =
+  ## Whether ``p``'s first ``len`` sets leave few enough positions next to
+  ## one that leaves ``share`` of them.
+  let rate = prefixRate(p, len)
   rate * PrefixGain <= share and rate * PrefixRarity <= 1.0
 
 proc layOut(p: MatchPrefix, share: float): PrefixScan =
   ## ``p`` laid out for the scan, or nil where what leaves ``share`` of the
   ## positions serves as well.  Weighed before anything is laid out: most
   ## patterns end here.  Cutting it short, as below, only leaves more.
-  if p.len < 2 or not prefixServes(p, share):
+  ## The set scan reads [MaxSetPrefixLen] sets at most.
+  let n = min(p.len, MaxSetPrefixLen)
+  if n < 2 or not prefixServes(p, share, n):
     return nil
-  result = PrefixScan(len: p.len, early: p.early, sets: p.sets)
-  for k in 0 ..< p.len:
+  result = PrefixScan(len: n, early: p.early)
+  for k in 0 ..< n:
+    result.sets[k] = p.sets[k]
+  for k in 0 ..< n:
     result.scans[k] = initByteSetScan(p.sets[k])
     if result.scans[k].runs == 0:
       # Too many runs for the block test.
@@ -5023,6 +5160,8 @@ proc addWays(
     if p.alts.len > MaxBuckets or t notin ways:
       ways.add t
 
+  let ended = p.alts.len > 0 and p.alts[w].ended
+    ## Whether way ``w`` [ended]: every byte after its end is no way's.
   var t: array[MaxPrefixLen, set[uint8]]
   for k in 0 ..< p.len:
     t[k] =
@@ -5032,7 +5171,7 @@ proc addWays(
         p.alts[w][k]
   for k in 0 ..< p.len:
     let high = t[k] * HighBytes
-    if high != {} and (p.early or high != t[k]):
+    if high != {} and (p.early or high != t[k]) and not (ended and t[k] == AllBytes):
       var h = t
       h[k] = high
       let c =
@@ -5057,6 +5196,70 @@ proc addWays(
       if t[k] == {}:
         return
   offer(t)
+
+proc shareEnded(
+    ways: seq[array[MaxPrefixLen, set[uint8]]],
+    len: int,
+    buckets: var array[MaxBuckets, array[MaxPrefixLen, set[uint8]]],
+    n: var int,
+): bool =
+  ## [shuffleLayOut]'s buckets for more ways than fit, where some ways
+  ## [ended] before ``len``: those that end at one position share a bucket,
+  ## and the rest share what is left as neighbours do.  Such a way is led by
+  ## an overlong form ([addFoldClass]), rare in any text, but every byte
+  ## after it would widen a bucket it shared with one that goes on, and one
+  ## that ends at another position: ``(?i)Шерлок|Джон`` took a bucket of
+  ## ``[\xD0\xD1\xE0\xF0]`` then any two bytes.  False where none ended.
+  var live: seq[array[MaxPrefixLen, set[uint8]]]
+  var groups: array[MaxPrefixLen, seq[array[MaxPrefixLen, set[uint8]]]]
+  var g = 0 ## Positions some way ends at.
+  for t in ways:
+    var e = -1
+    for k in 1 ..< len:
+      if t[k] == AllBytes:
+        e = k
+        break
+    if e < 0:
+      live.add t
+    else:
+      if groups[e].len == 0:
+        inc g
+      groups[e].add t
+  if g == 0 or live.len == 0:
+    return false
+  let lb = max(1, min(live.len, MaxBuckets - g))
+  # Neighbours by their first bytes, as [shuffleLayOut] sorted them, or by
+  # their last: the ways one branch's first character leaves differ there
+  # alone, and ``(?i)Шерлок|Джон|Ирен`` put ``Дж`` with ``Ир`` by the first.
+  # The order whose buckets leave fewer.
+  var byLast = live
+  byLast.sort do(x, y: array[MaxPrefixLen, set[uint8]]) -> int:
+    for k in countdown(len - 1, 0):
+      result = cmp(leastByte(x[k]), leastByte(y[k]))
+      if result != 0:
+        return
+  var rates: array[2, float]
+  var tries: array[2, array[MaxBuckets, array[MaxPrefixLen, set[uint8]]]]
+  for o in 0 .. 1:
+    for i in 0 ..< live.len:
+      let b = i * lb div live.len
+      for k in 0 ..< len:
+        tries[o][b][k] = tries[o][b][k] + (if o == 0: live[i][k] else: byLast[i][k])
+    for b in 0 ..< lb:
+      rates[o] += bucketRate(tries[o][b].toOpenArray(0, len - 1))
+  let o = if rates[1] < rates[0]: 1 else: 0
+  for b in 0 ..< lb:
+    buckets[b] = tries[o][b]
+  var b = lb
+  for e in 1 ..< len:
+    if groups[e].len > 0:
+      let at = min(b, MaxBuckets - 1)
+      for t in groups[e]:
+        for k in 0 ..< len:
+          buckets[at][k] = buckets[at][k] + t[k]
+      inc b
+  n = min(b, MaxBuckets)
+  true
 
 proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap: float): PrefixScan =
   ## ``p`` laid out for the bucket scan, a branch of its alternations to a
@@ -5211,19 +5414,30 @@ proc shuffleLayOut(p: MatchPrefix, share: float, width: uint8, cap: float): Pref
       if sorted.len == 0 or sorted[^1] != ways[i]:
         sorted.add ways[i]
     ways = move sorted
-  let n = min(ways.len, MaxBuckets)
+  var n = min(ways.len, MaxBuckets)
   var buckets: array[MaxBuckets, array[MaxPrefixLen, set[uint8]]]
-  for i, t in ways:
-    let b = i * n div ways.len
-    for k in 0 ..< p.len:
-      buckets[b][k] = buckets[b][k] + t[k]
+  var ended = false ## Whether some way [ended], which [shareEnded] reads.
+  for a in p.alts:
+    if a.ended:
+      ended = true
+      break
+  if ways.len <= MaxBuckets or not ended or not shareEnded(ways, p.len, buckets, n):
+    for i, t in ways:
+      let b = i * n div ways.len
+      for k in 0 ..< p.len:
+        buckets[b][k] = buckets[b][k] + t[k]
   var rate = 0.0
   for b in 0 ..< n:
     rate += bucketRate(buckets[b].toOpenArray(0, p.len - 1))
   if rate * PrefixGain > share or rate * PrefixRarity > 1.0 or rate > cap:
     return nil
-  result =
-    PrefixScan(len: p.len, early: p.early, sets: p.sets, shuffle: width, rate: rate)
+  result = PrefixScan(
+    len: p.len,
+    early: p.early,
+    sets: p.sets,
+    shuffle: width + (if p.len > MaxSetPrefixLen: FourBit else: 0'u8),
+    rate: rate,
+  )
   for k in 0 ..< p.len:
     result.scans[k] = initByteSetScan(p.sets[k])
   for b in 0 ..< n:
@@ -5259,10 +5473,9 @@ proc matchPrefix(
       return nil
     let share = weightShare(fc.bytes)
     var high = false
-    var plainLen = 0 ## The prefix's length without ``early``.
+    var plainFull = false ## Whether the prefix without ``early`` is full ([limit]).
     for early in [false, true]:
-      if early and
-          (not high or result != nil and (width == 0 or plainLen == MaxPrefixLen)):
+      if early and (not high or result != nil and (width == 0 or plainFull)):
         # ``early`` changes nothing where every set is ASCII, and reads no
         # further than a prefix that is whole without it.
         return
@@ -5271,7 +5484,7 @@ proc matchPrefix(
       )
       p.addPrefix(ast, flags)
       if not early:
-        plainLen = p.len
+        plainFull = p.len >= p.limit
         for k in 0 ..< p.len:
           high = high or p.sets[k] * HighBytes != {}
       if p.len > 0:
@@ -5913,7 +6126,7 @@ proc lineRun(
         return nil
       # The branches' runs, a way to a bucket ([offer]).  Over an
       # alternation's bucket prefix that picks the lines, which reads ways too
-      # and finds the starts themselves, only runs of [MaxPrefixLen]:
+      # and finds the starts themselves, only runs of [MaxSetPrefixLen]:
       # ``(?i)todo|fixme|hack|xxx`` took 110 ms over the GREP corpus by its
       # prefix and 208 by runs, ``hack``'s cut to ``ck`` (``h`` and ``a`` fold
       # to ``ẖ`` and ``ẚ``), where ``(?i)todo|fixme`` took 52 by runs and 245
@@ -5930,7 +6143,7 @@ proc lineRun(
       w.runWalk(ast, flags)
       w.close()
       result = layOut(w.best, share)
-      if w.wayBest.len > 0 and not (overWays and w.wayBest.len < MaxPrefixLen):
+      if w.wayBest.len > 0 and not (overWays and w.wayBest.len < MaxSetPrefixLen):
         let cap =
           if result == nil:
             Inf
@@ -5946,7 +6159,7 @@ proc lineRun(
         # prefix that picks the lines too, what the buckets replace is then a
         # run by sets, not the prefix; over an alternation's, an
         # alternation's run comes here as its union where its branches' runs
-        # are shorter than [MaxPrefixLen] or their buckets give nothing.
+        # are shorter than [MaxSetPrefixLen] or their buckets give nothing.
         # Over the GREP corpus, ``(?i)assert``, ``(?i)password`` and
         # ``(?i)license`` took 73, 50 and 55 ms by buckets, 160, 129 and 155
         # by sets and 72, 44 and 67 by the prefix alone.  Unions:

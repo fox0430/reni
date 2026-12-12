@@ -91,7 +91,15 @@ const
     ## loop it replaces compared on every call, so a caller that calls it
     ## once per line does not compare more per call than before.
 
-const MaxPrefixLen* = 3 ## Positions a [PrefixScan] tests at once.
+const MaxPrefixLen* = 4 ## Positions a [PrefixScan] tests at once.
+
+const MaxSetPrefixLen* = 3
+  ## Positions a [PrefixScan] without buckets tests: [findPrefix]'s set
+  ## scan reads two or three.  Only the bucket scan reads a fourth.
+
+const FourBit* = 1'u8
+  ## [PrefixScan.shuffle]'s bit for four positions, which no [shuffleWidth]
+  ## holds.
 
 type PrefixScan* = ref object
   ## The byte sets of ``len`` bytes one after another, each laid out for the
@@ -110,7 +118,7 @@ type PrefixScan* = ref object
   scans*: array[MaxPrefixLen, ByteSetScan]
   shuffle*: uint8
     ## [ShuffleWidth] of the bucket tables below, 0 where the scan reads
-    ## ``scans`` instead.  Under ``early`` a bucket holds every byte at the
+    ## ``scans`` instead, plus [FourBit] where ``len`` is 4.  Under ``early`` a bucket holds every byte at the
     ## positions after one past ASCII, or, where its byte past ASCII leads
     ## only the folds of one ASCII letter, their continuation bytes there:
     ## ``(?i)kind``'s ``\xE2`` bucket holds ``[\x04D\x84\xC4][*j\xAA\xEA]``
@@ -367,7 +375,7 @@ when BlockScan:
 
     let (ns0, n0) = runsOf(0)
     let (ns1, n1) = runsOf(1)
-    let (ns2, n2) = runsOf(MaxPrefixLen - 1)
+    let (ns2, n2) = runsOf(2)
     template firstAt(q: int): uint32 =
       ## The starts whose first byte is in its set.
       let v0 = mmLoadu(cast[ptr M128i](addr data[q]))
@@ -599,7 +607,8 @@ when ShuffleScan:
     emit: """
 /* The bucket scan over the starts [i, starts), of which those within a
    block are read: the first start of the first block with a candidate, or
-   -1 with *next at the first start not read.  lo and hi are [3][16]. */
+   -1 with *next at the first start not read.  lo and hi are [4][16], of
+   which plen (2 or 3) are read. */
 #define RENI_SHUF_BODY(W, VEC, LOADU, SET1, AND, SHUF, SRLI, CMPEQ, ZERO, MOVEMASK, BCAST) \
   VEC m0f = SET1(0x0f), z = ZERO(); \
   VEC l0 = BCAST(lo), h0 = BCAST(hi), l1 = BCAST(lo + 16), h1 = BCAST(hi + 16); \
@@ -620,6 +629,31 @@ when ShuffleScan:
   *next = i; \
   return -1;
 
+/* The same over four positions, out of line: in the loop of three its
+   tables took more registers than there are, and every call of that loop
+   then set up a frame for the spills (``(?i)RESULT`` 0.7% more
+   instructions). */
+#define RENI_SHUF4_BODY(W, VEC, LOADU, SET1, AND, SHUF, SRLI, CMPEQ, ZERO, MOVEMASK, BCAST) \
+  VEC m0f = SET1(0x0f), z = ZERO(); \
+  VEC l0 = BCAST(lo), h0 = BCAST(hi), l1 = BCAST(lo + 16), h1 = BCAST(hi + 16); \
+  VEC l2 = BCAST(lo + 32), h2 = BCAST(hi + 32); \
+  VEC l3 = BCAST(lo + 48), h3 = BCAST(hi + 48); \
+  for (; i + W <= starts; i += W) { \
+    VEC v = LOADU((const VEC*)(d + i)); \
+    VEC acc = AND(SHUF(l0, AND(v, m0f)), SHUF(h0, AND(SRLI(v, 4), m0f))); \
+    v = LOADU((const VEC*)(d + i + 1)); \
+    acc = AND(acc, AND(SHUF(l1, AND(v, m0f)), SHUF(h1, AND(SRLI(v, 4), m0f)))); \
+    v = LOADU((const VEC*)(d + i + 2)); \
+    acc = AND(acc, AND(SHUF(l2, AND(v, m0f)), SHUF(h2, AND(SRLI(v, 4), m0f)))); \
+    v = LOADU((const VEC*)(d + i + 3)); \
+    acc = AND(acc, AND(SHUF(l3, AND(v, m0f)), SHUF(h3, AND(SRLI(v, 4), m0f)))); \
+    unsigned m = ~(unsigned)MOVEMASK(CMPEQ(acc, z)); \
+    if (W == 16) m &= 0xffffu; \
+    if (m != 0) return i + __builtin_ctz(m); \
+  } \
+  *next = i; \
+  return -1;
+
 #define RENI_LOAD128(p) _mm_loadu_si128((const __m128i*)(p))
 __attribute__((target("ssse3"))) static NI reni_shuf16(
     const unsigned char* d, NI i, NI starts, const unsigned char* lo,
@@ -629,11 +663,27 @@ __attribute__((target("ssse3"))) static NI reni_shuf16(
     _mm_movemask_epi8, RENI_LOAD128)
 }
 
+__attribute__((target("ssse3"))) static NI reni_shuf16x4(
+    const unsigned char* d, NI i, NI starts, const unsigned char* lo,
+    const unsigned char* hi, NI* next) {
+  RENI_SHUF4_BODY(16, __m128i, _mm_loadu_si128, _mm_set1_epi8, _mm_and_si128,
+    _mm_shuffle_epi8, _mm_srli_epi16, _mm_cmpeq_epi8, _mm_setzero_si128,
+    _mm_movemask_epi8, RENI_LOAD128)
+}
+
 #define RENI_BCAST256(p) _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(p)))
 __attribute__((target("avx2"))) static NI reni_shuf32(
     const unsigned char* d, NI i, NI starts, const unsigned char* lo,
     const unsigned char* hi, int plen, NI* next) {
   RENI_SHUF_BODY(32, __m256i, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_and_si256,
+    _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_cmpeq_epi8, _mm256_setzero_si256,
+    _mm256_movemask_epi8, RENI_BCAST256)
+}
+
+__attribute__((target("avx2"))) static NI reni_shuf32x4(
+    const unsigned char* d, NI i, NI starts, const unsigned char* lo,
+    const unsigned char* hi, NI* next) {
+  RENI_SHUF4_BODY(32, __m256i, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_and_si256,
     _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_cmpeq_epi8, _mm256_setzero_si256,
     _mm256_movemask_epi8, RENI_BCAST256)
 }
@@ -747,6 +797,14 @@ static int reni_shuffle_width(void) {
     plen: cint,
     next: var int,
   ): int {.importc: "reni_shuf32", nodecl.}
+
+  proc shuf16x4(
+    d: ptr UncheckedArray[char], i, starts: int, lo, hi: pointer, next: var int
+  ): int {.importc: "reni_shuf16x4", nodecl.}
+
+  proc shuf32x4(
+    d: ptr UncheckedArray[char], i, starts: int, lo, hi: pointer, next: var int
+  ): int {.importc: "reni_shuf32x4", nodecl.}
 
   proc pair32(
     d: ptr UncheckedArray[char],
@@ -1027,21 +1085,32 @@ when ShuffleScan:
       if bucketsHold(data, i, ps):
         return i
       inc i
+    template shuf16Any(d, i, starts, next: untyped): int =
+      if (ps.shuffle and FourBit) != 0:
+        shuf16x4(d, i, starts, addr ps.nibLo, addr ps.nibHi, next)
+      else:
+        shuf16(d, i, starts, addr ps.nibLo, addr ps.nibHi, cint(ps.len), next)
+
+    # Four positions by a loop of their own (``reni_shuf32x4``), told by
+    # ``shuffle`` itself: a test of ``len`` before every call cost
+    # ``(?i)RESULT`` 0.2% more instructions.
     if ps.shuffle == 32 and starts - i >= 32:
       let hit = shuf32(data, i, starts, addr ps.nibLo, addr ps.nibHi, cint(ps.len), i)
       if hit >= 0:
         return hit
+    elif ps.shuffle == 32 + FourBit and starts - i >= 32:
+      let hit = shuf32x4(data, i, starts, addr ps.nibLo, addr ps.nibHi, i)
+      if hit >= 0:
+        return hit
     if starts - i >= 16:
-      let hit = shuf16(data, i, starts, addr ps.nibLo, addr ps.nibHi, cint(ps.len), i)
+      let hit = shuf16Any(data, i, starts, i)
       if hit >= 0:
         return hit
     if i < starts and starts - start >= 16:
       # The last starts as one block ending at ``starts``, as [findBlocks]
       # ends.  Those it reads again held no bucket, so its first hit is new.
       var past: int
-      return shuf16(
-        data, starts - 16, starts, addr ps.nibLo, addr ps.nibHi, cint(ps.len), past
-      )
+      return shuf16Any(data, starts - 16, starts, past)
     while i < starts:
       if bucketsHold(data, i, ps):
         return i
@@ -1089,6 +1158,7 @@ proc findPrefix*(
   ## block path reads one as three ([findFirstSet] takes it).
   when not defined(release):
     doAssert ps.len >= 2 or ps.shuffle != 0
+    doAssert ps.len <= MaxSetPrefixLen or ps.shuffle != 0
   var i = start
   let starts = size - ps.len + 1
   # Past ``starts`` a whole prefix does not fit, though ``testAt`` may still
