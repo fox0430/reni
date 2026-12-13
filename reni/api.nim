@@ -142,9 +142,11 @@ proc nextCandidateIntoCtx*(
     raise newException(ValueError, "start index out of range: " & $start)
   if rfLineMode in regex.flags or regex.altScan or akSearchBegin in regex.leadAnchors:
     # Answered without a search, so drop the region memo as one would
-    # ([forgetRegion]).
+    # ([forgetRegion]), and count it as a candidate scan so the context
+    # still hands back what an earlier search grew.
     if not sameSubject:
       forgetRegion(ctx)
+    noteCandidateScan(ctx)
     start
   else:
     nextCandidateImplInto(ctx, subject, regex, start, sameSubject)

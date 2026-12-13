@@ -279,6 +279,10 @@ type
     choicesPeak: int
       ## High-water mark of ``choices``; measures whether a search was big.
     scratchQuiet: int ## Consecutive small searches within the keep marks.
+    scratchUnread: bool
+      ## Set by [noteScratchUsage]: the peaks may hold a search's usage that
+      ## no call has read yet (an early return that ran no search sets it
+      ## too).  A ``candidate`` scan reads them only then.
     flBestLen: int ## findLongest: best match length so far (-1 if none)
     flBestMatch: Match ## findLongest: deepest match recorded
     leadRun: NodeId
@@ -6695,6 +6699,26 @@ proc stepReruns*(ctx: MatchContext): int =
   ## For tests that need a rerun to have happened, not only its answer.
   ctx.rerunCount
 
+proc releaseScratch(ctx: MatchContext) =
+  ## Hand back scratch buffers grown past their keep marks.
+  if ctx.capSaves.len > CapSavesKeep:
+    ctx.capSaves = newSeqOfCap[Span](CapSavesKeep)
+    ctx.capSavesLen = 0
+  if ctx.frames.len > FramesKeep:
+    ctx.frames = newSeq[Frame](FramesKeep)
+    ctx.framesLen = 0
+  if ctx.choices.len > ChoicesKeep:
+    ctx.choices = newSeq[Choice](ChoicesKeep)
+    ctx.choicesLen = 0
+  if ctx.capUndosHigh > CapUndosKeep:
+    ctx.capUndos = newSeq[CapUndo](CapUndosKeep)
+    ctx.capUndosLen = 0
+    ctx.capUndosHigh = 0
+  if ctx.repPositions.len > RepPositionsKeep:
+    ctx.repPositions = newSeq[int](RepPositionsKeep)
+    ctx.repLen = 0
+  ctx.scratchQuiet = 0
+
 proc noteScratchUsage(ctx: MatchContext) =
   ## Release oversized scratch buffers after several small searches in a row.
   ## ``choicesPeak`` stands in for frames (they grow together); ``repPeak``,
@@ -6708,27 +6732,26 @@ proc noteScratchUsage(ctx: MatchContext) =
   else:
     inc ctx.scratchQuiet
     if ctx.scratchQuiet >= ScratchQuietRuns:
-      if ctx.capSaves.len > CapSavesKeep:
-        ctx.capSaves = newSeqOfCap[Span](CapSavesKeep)
-        ctx.capSavesLen = 0
-      if ctx.frames.len > FramesKeep:
-        ctx.frames = newSeq[Frame](FramesKeep)
-        ctx.framesLen = 0
-      if ctx.choices.len > ChoicesKeep:
-        ctx.choices = newSeq[Choice](ChoicesKeep)
-        ctx.choicesLen = 0
-      if ctx.capUndosHigh > CapUndosKeep:
-        ctx.capUndos = newSeq[CapUndo](CapUndosKeep)
-        ctx.capUndosLen = 0
-        ctx.capUndosHigh = 0
-      if ctx.repPositions.len > RepPositionsKeep:
-        ctx.repPositions = newSeq[int](RepPositionsKeep)
-        ctx.repLen = 0
-      ctx.scratchQuiet = 0
+      releaseScratch(ctx)
   ctx.capSavesPeak = 0
   ctx.capUndosPeak = 0
   ctx.choicesPeak = 0
   ctx.repPeak = 0
+  # The search this was called for leaves its peaks for the next call.
+  ctx.scratchUnread = true
+
+proc noteCandidateScan*(ctx: MatchContext) {.inline.} =
+  ## [noteScratchUsage] for a ``candidate`` scan, which runs no attempt and so
+  ## grows no buffer: counted as a quiet run, so a context used only for
+  ## candidate scans still hands back what an earlier search grew.  Only the
+  ## first scan after a search reads the peaks it left; the rest count.
+  if ctx.scratchUnread:
+    noteScratchUsage(ctx)
+    ctx.scratchUnread = false
+  else:
+    inc ctx.scratchQuiet
+    if ctx.scratchQuiet >= ScratchQuietRuns:
+      releaseScratch(ctx)
 
 proc callLimitRefuses(regex: Regex, maxRecursionDepth: int): bool {.inline.} =
   ## Whether ``maxRecursionDepth`` leaves nothing to try: under ``\g<0>`` a
@@ -6757,6 +6780,7 @@ proc resetForRegex(
     stepLimit: int,
     maxRecursionDepth: int,
     sameSubject: bool = false,
+    candidate: static bool = false,
 ) =
   ## Reset per-regex buffers, reusing ``ctx``'s existing seq capacity.
   ## A search loop that reruns attempts sets ``budgetOrigin`` itself.
@@ -6837,7 +6861,10 @@ proc resetForRegex(
   ctx.choicesLen = 0
   ctx.capUndosLen = 0
   ctx.stackBase = currentStackAddr()
-  noteScratchUsage(ctx)
+  when candidate:
+    noteCandidateScan(ctx)
+  else:
+    noteScratchUsage(ctx)
   # ``captures`` is sized exactly on every bind (its groups copied into
   # ``Match.boundaries``): the unguarded ``captures[capIdx]`` writes must
   # survive ``-d:danger``, so no ``assert``. Re-sizing to the same length is free.
@@ -7664,7 +7691,10 @@ template searchImplBody(
   m.startChar = -1
   ctx.steps = 0
   if callLimitRefuses(regex, maxRecursionDepth):
-    noteScratchUsage(ctx)
+    when candidate:
+      noteCandidateScan(ctx)
+    else:
+      noteScratchUsage(ctx)
     return
   # Quick reject: if the pattern requires a specific byte, check its presence.
   # ``extractRequiredByte`` only ever yields an ASCII byte of a literal
@@ -7675,16 +7705,22 @@ template searchImplBody(
   let rbValid = regex.requiredByte.valid
   let rbByte = regex.requiredByte.byte
   if rbValid and indexOfByte(subject, start, rbByte) < 0:
-    noteScratchUsage(ctx)
+    when candidate:
+      noteCandidateScan(ctx)
+    else:
+      noteScratchUsage(ctx)
     return
   # The same for a string or a byte set from anywhere in the pattern, the
   # case-folded included.  Every match holds it at or after ``start``.
   if regex.requiredLit.kind != rlNone and requiredLitAbsent(ctx, subject, regex, start):
-    noteScratchUsage(ctx)
+    when candidate:
+      noteCandidateScan(ctx)
+    else:
+      noteScratchUsage(ctx)
     return
   ctx.matchOptions = options
   resetForRegex(
-    ctx, subject, unsafeAddr regex, stepLimit, maxRecursionDepth, sameSubject
+    ctx, subject, unsafeAddr regex, stepLimit, maxRecursionDepth, sameSubject, candidate
   )
   ctx.budgetOrigin = start
   searchScan(foldRegion, candidate)
@@ -7845,7 +7881,14 @@ proc matchAtImplInto*(
     assert rfLineMode notin regex.flags, "matchAtLinesInto takes a line-mode pattern"
   defer:
     releaseBorrowed(ctx)
-  writeNotFound(m)
+    # Emptied here rather than up front, as in [searchImplBody]: a match
+    # then grew it back, two out-of-line ``setLen`` calls an attempt that
+    # matched and one an attempt that failed.  A raise leaves ``m`` not
+    # found too.
+    if not m.found and m.boundaries.len > 0:
+      m.boundaries.setLen(0)
+  m.found = false
+  m.startChar = -1
   ctx.steps = 0
   if callLimitRefuses(regex, maxRecursionDepth):
     noteScratchUsage(ctx)

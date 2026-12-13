@@ -4377,6 +4377,42 @@ suite "MatchContext-based API":
     check m.found
     check m.matchSpan == 0 .. (2 * 20_000 + 1)
 
+  test "scratch buffers are handed back after quiet candidate scans":
+    # A context used only for candidate scans after one deep search must
+    # still release what that search grew: a candidate scan counts as quiet.
+    let ctx = newMatchContext()
+    var m: Match
+    let deep = re("(a|b)*c")
+    let big = "ab".repeat(20_000) & "c"
+    check searchIntoCtx(ctx, big, deep, m, stepLimit = 0)
+    let grown = scratchCaps(ctx)
+    check grown.frames > 16_384
+    check grown.choices > 16_384
+    let r = re("abc")
+    for i in 0 ..< 20:
+      check nextCandidateIntoCtx(ctx, "xabc", r) == 1
+    var handedBack = scratchCaps(ctx)
+    check handedBack.frames < grown.frames div 8
+    check handedBack.choices < grown.choices div 8
+    # Grown again, then only early returns (required literal absent).
+    check searchIntoCtx(ctx, big, deep, m, stepLimit = 0)
+    check m.matchSpan == 0 .. (2 * 20_000 + 1)
+    check scratchCaps(ctx).choices > 16_384
+    for i in 0 ..< 20:
+      check nextCandidateIntoCtx(ctx, "xyz", r) == -1
+    handedBack = scratchCaps(ctx)
+    check handedBack.frames < grown.frames div 8
+    check handedBack.choices < grown.choices div 8
+    # Grown again, then only scans answered without a search (``\G``).
+    check searchIntoCtx(ctx, big, deep, m, stepLimit = 0)
+    check scratchCaps(ctx).choices > 16_384
+    let anchored = re("\\Gabc")
+    for i in 0 ..< 20:
+      check nextCandidateIntoCtx(ctx, "xabc", anchored, 1) == 1
+    handedBack = scratchCaps(ctx)
+    check handedBack.frames < grown.frames div 8
+    check handedBack.choices < grown.choices div 8
+
   test "searchIntoCtx with start offset":
     let ctx = newMatchContext()
     var m: Match
