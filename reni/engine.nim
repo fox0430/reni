@@ -292,16 +292,15 @@ type
     leadRunEnd: int
       ## End of ``leadRun``'s run at this start, or -1 if never reached.
       ## Valid only after a failed attempt.
-    leadLeaf: NodeId
-      ## Cached ``Regex.leadLeaf`` as an index, or ``NoNodeId``. Tested before
-      ## each attempt unless the counters below turn it off.
     leadLeafFor: pointer
       ## The ``Regex.ast`` all cached fields below belong to. Identity-compared,
       ## never dereferenced. Load-bearing: it also gates ``captures`` sizing,
       ## whose writes are unguarded, so ``boundAst`` must keep the address live.
     leadLeafTried: int32
       ## Positions answered and payoffs (refusals, and matches the lead chain
-      ## read whole) for ``leadLeafFor``. Outlives one search since a
+      ## read whole) for ``leadLeafFor``'s lead prefilter: ``Regex.leadLeaf``
+      ## or ``Regex.leadRepeat``, its anchors and its chain, tested before each
+      ## attempt unless these counters turn it off. Outlives one search since a
       ## ``findAll`` loop pays the cost a few positions at a time.
     leadLeafSkips: int32
     leadLeafOff: bool
@@ -315,9 +314,6 @@ type
       ## whole enum range per admitted position. Shares the ``leadLeaf``
       ## counters as one prefilter.
     leadLeafCool: int32 ## Positions left before retrying an off prefilter.
-    leadRepeat: NodeId
-      ## Cached ``Regex.leadRepeat``, or ``NoNodeId``. Replaces ``leadLeaf``
-      ## on the same counters.
     boundAst: Node
       ## Holds the tree ``leadLeafFor`` names so its address cannot be recycled.
     gates: ptr UncheckedArray[LeafGate]
@@ -6826,9 +6822,7 @@ proc resetForRegex(
       if regex[].leadRun == nil: NoNodeId else: regex[].leadRun.quantBody.id
     # Only single-way leaves qualify; pin the compile-time guarantee.
     assert regex[].leadLeaf == nil or isSingleWayLeaf(ctx, regex[].leadLeaf)
-    ctx.leadLeaf = if regex[].leadLeaf == nil: NoNodeId else: regex[].leadLeaf.id
     assert regex[].leadRepeat == nil or isSingleWayLeaf(ctx, regex[].leadRepeat)
-    ctx.leadRepeat = if regex[].leadRepeat == nil: NoNodeId else: regex[].leadRepeat.id
     # Plain data keyed on the tree above, as the lead indices are.
     ctx.leadAnchorsLen = 0
     for a in regex[].leadAnchors:
@@ -6847,31 +6841,36 @@ proc resetForRegex(
   if not sameSubject or ctx.seqRegionData != cast[pointer](ctx.subject.data):
     ctx.seqRegionEnd = -1
   ctx.seqRegionData = cast[pointer](ctx.subject.data)
-  ctx.attemptStepLimit = if stepLimit > 0: stepLimit else: int.high
-  # The first attempt's budget: no steps charged and no distance moved.
-  ctx.stepLimit = ctx.attemptStepLimit
-  ctx.maxRecursionDepth = max(maxRecursionDepth, 0) - ord(regex[].wholeCalled)
-  # Reset the per-search counters that used to be zero-initialized by
-  # allocating a fresh ``MatchContext``.  ``steps`` is the entry points' to
-  # clear, before an early return can leave the last search's count.
-  ctx.absentScan = 0
-  ctx.recursionDepth = 0
-  ctx.callDepth = 0
-  ctx.chainDepth = 0
-  ctx.choicesLen = 0
-  ctx.capUndosLen = 0
-  ctx.stackBase = currentStackAddr()
   when candidate:
+    # A candidate scan runs no attempt: what follows is the attempt's, read
+    # by the machine and by no skip or prefilter, and every bind that runs
+    # one writes it again.  Only the lead chain's answer reads the limit,
+    # for the off switch's count.
+    ctx.stepLimit = if stepLimit > 0: stepLimit else: int.high
     noteCandidateScan(ctx)
   else:
+    ctx.attemptStepLimit = if stepLimit > 0: stepLimit else: int.high
+    # The first attempt's budget: no steps charged and no distance moved.
+    ctx.stepLimit = ctx.attemptStepLimit
+    ctx.maxRecursionDepth = max(maxRecursionDepth, 0) - ord(regex[].wholeCalled)
+    # Reset the per-search counters that used to be zero-initialized by
+    # allocating a fresh ``MatchContext``.  ``steps`` is the entry points' to
+    # clear, before an early return can leave the last search's count.
+    ctx.absentScan = 0
+    ctx.recursionDepth = 0
+    ctx.callDepth = 0
+    ctx.chainDepth = 0
+    ctx.choicesLen = 0
+    ctx.capUndosLen = 0
+    ctx.stackBase = currentStackAddr()
     noteScratchUsage(ctx)
-  # ``captures`` is sized exactly on every bind (its groups copied into
-  # ``Match.boundaries``): the unguarded ``captures[capIdx]`` writes must
-  # survive ``-d:danger``, so no ``assert``. Re-sizing to the same length is free.
-  if ctx.captures.len != ctx.capturesLen:
-    ctx.captures.setLen(ctx.capturesLen)
-    # ``setLen`` zero-fills new entries, and ``Span(0, 0)`` is not ``UnsetSpan``.
-    ctx.capDirtyLen = CapDirtyAll
+    # ``captures`` is sized exactly on every bind (its groups copied into
+    # ``Match.boundaries``): the unguarded ``captures[capIdx]`` writes must
+    # survive ``-d:danger``, so no ``assert``. Re-sizing to the same length is free.
+    if ctx.captures.len != ctx.capturesLen:
+      ctx.captures.setLen(ctx.capturesLen)
+      # ``setLen`` zero-fills new entries, and ``Span(0, 0)`` is not ``UnsetSpan``.
+      ctx.capDirtyLen = CapDirtyAll
 
 const StepBudgetBlocks = 16
   ## A search earns ``1 / StepBudgetBlocks`` of its step limit, rounded down
@@ -7202,11 +7201,12 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
   const NoLeadHit = high(int)
   var hitA = -1
   var hitB = -1
-  # ``exhausted`` means no candidate is left. ``leadLeafNode`` is resolved once:
-  # ``ctx.leadLeaf`` is fixed for the search.
+  # ``exhausted`` means no candidate is left.  The lead nodes are read off
+  # ``regex`` itself, one load each: an index into ``ctx.regex``'s nodes took
+  # three, a cold chain on every call of a scan over many patterns.
   var exhausted = false
-  let leadLeafNode {.cursor.} = nodeAt(ctx, ctx.leadLeaf)
-  let leadRepeatNode {.cursor.} = nodeAt(ctx, ctx.leadRepeat)
+  let leadLeafNode {.cursor.} = regex.leadLeaf
+  let leadRepeatNode {.cursor.} = regex.leadRepeat
   # Hoisted: one load instead of a field read per candidate.
   let hasLeadAnchors = ctx.leadAnchorsLen > 0
   let hasPrefilter =
@@ -7679,16 +7679,18 @@ template searchImplBody(
     releaseBorrowed(ctx)
     # Emptied here rather than up front, where a scan's next match then
     # grew it back: two out-of-line ``setLen`` calls a match.  A raise
-    # leaves ``m`` not found too.
-    if not m.found and m.boundaries.len > 0:
-      m.boundaries.setLen(0)
+    # leaves ``m`` not found too.  A candidate scan writes no match.
+    when not candidate:
+      if not m.found and m.boundaries.len > 0:
+        m.boundaries.setLen(0)
   let findLongest = rfFindLongest in regex.flags
-  if findLongest:
-    ctx.flBestLen = -1
-    ctx.flBestMatch.found = false
-    ctx.flBestMatch.boundaries.setLen(0)
-  m.found = false
-  m.startChar = -1
+  when not candidate:
+    if findLongest:
+      ctx.flBestLen = -1
+      ctx.flBestMatch.found = false
+      ctx.flBestMatch.boundaries.setLen(0)
+    m.found = false
+    m.startChar = -1
   ctx.steps = 0
   if callLimitRefuses(regex, maxRecursionDepth):
     when candidate:
@@ -7724,13 +7726,14 @@ template searchImplBody(
   )
   ctx.budgetOrigin = start
   searchScan(foldRegion, candidate)
-  if not candidate and findLongest and ctx.flBestMatch.found:
-    # ctx.flBestMatch lives on the reusable context.  Copy its
-    # boundaries into ``m`` so the next call may overwrite the slot.
-    writeFoundCopy(
-      m, ctx.flBestMatch.boundaries, ctx.flBestMatch.boundaries.len,
-      ctx.flBestMatch.startChar,
-    )
+  when not candidate:
+    if findLongest and ctx.flBestMatch.found:
+      # ctx.flBestMatch lives on the reusable context.  Copy its
+      # boundaries into ``m`` so the next call may overwrite the slot.
+      writeFoundCopy(
+        m, ctx.flBestMatch.boundaries, ctx.flBestMatch.boundaries.len,
+        ctx.flBestMatch.startChar,
+      )
 
 proc searchImplInto*(
     ctx: MatchContext,
@@ -7772,7 +7775,6 @@ proc nextCandidateImplInto*(
   ## ``start`` and the answer, so it answers any later start up to it too, and
   ## -1 any later start at all.
   result = -1
-  var m: Match
   const stepLimit = DefaultStepLimit
   const maxRecursionDepth = DefaultMaxRecursionDepth
   const options: MatchOptions = {}
