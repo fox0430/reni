@@ -1268,6 +1268,27 @@ proc pushFrame(ctx: MatchContext, frame: sink Frame): ContId {.inline.} =
   storeSlot(ctx.frames[ctx.framesLen], frame)
   inc ctx.framesLen
 
+proc pushSeqFrame(
+    ctx: MatchContext, parent: ContId, node: NodeId, idx: int32
+): ContId {.inline.} =
+  ## [pushFrame] for a ``ckSeqContinue``, the frame the machine pushes most,
+  ## written field by field into its slot.  A ``Frame`` built first and then
+  ## stored whole by [storeSlot] is read back in 16-byte loads from the
+  ## narrower stores that just built it, which the store-to-load forwarding
+  ## cannot serve: on TypeScript's grammar the 16 bytes measured 3-4% of the
+  ## whole scan.  ``uncheckedAssign``: the slot is popped, so it owns
+  ## nothing, and no other branch's fields are read before they are written.
+  if ctx.framesLen >= ctx.frames.len:
+    ctx.frames.setLen(max(16, ctx.frames.len * 2))
+  result = ctx.framesLen.int32
+  let f = addr ctx.frames[ctx.framesLen]
+  {.cast(uncheckedAssign).}:
+    f.kind = ckSeqContinue
+  f.parent = parent
+  f.sNode = node
+  f.sIdx = idx
+  inc ctx.framesLen
+
 # The same precondition, for ``pushChoice``'s store below.  ``Choice`` has more
 # branches than ``Frame``, so an owning field is that much likelier to land in
 # one of them.
@@ -1447,17 +1468,28 @@ proc keptCaptureChoice(ctx: MatchContext, s: SavedState, framesLen: int32): Choi
   ctx.checkSlot s.capOff
   let n = ctx.captures.len
   let base = int(s.capOff)
+  # The run is written as the groups are compared, in one pass: at
+  # ``retainAt`` changed groups the snapshot is the cheaper entry, and the
+  # run written so far is dropped.  The fields compared by hand, since the
+  # ``==`` Nim derives for ``Span`` is a call per group.
+  let retainAt = (n * sizeof(Span) + sizeof(CapUndo) * 2 - 1) div (sizeof(CapUndo) * 2)
+  let off = int32(ctx.capUndosLen)
   var changed = 0
-  for i in 0 ..< n:
-    if ctx.capSaves[base + i] != ctx.captures[i]:
-      inc changed
-  if changed * sizeof(CapUndo) * 2 >= n * sizeof(Span):
+  var retain = retainAt == 0
+  if not retain:
+    for i in 0 ..< n:
+      let before = ctx.capSaves[base + i]
+      let now = ctx.captures[i]
+      if before.a != now.a or before.b != now.b:
+        inc changed
+        if changed >= retainAt:
+          retain = true
+          break
+        pushCapUndo(ctx, int32(i), before)
+  if retain:
+    ctx.capUndosLen = int(off)
     retainSlot(ctx, s.capOff)
     return Choice(kind: chUndoState, usFramesLen: framesLen, usSaved: s)
-  let off = int32(ctx.capUndosLen)
-  for i in 0 ..< n:
-    if ctx.capSaves[base + i] != ctx.captures[i]:
-      pushCapUndo(ctx, int32(i), ctx.capSaves[base + i])
   releaseTo(ctx, s.capOff)
   Choice(
     kind: chUndoSparse, upFramesLen: framesLen, upUndoOff: off, upScalars: s.scalars
@@ -4350,6 +4382,21 @@ proc runMachine(
       succeed()
     mode = mFail
 
+  template snapshotFree(body: Node, pure: bool): bool =
+    ## Whether the repetition over ``body`` needs no capture snapshot.  A
+    ## body that writes captures still needs none for the rollback: every
+    ## write after the repetition's choice carries its own undo, popped
+    ## before the choice is reached, as an alternation already relies on.
+    ## What the snapshot is for is the empty check ([progressedSince]),
+    ## which reads only the groups in ``emptyStatus``; with none, copying
+    ## every group per iteration is wasted work, and in a pattern of a
+    ## hundred groups it is most of an attempt.  Debug builds take the
+    ## snapshot anyway, so [rollBackQuant] can assert the undo did its job.
+    when defined(release):
+      pure or ctx.regex[].emptyStatus(body.id) == 0
+    else:
+      pure
+
   template quantSnapshot(pure: bool): SavedState =
     ## Rollback point for a repetition.  A body that writes no captures needs
     ## scalars only: continuation captures carry their own ``chUndoCapture``
@@ -4426,6 +4473,12 @@ proc runMachine(
     if ctx.choices[top].qcPure:
       restoreScalars(ctx, ctx.choices[top].qcSaved.scalars)
     else:
+      when not defined(release):
+        if ctx.regex[].emptyStatus(ctx.choices[top].qcBody) == 0:
+          let off = int(ctx.choices[top].qcSaved.capOff)
+          for i in 0 ..< ctx.captures.len:
+            doAssert ctx.capSaves[off + i] == ctx.captures[i],
+              "a capture written in a repetition left no undo"
       restore(ctx, ctx.choices[top].qcSaved)
 
   template tryLeafVariants(open: uint32, multiWay, advance: untyped): untyped =
@@ -4788,7 +4841,14 @@ proc runMachine(
                   ctx.repLen = posOff
                   mode = mFail
             if not seqTaken:
-              startGreedy(body, int32(qmin), int32(qmax), 0, cont, node.quantBodyPure)
+              startGreedy(
+                body,
+                int32(qmin),
+                int32(qmax),
+                0,
+                cont,
+                snapshotFree(body, node.quantBodyPure),
+              )
         of qkLazy:
           let body {.cursor.} = node.quantBody
           let nextLeaf {.cursor.} = node.quantNextLeaf
@@ -4823,7 +4883,14 @@ proc runMachine(
               restoreScalars(ctx, scalars)
               mode = mFail
           else:
-            startLazy(body, int32(qmin), int32(qmax), 0, cont, node.quantBodyPure)
+            startLazy(
+              body,
+              int32(qmin),
+              int32(qmax),
+              0,
+              cont,
+              snapshotFree(body, node.quantBodyPure),
+            )
         of qkPossessive:
           # Possessive: greedy with no count backtracking; only a rollback for
           # continuation failure. Pure bodies need scalars only.
@@ -5253,15 +5320,7 @@ proc runMachine(
         else:
           # A last child needs no frame: its continuation *is* ``cont``.
           if seqIdx + 1 < seqNode.children.len:
-            cont = pushFrame(
-              ctx,
-              Frame(
-                kind: ckSeqContinue,
-                parent: cont,
-                sNode: seqNode.id,
-                sIdx: int32(seqIdx + 1),
-              ),
-            )
+            cont = pushSeqFrame(ctx, cont, seqNode.id, int32(seqIdx + 1))
           node = seqNode.children[seqIdx]
           mode = mMatch
     of mCont:

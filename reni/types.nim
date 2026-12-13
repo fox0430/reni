@@ -3333,6 +3333,116 @@ proc meetFirstChar(seen, info: FirstCharInfo): FirstCharInfo =
   else:
     result = byteSetInfo(both)
 
+template joinBranchHints(joined: var FirstCharInfo, count: int, i, hint: untyped) =
+  ## Sets ``joined`` to an alternation's hint, from its ``count`` branches'
+  ## hints: ``hint``, read with ``i`` set to the branch.  Reads a branch only
+  ## while the hint can still be a byte's or an anchor's.
+  joined = FirstCharInfo(kind: fcNone)
+  block joinBranches:
+    if count == 0:
+      break joinBranches
+    let first = block:
+      let i = 0
+      hint
+    if first.kind notin {fcByte, fcByteSet}:
+      joined = first
+      for i in 1 ..< count:
+        if joined.kind == fcNone:
+          break
+        joined = mergeFirstChar(joined, hint)
+      break joinBranches
+    # Bytes from every branch, joined once: [mergeFirstChar] asks ``card``,
+    # a libgcc call, twice a branch, and a keyword list has hundreds.
+    var bytes = first.toByteSet
+    var single = first.kind == fcByte
+    var leads = first.hasClassLeads
+    for i in 1 ..< count:
+      let h = hint
+      case h.kind
+      of fcByte:
+        single = single and h.byte == first.byte
+        bytes.incl h.byte
+      of fcByteSet:
+        single = false
+        bytes = bytes + h.bytes
+        leads = leads or h.classLeads
+      else:
+        break joinBranches
+    if single:
+      joined = first
+    else:
+      joined = byteSetHint(bytes)
+      joined.classLeads = leads
+
+proc emptyBranchFirst(
+    node: Node,
+    flags: RegexFlags,
+    cache: FirstCharCache,
+    ahead: bool,
+    whole: var FirstCharInfo,
+    walked: var bool,
+): FirstCharInfo =
+  ## For an alternation, bare or in groups, with a branch that consumes
+  ## nothing (``(a|(?<=b))``): the bytes its other branches begin with,
+  ## or ``fcNone``.  Such a child begins the match with one of them or
+  ## matches empty, as an optional child does, and the concat joins it
+  ## the same way.  Where it reads the branches but finds no such bytes,
+  ## ``walked`` is set and ``whole`` holds the node's own hint, so the
+  ## concat reads no branch twice: once a level, a nest of such groups
+  ## would take time doubling with its depth.
+  walked = false
+  var n {.cursor.} = node
+  while true:
+    case n.kind
+    of nkCapture:
+      n = n.captureBody
+    of nkNamedCapture:
+      n = n.namedCaptureBody
+    of nkGroup:
+      n = n.groupBody
+    else:
+      break
+    if n == nil:
+      return FirstCharInfo(kind: fcNone)
+  if n.kind != nkAlternation:
+    return FirstCharInfo(kind: fcNone)
+  # Before any branch's hint: [consumesNothing] stops at the first byte a
+  # branch consumes, where a hint reads the whole branch.
+  var empty = false
+  for alt in n.alternatives.view:
+    if consumesNothing(alt):
+      empty = true
+      break
+  if not empty:
+    return FirstCharInfo(kind: fcNone)
+  var hints = newSeq[FirstCharInfo](n.alternatives.len)
+  var bytes: set[uint8]
+  var leads = false
+  var allBytes = true
+  for i, alt in n.alternatives.view:
+    hints[i] =
+      if ahead:
+        extractSearchFirstChar(alt, flags)
+      else:
+        extractFirstChar(alt, flags, cache)
+    if not allBytes or consumesNothing(alt):
+      continue
+    case hints[i].kind
+    of fcByte:
+      bytes.incl hints[i].byte
+    of fcByteSet:
+      bytes = bytes + hints[i].bytes
+      leads = leads or hints[i].classLeads
+    else:
+      allBytes = false
+  if not allBytes or bytes == {}:
+    walked = true
+    joinBranchHints(whole, hints.len, i, hints[i])
+    return FirstCharInfo(kind: fcNone)
+  result = byteSetHint(bytes)
+  if result.kind == fcByteSet:
+    result.classLeads = leads
+
 proc extractFirstCharUncached(
     node: Node, flags: RegexFlags, cache: FirstCharCache, ahead: bool
 ): FirstCharInfo =
@@ -3386,6 +3496,13 @@ proc extractFirstCharUncached(
     var optBytes: set[uint8]
     var optSingle = true
     var optLeads = false
+    # What the look-aheads past the optional children ask of the byte they
+    # stand on (``ahead`` only).  Where every optional child matched empty,
+    # that is the byte the match starts on, so it joins ``optBytes`` the way
+    # a required child's hint does: ``\s*(?=[(<])`` starts on a space, ``(``
+    # or ``<``.  It narrows the next consuming child's hint first, so the
+    # result stays within the hint read without the look-aheads.
+    var optAhead = FirstCharInfo(kind: fcNone)
     template addOptional(h: FirstCharInfo) =
       case h.kind
       of fcByte:
@@ -3397,7 +3514,17 @@ proc extractFirstCharUncached(
         optLeads = optLeads or h.classLeads
       optional = true
 
+    # A child's own hint, where [emptyBranchFirst] already read it.
+    var whole = FirstCharInfo(kind: fcNone)
+    var walked = false
+    template childHint(): FirstCharInfo =
+      if walked:
+        whole
+      else:
+        sub(child, currentFlags)
+
     for child in node.children.view:
+      walked = false
       # Accumulate flags from bare flag groups (e.g., (?i) sets case-insensitive)
       if child.kind == nkFlagGroup and child.flagBody == nil:
         currentFlags = currentFlags + child.flagsOn - child.flagsOff
@@ -3413,25 +3540,40 @@ proc extractFirstCharUncached(
           break
         addOptional(body)
         continue
+      if child.kind in {nkCapture, nkNamedCapture, nkGroup, nkAlternation}:
+        let eb = emptyBranchFirst(child, currentFlags, cache, ahead, whole, walked)
+        if eb.kind in {fcByte, fcByteSet}:
+          if lineStart:
+            break
+          addOptional(eb)
+          continue
       if optional:
         # Past an optional child, a zero-width child may stand where the
         # match does not begin, so it narrows nothing, nor is an anchor the
         # hint: passed over before its hint is read.  The next child that
         # must consume ends the walk.
+        if ahead and child.kind == nkLookaround and child.lookKind == lkAhead:
+          let la = sub(child, currentFlags)
+          if la.kind in {fcByte, fcByteSet}:
+            optAhead = meetFirstChar(la, if optAhead.kind == fcNone: la else: optAhead)
+          continue
         if child.kind in
             {nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp} or
             consumesNothing(child):
           continue
-        let info = sub(child, currentFlags)
+        var info = childHint()
         if info.kind notin {fcByte, fcByteSet}:
           break
+        if optAhead.kind != fcNone:
+          info = meetFirstChar(optAhead, info)
+        optAhead = FirstCharInfo(kind: fcNone)
         addOptional(info)
         if optSingle:
           return meetFirstChar(seen, info)
         var joined = byteSetHint(optBytes)
         joined.classLeads = optLeads
         return meetFirstChar(seen, joined)
-      let info = sub(child, currentFlags)
+      let info = childHint()
       if child.kind == nkLookaround:
         # Zero-width; a byte hint at most (the arm below).
         if info.kind != fcNone:
@@ -3468,6 +3610,13 @@ proc extractFirstCharUncached(
     # scan for the space would try every space in it.
     if lineStart:
       FirstCharInfo(kind: fcLineStart)
+    elif optional and optAhead.kind != fcNone:
+      # No consuming child read a hint past the look-ahead: the match starts
+      # on an optional child's byte or on one the look-ahead allows.
+      addOptional(optAhead)
+      var joined = byteSetHint(optBytes)
+      joined.classLeads = optLeads
+      meetFirstChar(seen, joined)
     elif seen.kind != fcNone:
       seen
     else:
@@ -3489,39 +3638,9 @@ proc extractFirstCharUncached(
     else:
       FirstCharInfo(kind: fcNone)
   of nkAlternation:
-    if node.alternatives.len == 0:
-      return FirstCharInfo(kind: fcNone)
-    let first = sub(node.alternatives[0], flags)
-    if first.kind notin {fcByte, fcByteSet}:
-      var merged = first
-      for i in 1 ..< node.alternatives.len:
-        if merged.kind == fcNone:
-          break
-        merged = mergeFirstChar(merged, sub(node.alternatives[i], flags))
-      return merged
-    # Bytes from every branch, joined once: [mergeFirstChar] asks ``card``,
-    # a libgcc call, twice a branch, and a keyword list has hundreds.
-    var bytes = first.toByteSet
-    var single = first.kind == fcByte
-    var leads = first.hasClassLeads
-    for i in 1 ..< node.alternatives.len:
-      let h = sub(node.alternatives[i], flags)
-      case h.kind
-      of fcByte:
-        single = single and h.byte == first.byte
-        bytes.incl h.byte
-      of fcByteSet:
-        single = false
-        bytes = bytes + h.bytes
-        leads = leads or h.classLeads
-      else:
-        return FirstCharInfo(kind: fcNone)
-    if single:
-      first
-    else:
-      var joined = byteSetHint(bytes)
-      joined.classLeads = leads
-      joined
+    var joined: FirstCharInfo
+    joinBranchHints(joined, node.alternatives.len, i, sub(node.alternatives[i], flags))
+    joined
   of nkAtomicGroup:
     sub(node.atomicBody, flags)
   of nkCharType:
