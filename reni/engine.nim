@@ -738,6 +738,10 @@ proc findRequired(
       lit.at2,
     )
   else:
+    when not defined(release):
+      # ``rlRun`` keeps its sets in ``Regex.requiredRun``, not ``lit.set``:
+      # its callers read it with [indexOfPrefix] and [runAt].
+      doAssert lit.kind != rlRun
     indexOfAnyByte(s, start, lit.set, scan)
 
 proc requiredAt(s: string, lit: RequiredLiteral, p: int): bool {.inline.} =
@@ -751,7 +755,20 @@ proc requiredAt(s: string, lit: RequiredLiteral, p: int): bool {.inline.} =
       cast[ptr UncheckedArray[char]](unsafeAddr s[0]), s.len, p, lit.str, lit.mask
     )
   else:
+    when not defined(release):
+      doAssert lit.kind != rlRun # See [findRequired].
     p < s.len and uint8(s[p]) in lit.set
+
+proc runAt(s: string, ps: PrefixScan, p: int): bool =
+  ## Whether ``ps``'s sets hold one after another at ``p``: the test a hit
+  ## [indexOfPrefix] found is still there.  The sets, not the buckets, which
+  ## they hold: a looser test, but only ever of a place the scan passed.
+  if p + ps.len > s.len:
+    return false
+  for k in 0 ..< ps.len:
+    if uint8(s[p + k]) notin ps.sets[k]:
+      return false
+  true
 
 proc requiredLitRead(
     ctx: MatchContext, subject: string, regex: Regex, start: int, held: bool
@@ -759,7 +776,10 @@ proc requiredLitRead(
   ## [requiredLitAbsent] where the occurrence it holds does not answer:
   ## reads the subject, and holds what it finds.
   var q: int
-  if held and start > ctx.reqHit and regex.requiredLit.kind == rlSet:
+  if regex.requiredLit.kind == rlRun:
+    # Forward, as a string is read.
+    q = indexOfPrefix(subject, start, regex.requiredRun)
+  elif held and start > ctx.reqHit and regex.requiredLit.kind == rlSet:
     # Past the occurrence it holds, a scan wants the last one, which answers
     # every start up to it; a byte set is read back from the end for it,
     # once.  A string is read forward from the start, so a scan reads each
@@ -787,7 +807,12 @@ proc requiredLitAbsent(
   let held =
     ctx.reqHitData == cast[pointer](unsafeAddr subject[0]) and
     ctx.reqHitFor == cast[pointer](regex.ast)
-  if held and start <= ctx.reqHit and requiredAt(subject, regex.requiredLit, ctx.reqHit):
+  if held and start <= ctx.reqHit and (
+    if regex.requiredLit.kind == rlRun:
+      runAt(subject, regex.requiredRun, ctx.reqHit)
+    else:
+      requiredAt(subject, regex.requiredLit, ctx.reqHit)
+  ):
     return false
   requiredLitRead(ctx, subject, regex, start, held)
 

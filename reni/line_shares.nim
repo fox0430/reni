@@ -127,7 +127,7 @@ func leadShare(
     return shareOf({uint8(b)}, LineHasShare)
   of rlSet:
     return shareOf(lineLit.set, LineHasShare)
-  of rlFoldString:
+  of rlFoldString, rlRun:
     return -1
   of rlNone:
     discard

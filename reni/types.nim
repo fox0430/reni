@@ -1271,6 +1271,11 @@ type
       ## (``fixme``'s ``f`` and ``i`` are left out, for ``ﬁ``), or a class of
       ## a letter's two cases (``[tT]``), stands for both its cases (``mask``
       ## 0x20, ``str`` its lower case).
+    rlRun
+      ## ``Regex.requiredRun`` holds somewhere: bytes of its sets one after
+      ## another (or of one bucket's, under ``shuffle``).  Only as
+      ## ``Regex.requiredLit``, never as ``lineLit``; every other field is
+      ## empty.
 
   DistExact* = object
     ## The exact string Oniguruma's optimizer picks where it sits a bounded,
@@ -1621,6 +1626,12 @@ type
       ## matches itself ([scanNextSole]), characters past ASCII through the
       ## leaf's [WideMemo].  Behind a ref, as
       ## ``lineTailScan``.  Last, for the reason ``repeatCopies`` gives.
+    requiredRun: PrefixScan
+      ## Under ``requiredLit.kind == rlRun``: two to four bytes every match
+      ## holds one after another somewhere ([requiredRun] in the compiler),
+      ## which a search looks for once before it tries a start, as it looks
+      ## for a required string.  nil otherwise.  Last, for the reason
+      ## ``repeatCopies`` gives.
 
   SoleScan* = ref object
     ## A pattern that is one greedy repeat of a single-way leaf with a
@@ -1819,6 +1830,10 @@ proc classFoldAt*(
     result = addr r[].classFolds[id.int]
     if not result.derived or result.flags != flags:
       result = nil
+
+proc requiredRun*(r: Regex): lent PrefixScan {.inline.} =
+  ## **Internal API.** See ``Regex.requiredRun``.
+  r.requiredRun
 
 proc soleScan*(r: Regex): lent SoleScan {.inline.} =
   ## **Internal API.** See ``Regex.soleScan``.
@@ -2328,6 +2343,7 @@ proc initRegex*(
     lineEnd: LineEndFloor = LineEndFloor(),
     leadChain: LeadChain = nil,
     lineTailScan: ref ByteSetScan = nil,
+    requiredRun: PrefixScan = nil,
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -2394,6 +2410,7 @@ proc initRegex*(
     lineEnd: lineEnd,
     leadChain: leadChain,
     lineTailScan: lineTailScan,
+    requiredRun: requiredRun,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =

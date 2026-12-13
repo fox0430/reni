@@ -2856,3 +2856,76 @@ suite "a lead byte past ASCII looked for by memchr before the buckets":
         check spans(s, fast) == want
         for start in [0, 1, s.len div 2, max(0, s.len - 7)]:
           check search(s, fast, start).matchSpan == search(s, bare, start).matchSpan
+
+suite "a required run outside line mode":
+  # rebar's ``09-aws-keys/full``, translated as its runner has it.
+  const awsFull =
+    """(('|")((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))('|").*?(\n\A.*?){0,4}(('|")[a-zA-Z0-9+/]{40}('|"))+|('|")[a-zA-Z0-9+/]{40}('|").*?(\n\A.*?){0,3}('|")((?:ASIA|AKIA|AROA|AIDA)([A-Z0-7]{16}))('|"))+"""
+  const patterns = [
+    awsFull, "('|\")(?:ASIA|AKIA)x|('|\")[a-z]{3}(?:ASIA|AKIA)",
+    "(?:\\w+|\\s)(?:qzx|jqk)", "\"\\w*(?:e\\nt|a\\no)", "(?:x|y)(?:é|ü)k",
+    "(?:[ab]q|zj)\\d", "(?:(?=qz)\\w+|jj)k", "\"(?:.|\\n)*(?:e\\nt|a\\no)",
+  ]
+  const pieces = [
+    "'", "\"", "ASIA", "AKIA", "AIDA", "A", "AS", "x", "abc", "ASIAABCDEFGHIJKLMNOP",
+    "\n", "q", "z", "j", "qzx", "jqk", " ", "a", "b", "c", "d", "é", "ü", "k", "\xC3",
+    "\x80", "7", "jj", "ab", "/", "+", "e", "t", "o", "e\nt", "a\no",
+  ]
+
+  proc bare(r: Regex): Regex =
+    result = byteAtATime(r)
+    result.requiredLit = RequiredLiteral()
+    result.requiredRun = nil
+
+  test "which patterns take it":
+    when BlockScan:
+      check re(awsFull, {rfCaptureGroup, rfAsciiPosix, rfIgnoreCaseAscii}).requiredLit.kind ==
+        rlRun
+      check re("(?:(?=qz)\\w+|jj)k").requiredLit.kind == rlRun
+      # ``\n`` stays in its set outside line mode: ``[ae]\n[ot]``.
+      let nl = re("\"\\w*(?:e\\nt|a\\no)")
+      check nl.requiredLit.kind == rlRun
+      check nl.requiredRun.sets[1] == {uint8('\n')}
+    # A string, a set, a line mode run, an anchor at the start: none.
+    check re("foo|bar").requiredRun == nil
+    check re("\\w+qzx").requiredRun == nil
+    check re("(?:\\w+|\\s)(?:qzx|jqk)").requiredRun == nil
+    check re("(?:(?=qz)\\w+|jj)k", {rfLineMode}).requiredRun == nil
+    check re("\\A(?:(?=qz)\\w+|jj)k").requiredRun == nil
+
+  test "agree with the search that reads no hint":
+    var rnd = initRand(20261214)
+    for pattern in patterns:
+      let fast = re(pattern, {rfCaptureGroup})
+      let slow = bare(fast)
+      for _ in 0 ..< 400:
+        var s = ""
+        for _ in 0 ..< rnd.rand(0 .. 12):
+          s.add pieces[rnd.rand(pieces.high)]
+        check spans(s, fast) == spans(s, slow)
+        for start in [0, min(1, s.len), s.len div 2]:
+          check search(s, fast, start).matchSpan == search(s, slow, start).matchSpan
+
+  test "a buffer reused for each subject is read again":
+    # The runner's ``grep`` loop: one string, one context, the bytes changed
+    # under the same buffer between searches.
+    var rnd = initRand(7)
+    for pattern in patterns:
+      let fast = re(pattern, {rfCaptureGroup})
+      let slow = bare(fast)
+      var ctx = newMatchContext()
+      var line = newStringOfCap(256)
+      for _ in 0 ..< 400:
+        var s = ""
+        for _ in 0 ..< rnd.rand(0 .. 10):
+          s.add pieces[rnd.rand(pieces.high)]
+        line.setLen(s.len)
+        if s.len > 0:
+          copyMem(addr line[0], addr s[0], s.len)
+        var got, want: seq[Span]
+        var sc = initMatchScanner(line)
+        var m: Match
+        while scanNext(sc, ctx, line, fast, m):
+          got.add m.matchSpan
+        want = spans(s, slow)
+        check got == want
