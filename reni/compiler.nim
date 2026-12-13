@@ -1998,6 +1998,67 @@ proc buildAltTrie(alternatives: seq[Node]): AltTrie =
   for e in root.edgeOff ..< root.edgeOff + root.edgeLen:
     result.firstBytes.incl result.edges[e].label
 
+const AltMaskMinBranches = 8
+  ## Fewest branches an alternation takes an [AltMask] for.  Below it the
+  ## hints are scanned one by one, which costs no table.
+
+const AltMaskMaxWords = 64
+  ## Widest row an [AltMask] takes (4,096 branches, 128 KiB a table).  Past
+  ## it the hints are scanned, which only ever costs speed.
+
+iterator setBytes(s: set[uint8]): int {.inline.} =
+  ## The members of ``s``, ascending, a word at a time: iterating the set
+  ## itself tests all 256 bytes.
+  when cpuEndian == littleEndian:
+    let words = cast[array[4, uint64]](s)
+    for k in 0 ..< 4:
+      var x = words[k]
+      while x != 0:
+        yield k * 64 + countTrailingZeroBits(x)
+        x = x and (x - 1)
+  else:
+    for b in s:
+      yield int(b)
+
+proc fillRows(bits: var seq[uint64], rows, words: int, every: seq[uint64]) =
+  ## OR ``every``, a row of the branches that take every byte, into each of
+  ## the first ``rows`` rows: once for them all rather than once a branch.
+  for w in 0 ..< words:
+    if every[w] != 0:
+      for r in 0 ..< rows:
+        bits[r * words + w] = bits[r * words + w] or every[w]
+
+proc buildAltMask(hints: seq[FirstCharInfo]): AltMask =
+  ## [altBranchPossible]'s answers for every byte, and for the subject's
+  ## end, one bit per alternative.
+  let words = (hints.len + 63) div 64
+  if words > AltMaskMaxWords:
+    return nil
+  result = AltMask(words: words, bits: newSeq[uint64](257 * words))
+  var every = newSeq[uint64](words)
+  for i, h in hints:
+    let w = i shr 6
+    let bit = 1'u64 shl (i and 63)
+    case h.kind
+    of fcByte:
+      result.bits[int(h.byte) * words + w] = result.bits[int(h.byte) * words + w] or bit
+    of fcByteSet:
+      for b in setBytes(h.bytes):
+        result.bits[b * words + w] = result.bits[b * words + w] or bit
+    else:
+      every[w] = every[w] or bit
+  fillRows(result.bits, 257, words, every)
+
+proc tellsApart(mask: AltMask): bool =
+  ## Whether some byte's row, or the end's, differs from another's: a mask
+  ## whose rows are all one passes over a branch nowhere or everywhere.
+  let words = mask.words
+  for r in 1 .. 256:
+    for w in 0 ..< words:
+      if mask.bits[r * words + w] != mask.bits[w]:
+        return true
+  false
+
 proc altTriesUsable(node: Node): bool =
   ## Whether a trie stays sound for the life of a match.  It reads the
   ## literal's own bytes, so it may only run with ``rfIgnoreCase`` off, and
@@ -2024,11 +2085,16 @@ proc altTriesUsable(node: Node): bool =
       return false
   true
 
+proc secondByteRows(node: Node, flags: RegexFlags) {.gcsafe.}
+
 proc annotateTree(
     node: Node,
     hintFlags: RegexFlags,
+    flags: RegexFlags,
     cache: var FirstCharCache,
     levelBackrefs: var bool,
+    masked: var bool,
+    isolated: var bool,
     triesUsable: bool,
 ) =
   ## Single post-parse walk over the finished AST: precomputes each character
@@ -2047,6 +2113,13 @@ proc annotateTree(
   ## match actually runs with -- including an ``(?i)`` the pattern switches
   ## on partway through, which no compile-time walk of the tree would see at
   ## the right place anyway.
+  ##
+  ## ``flags`` is tracked: those in force at ``node``, changed by the scoped
+  ## flag groups above it, which [secondByteRows] reads.  A called group
+  ## runs under the flags it was written under (``Regex.groupFlags``), which
+  ## is where this walk meets it.  ``masked`` is raised where a second-byte
+  ## row is laid, and ``isolated`` where a flag group with no body sits,
+  ## whose flags reach past this walk's scopes ([clearSecondRows]).
   if node == nil:
     return
   # Children first: the alternation arm below memoises a hint into ``cache``
@@ -2054,8 +2127,15 @@ proc annotateTree(
   # ``asciiSet`` this walk fills.  Parent-first would cache the ``fcNone``
   # that fallback returns before the set was there and hand that stale answer
   # to every enclosing alternation afterwards.
+  let inner =
+    if node.kind == nkFlagGroup and node.flagBody != nil:
+      flags + node.flagsOn - node.flagsOff
+    else:
+      flags
   for child in node.childNodes:
-    annotateTree(child, hintFlags, cache, levelBackrefs, triesUsable)
+    annotateTree(
+      child, hintFlags, inner, cache, levelBackrefs, masked, isolated, triesUsable
+    )
   case node.kind
   of nkAlternation:
     # Allocated on first use, so a pattern with no alternation in it pays for
@@ -2076,13 +2156,22 @@ proc annotateTree(
     # several cache lines.  The alternation that could still gain, one whose
     # branches all fail together partway through a pattern, gives back less
     # than the test costs everywhere else.
-    if discriminates:
-      node.altFirst = hints
     # Left beside the hints, not in place of them: the trie is only sound
     # with folding off, and the hints answer the same alternation under
     # ``(?i)``.
     if triesUsable:
       node.altTrie = buildAltTrie(node.alternatives)
+    if hints.len >= AltMaskMinBranches and node.altTrie == nil:
+      # Kept even when the first bytes tell no branch apart:
+      # [secondByteRows] may still, and the mask costs no scan of them.
+      # Not beside a trie, which answers the alternation in the mask's place
+      # but where a scoped ``(?i)`` is on.
+      node.altMask = buildAltMask(hints)
+    if discriminates or node.altMask != nil:
+      node.altFirst = hints
+    if node.altMask != nil:
+      secondByteRows(node, flags)
+      masked = masked or node.altMask != nil and node.altMask.second.len != 0
   of nkCharClass:
     # A bare ``\p{...}``: one atom, no fold variant, nothing past the first
     # element.  Read the shape off here so [classAdvance] need not.
@@ -2114,6 +2203,11 @@ proc annotateTree(
   of nkNamedBackref:
     if node.namedBackrefLevel != 0:
       levelBackrefs = true
+  of nkFlagGroup:
+    # Its flags reach past the alternation it sits in, which [annotateTree]
+    # does not follow ([clearSecondRows]).
+    if node.flagBody == nil:
+      isolated = true
   else:
     discard
 
@@ -4940,6 +5034,65 @@ proc addPrefix(p: var MatchPrefix, node: Node, flags: RegexFlags) =
   else:
     p.whole = false
 
+proc secondByteRows(node: Node, flags: RegexFlags) =
+  ## Fill ``node.altMask.second`` from each branch's [MatchPrefix] read with
+  ## ``early``: its second set holds what follows a first byte below 0x80
+  ## (``PrefixScan.early``), and a branch whose prefix is shorter takes every
+  ## byte.
+  ## Where neither rows tell a branch from another, the alternation keeps
+  ## no mask, nor hints: [annotateTree] kept them for this walk alone.
+  let mask = node.altMask
+  let words = mask.words
+  var crowded = false
+  for r in 0 .. 255:
+    # Two bits or more in the row, without a population count (a libgcc
+    # call here).
+    var seen = false
+    for w in 0 ..< words:
+      let x = mask.bits[r * words + w]
+      if x != 0:
+        if seen or (x and (x - 1)) != 0:
+          crowded = true
+          break
+        seen = true
+    if crowded:
+      break
+  if not crowded:
+    # The first byte already names one branch at most: the second rules out
+    # nothing more worth its prefixes.
+    return
+  var rows = newSeq[uint64](256 * words)
+  var every = newSeq[uint64](words)
+  var tells = false
+  for i, alt in node.alternatives.view:
+    var p = MatchPrefix(whole: true, early: true)
+    p.addPrefix(alt, flags)
+    let w = i shr 6
+    let bit = 1'u64 shl (i and 63)
+    if p.len >= 2 and p.sets[1] != AllBytes:
+      tells = true
+      for b in setBytes(p.sets[1]):
+        rows[b * words + w] = rows[b * words + w] or bit
+    else:
+      every[w] = every[w] or bit
+  if tells:
+    fillRows(rows, 256, words, every)
+    mask.second = rows
+  elif not mask.tellsApart:
+    node.altMask = nil
+    node.altFirst = @[]
+
+proc clearSecondRows(node: Node) =
+  ## Drop every second-byte row: an isolated flag group's flags reach past
+  ## the scopes [annotateTree] read them under.  ``parseConcat`` rewrites
+  ## every such group into a scoped one, so no pattern spells this today.
+  if node == nil:
+    return
+  if node.kind == nkAlternation and node.altMask != nil:
+    node.altMask.second = @[]
+  for child in node.childNodes:
+    clearSecondRows(child)
+
 const
   PrefixGain = 4
     ## How many times fewer starts than the first byte alone the prefix is
@@ -7501,15 +7654,22 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   annotateLookaroundBounds(ast, finalFlags)
   var firstCharCache: FirstCharCache = nil
   var levelBackrefs = false
+  var masked = false ## Whether some alternation took an [AltMask].
+  var isolated = false ## Whether a flag group with no body sits anywhere.
   annotateTree(
     ast,
     finalFlags + {rfIgnoreCase},
+    finalFlags,
     firstCharCache,
     levelBackrefs,
+    masked,
+    isolated,
     # Folding off throughout, and no ``(?i)`` that could switch it on under a
     # trie the matcher already entered.
     not foldsCase(finalFlags) and altTriesUsable(ast),
   )
+  if masked and isolated:
+    clearSecondRows(ast)
   let leadRepeat = leadRepeatLeaf(ast, finalFlags)
   # ``leadRepeat`` includes the leaf test, so it replaces ``leadLeaf``.
   let leadLeaf =

@@ -1399,6 +1399,7 @@ suite "the hints and the scans agree by construction":
       return
     if n.kind == nkAlternation:
       n.altFirst = @[]
+      n.altMask = nil
     for c in n.childNodes:
       withoutAltHints(c)
 
@@ -2886,6 +2887,207 @@ suite "an alternation passes over branches whose first byte cannot match":
     check search("b", re("(?~|b)(?:|b|b)(?~|)\\z")).matchSpan == 1 .. 1
     # ``(?~)`` is not a clear: the limit stays narrow and the branch out.
     check search("b", re("(?~|b)(?:|b)(?~)\\z")).matchSpan == 1 .. 1
+
+  proc maskedAlternations(n: Node, acc: var seq[Node]) =
+    if n == nil:
+      return
+    if n.kind == nkAlternation and n.altMask != nil:
+      acc.add n
+    for c in n.childNodes:
+      maskedAlternations(c, acc)
+
+  proc lit(c: char): string =
+    ## ``c`` as a literal: punctuation escaped.
+    if c in {'a' .. 'z', 'A' .. 'Z', '0' .. '9'}:
+      $c
+    else:
+      "\\" & c
+
+  proc wideAlt(n: int, branch: proc(i: int): string): string =
+    var parts: seq[string]
+    for i in 0 ..< n:
+      parts.add branch(i)
+    "(?:" & parts.join("|") & ")"
+
+  let MaskPatterns = [
+    # One word, two, three; the last word part full.  Under ``(?i)``, since a
+    # case-sensitive literal alternation takes a trie and no mask.
+    "(?i)" &
+      wideAlt(
+        8,
+        proc(i: int): string =
+          $char(ord('a') + i) & "x",
+      ),
+    "(?i)" &
+      wideAlt(
+        70,
+        proc(i: int): string =
+          lit(char(ord('!') + i)) & "y",
+      ),
+    "(?i)" &
+      wideAlt(
+        130,
+        proc(i: int): string =
+          lit(char(ord('!') + i mod 90)) & $i,
+      ),
+    "(?i)" &
+      wideAlt(
+        128,
+        proc(i: int): string =
+          lit(char(ord('!') + i mod 90)) & $i,
+      ),
+    # Branches with no byte hint (zero-width, anchors, a look-ahead, a
+    # backreference) sit among hinted ones, in both words.
+    wideAlt(
+      72,
+      proc(i: int): string =
+        case i mod 9
+        of 0:
+          ""
+        of 1:
+          "\\b"
+        of 2:
+          "(?=q)"
+        of 3:
+          "$"
+        else:
+          $char(ord('a') + i mod 26) & "[0-9]",
+    ),
+    # Sets, classes, (?i) and bytes past ASCII.
+    "(?i)" &
+      wideAlt(
+        66,
+        proc(i: int): string =
+          case i mod 4
+          of 0:
+            "[a-f]" & $i
+          of 1:
+            "\\d" & $i
+          of 2:
+            "é" & $i
+          else:
+            $char(ord('k') + i mod 10) & "z",
+      ),
+  ]
+
+  test "the branch mask admits what the hints admit, at every byte and start":
+    # ``altMask`` is ``altFirst`` turned around, so the next branch it names
+    # must be the one the hints name one by one -- at the subject's end too,
+    # and from every start, across word boundaries.
+    for pattern in MaskPatterns:
+      var alts: seq[Node]
+      maskedAlternations(re(pattern).ast, alts)
+      check alts.len > 0
+      # An empty subject, so the second-byte rows are never read.
+      let ctx = newMatchContext()
+      for a in alts:
+        check a.altFirst.len == a.alternatives.len
+        let mask = a.altMask
+        for row in 0 .. 256:
+          let hasByte = row < 256
+          let b = uint8(row and 0xFF)
+          for start in 0 .. a.alternatives.len + 1:
+            let got = nextAltBranch(ctx, a, start, b, hasByte)
+            a.altMask = nil
+            let want = nextAltBranch(ctx, a, start, b, hasByte)
+            a.altMask = mask
+            if got != want:
+              checkpoint pattern & " row " & $row & " start " & $start
+            check got == want
+
+  test "the second-byte rows pass over no branch a match needs":
+    # Each pattern against the same pattern with every hint and mask
+    # stripped ([hintless]), over subjects that put every branch's first
+    # byte before every interesting second byte: ASCII, a fold's lead (ſ, K,
+    # ß, ﬀ), a continuation byte, a stray lead, the subject's end.
+    let branchSets = [
+      @["ab", "ac", "ad", "ae", "af", "ag", "ah", "a"],
+      @["sa", "ss", "st", "sk", "ka", "kk", "s", "k", "fi", "ff"],
+      @["1\\d", "1[0-3]", "2\\d\\d", "2[4-9]", "1x", "2", "1", "3."],
+      @[
+        "a(?=b)", "a\\b", "a$", "ab?c", "a?b", "(?:ab){2}", "a|ad", "aé", "aß", "a\\d"
+      ],
+      @["(?m:a.)", "(?-i:aB)", "(?i:aC)", "a\\s", "a\\R", "a\\X", "a[^a]", "a."],
+      @["ш1", "Шx", "шш", "жa", "ж", "a1", "a2", "a3"],
+    ]
+    let seconds = [
+      "", "a", "b", "B", "s", "S", "k", "K", "1", "0", "9", "\n", "\r\n", " ", "x",
+      "ſ", "K", "ß", "ﬀ", "ﬁ", "é", "ш", "Ш", "\x80", "\xC3", "\xF0",
+    ]
+    proc stripped(n: Node) =
+      if n == nil:
+        return
+      if n.kind == nkAlternation:
+        n.altFirst = @[]
+        n.altMask = nil
+        n.altTrie = nil
+      for c in n.childNodes:
+        stripped(c)
+
+    proc hintless(pattern: string): Regex =
+      result = re(pattern)
+      stripped(result.ast)
+
+    var checked = 0
+    var withSecond = 0
+    for set in branchSets:
+      for prefix in ["", "(?i)", "(?iI)", "(?m)"]:
+        let pattern = prefix & "(?:" & set.join("|") & ")"
+        let rx = re(pattern)
+        var alts: seq[Node]
+        maskedAlternations(rx.ast, alts)
+        # None where a trie answers instead (case-sensitive literals).
+        check alts.len <= 1
+        for a in alts:
+          if a.altMask.second.len != 0:
+            inc withSecond
+        let plain = hintless(pattern)
+        var firsts: seq[string]
+        for c in 0 .. 127:
+          firsts.add $char(c)
+        for f in ["ſ", "K", "ß", "ﬀ", "é", "ш", "Ш", "ж", "\xC5", "\xE2"]:
+          firsts.add f
+        for f in firsts:
+          for sec in seconds:
+            for tail in ["", "c", "b", "d"]:
+              let subject = "-" & f & sec & tail
+              let got = search(subject, rx)
+              let want = search(subject, plain)
+              if got.found != want.found or got.found and got.matchSpan != want.matchSpan:
+                checkpoint pattern & " on " & subject.escape
+              check got.found == want.found
+              if got.found and want.found:
+                check got.matchSpan == want.matchSpan
+              inc checked
+    check checked > 0
+    # Most of them read the second byte: the test checks the rows themselves.
+    check withSecond >= 16
+
+  test "a short alternation takes no mask":
+    var alts: seq[Node]
+    maskedAlternations(re("(?i)(?:ab|cd|ef|gh|ij|kl|mn)").ast, alts)
+    check alts.len == 0
+    maskedAlternations(re("(?i)(?:ab|cd|ef|gh|ij|kl|mn|op)").ast, alts)
+    check alts.len == 1
+
+  test "a literal alternation with a trie takes no mask":
+    var alts: seq[Node]
+    maskedAlternations(re("(?:ab|cd|ef|gh|ij|kl|mn|op)").ast, alts)
+    check alts.len == 0
+
+  test "a masked alternation keeps its order and finds branches past the first word":
+    let rx = re(MaskPatterns[2])
+    # Branch 120 (``?120``) matches here and no earlier branch does: the one
+    # sharing its first byte, 30, spells ``?30``.
+    let pick = $char(ord('!') + 120 mod 90) & "120"
+    check search("--" & pick, rx).matchSpan == 2 .. 2 + pick.len
+    # Order decides between two branches the mask both admits and both match
+    # here: 9 (``*9``) and 99 (``*99``), one in each word.
+    let lead = $char(ord('!') + 9)
+    check search(lead & "99", rx).matchSpan == 0 .. 2
+    # A zero-width branch matches at the end, where no hinted branch can.
+    check search("", re(MaskPatterns[4])).matchSpan == 0 .. 0
+    check search("zz", re(MaskPatterns[4])).matchSpan == 0 .. 0
 
 suite "a look-behind branch the subject does not end with is passed over":
   # A look-behind branch has to end where the look-behind stands.  One whose
