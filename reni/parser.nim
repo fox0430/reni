@@ -97,6 +97,9 @@ type Parser* = object
     ## the first-byte walk that reads look-aheads when there is none.  A
     ## condition's ``(?(?=...)...)`` does not set it: that walk gives a
     ## conditional no hint, so it reads no look-ahead inside one.
+  sawAlt*: bool
+    ## True once an alternation has been parsed, so the compiler can skip
+    ## the walk for a required run ([requiredRun]) without one.
   sawBehind*: bool
     ## True once a ``(?<=...)`` or ``(?<!...)`` has been parsed, a
     ## condition's included, so the compiler can keep the search off the
@@ -1687,6 +1690,7 @@ proc parseAlternation(p: var Parser): Node =
     refuses = refuses or p.repeatTarget == rtRefuses
   p.inNonFirstBranch = savedBranch
   p.repeatTarget = if refuses: rtRefuses else: rtTakes
+  p.sawAlt = true
   Node(kind: nkAlternation, alternatives: alts)
 
 proc parseRegex*(p: var Parser): Node =

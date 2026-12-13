@@ -4318,6 +4318,7 @@ proc requiredLiteral(
     semiEnd: bool,
     prefix: PrefixScan,
     lead: RequiredLiteral,
+    setRefused: var bool,
 ): RequiredLiteral =
   ## What every match holds at or after the search start, for the search to
   ## test before it tries a position: the longest byte string, a caseless
@@ -4329,7 +4330,10 @@ proc requiredLiteral(
   ## ([reqWalk]).  Nothing is taken where ``\A``, ``\G``, ``\Z`` or a bounded
   ## ``\z`` (``semiEnd``: the scan jumps to the anchor) leaves few starts to
   ## try: reading the subject for it would cost more than the attempts it
-  ## might save.
+  ## might save.  ``setRefused`` becomes true only where a byte set is given
+  ## up as no rarer than the first-byte scan's, and the result is then empty;
+  ## ``re()`` walks for a required run on that flag, so any other early
+  ## return that gives up a set must set it too.
   if fc.kind == fcAnchorStart or akSearchBegin in leadAnchors or semiEnd:
     return
   var w = ReqWalk(
@@ -4374,6 +4378,7 @@ proc requiredLiteral(
     # A set no less likely than the first-byte scan's own only reads the
     # subject a second time.
     if fc.kind in {fcByte, fcByteSet} and w.set.weight >= hintWeight(fc):
+      setRefused = true
       return
     if w.set.bs.card == 1:
       # A string of one, which the search hands to ``memchr``.
@@ -6089,6 +6094,9 @@ type RunWalk = object
   ## of two, and [MaxPrefixLen] end one.
   early: bool
   ways: bool ## Whether an alternation's run keeps its branches' as ``alts``.
+  plain: bool
+    ## For [requiredRun], outside line mode: a match may hold ``\n``, so the
+    ## sets keep it.
   high: bool ## Some run had a set that holds a byte past ASCII.
   openLen: int
   open: array[MaxPrefixLen - 1, MatchPrefix]
@@ -6112,11 +6120,12 @@ proc offer(w: var RunWalk, run: MatchPrefix) =
   if run.len < 2:
     return
   var p = run
-  for k in 0 ..< p.len:
-    # No match holds one under ``rfLineMode``, and every line ends with one.
-    p.sets[k].excl uint8('\n')
-    for a in p.alts.mitems:
-      a[k].excl uint8('\n')
+  if not w.plain:
+    for k in 0 ..< p.len:
+      # No match holds one under ``rfLineMode``, and every line ends with one.
+      p.sets[k].excl uint8('\n')
+      for a in p.alts.mitems:
+        a[k].excl uint8('\n')
   let rate = prefixRate(p)
   if w.best.len == 0 or rate < w.rate:
     w.best = p
@@ -6172,7 +6181,7 @@ proc runWalk(w: var RunWalk, node: Node, flags: RegexFlags) =
     # ``xme``, and their union takes every ``ode`` and ``ome`` as well.
     var all: MatchPrefix
     for i, alt in node.alternatives.view:
-      var b = RunWalk(early: w.early, ways: w.ways)
+      var b = RunWalk(early: w.early, ways: w.ways, plain: w.plain)
       b.runWalk(alt, flags)
       b.close()
       w.high = w.high or b.high
@@ -6336,6 +6345,58 @@ proc lineRun(
       if result != nil or not w.high:
         # As for the prefix: the cheaper test where it serves.
         return
+
+const RequiredRunMaxPattern = 1024
+  ## Longest pattern [requiredRun] walks.  The walk reads every branch of
+  ## every alternation, and a run of each: over the grammar patterns it took
+  ## 37 ms, half of it one keyword alternation of 282 KB, where the patterns
+  ## up to this long took 9 ms and 169 of the 178 runs.
+
+const RequiredRunMinShare = 1e-6
+  ## The scan for a start leaves fewer positions than this: no run beats it.
+  ## Of the 1,678 grammar patterns once walked, none below it took a run
+  ## (most of their scans read a string or a rare pair); not walking them
+  ## saved 0.3% of the grammar patterns' compile instructions.
+
+proc requiredRun(ast: Node, flags: RegexFlags, share: float): PrefixScan =
+  ## Outside line mode, where nothing else is required (``requiredLit``
+  ## none): two to four bytes every match holds one after another somewhere,
+  ## the rarest there are, as [lineRun] finds them in a line, for the search
+  ## to look for once before it tries a start ([Regex.requiredRun]); or nil
+  ## where they leave no fewer positions than the scan for a start does
+  ## (``share``, [startRate]).  An alternation's run is its branches' joined,
+  ## a bucket each: ``('|")(?:ASIA|AKIA|AROA|AIDA)`` holds one of four, which
+  ## every quote the first-byte scan stops at does not.
+  ##
+  ## Without ``early``: a run past ASCII walked a second time with it cost
+  ## the grammar patterns' compile 22 million instructions more for five
+  ## runs.
+  when BlockScan:
+    let width = shuffleWidth()
+    var w = RunWalk(ways: width != 0, plain: true)
+    w.runWalk(ast, flags)
+    w.close()
+    result = layOut(w.best, share)
+    if w.wayBest.len > 0:
+      let cap =
+        if result == nil:
+          Inf
+        else:
+          prefixRate(result)
+      let s = shuffleLayOut(w.wayBest, share, width, cap)
+      if s != nil:
+        result = s
+    if width != 0 and w.best.len >= 2 and (result == nil or result.shuffle == 0):
+      # One way, as [lineRun] takes it.
+      let cap =
+        if result == nil:
+          Inf
+        else:
+          prefixRate(result) * OneWaySlack
+      w.best.alts.setLen 0
+      let s = shuffleLayOut(w.best, share, width, cap)
+      if s != nil:
+        result = s
 
 type
   TailState = enum
@@ -7949,10 +8010,30 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       RequiredLiteral()
     else:
       scanLead
-  let requiredLit = requiredLiteral(
+  var setRefused = false
+  var requiredLit = requiredLiteral(
     ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEndJump,
-    prefix, leadLit,
+    prefix, leadLit, setRefused,
   )
+  # Only where [requiredLiteral] found a set and refused it as no rarer than
+  # the first-byte scan's: every byte of a run is required, so a pattern with
+  # a run has such a set, and the walk (+15.6% of the grammar patterns'
+  # compile instructions run on every pattern without one) costs the rest
+  # nothing.  Only over an alternation, whose branches' strings no string or
+  # set states: elsewhere the string is taken.  Line mode has its own run
+  # ([lineRun]).
+  let reqRun =
+    if setRefused and p.sawAlt and rfLineMode notin finalFlags and
+        pattern.len <= RequiredRunMaxPattern:
+      let share = startRate(firstChar, prefix, leadLit)
+      if share >= RequiredRunMinShare:
+        requiredRun(ast, finalFlags, share)
+      else:
+        nil
+    else:
+      nil
+  if reqRun != nil:
+    requiredLit = RequiredLiteral(kind: rlRun)
   var foldPrefix: set[uint8]
   var regionFold = foldRegion(
     ast, finalFlags, requiredByte, requiredLit, firstChar, prefix, leadLit, foldPrefix
@@ -8101,6 +8182,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     prefixLines = prefixLines,
     lineTail = lineTail,
     lineRun = lineRun,
+    requiredRun = reqRun,
     leadLit = scanLead,
     # Under the conditions [searchScan] turns its region off on, no chain.
     regionChain = regionChain,
