@@ -1469,8 +1469,14 @@ type
       ## ends in one place from every start inside it (``runEndShared``; not
       ## always single-way: ``(?i)[a-zß]++``), or nil; leading position
       ## anchors and flag groups are looked through
-      ## (``^\s*the``, ``(?i)\s+todo``).  A failed run rules out starts
-      ## inside it, so the scan jumps to its end.  See ``leadSimpleRepeat``.
+      ## (``^\s*the``, ``(?i)\s+todo``).  It may also stand in one branch of a
+      ## leading alternation whose other branches cannot begin with a run
+      ## character (``(?:[a-z]+|\.)\(``), after leaves that take a subset of
+      ## its body or one leaf of any character (``1[a-z]*=``), or inside a
+      ## positive look-ahead that is the whole pattern (``(?=[a-z]+\()``), so
+      ## the run need not begin at the attempt's start.  A failed run rules
+      ## out starts inside it, so the scan jumps to its end.  See
+      ## ``leadSimpleRepeat``.
     leadLeaf: Node
       ## Leaf every match starts with, or nil. Tested before entering the
       ## matcher, so a refusal costs one character test, not a full attempt.
