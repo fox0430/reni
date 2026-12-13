@@ -1251,9 +1251,161 @@ template storeSlot(dst, src: untyped) =
 # and then leak the overwritten slot and double-free the pushed temporary.
 requireBitwiseCopyable(Frame)
 
-proc pushFrame(ctx: MatchContext, frame: sink Frame): ContId {.inline.} =
+proc assignByField[T](dst: var T, src: T) {.inline.} =
+  ## ``dst = src`` for a field [emplaceInto] writes; the overloads below
+  ## spell out the snapshot objects.
+  dst = src
+
+proc assignByField(dst: var ScalarState, src: ScalarState) {.inline.} =
+  ## Field by field: a whole-object assignment had gcc lay ``src`` out on
+  ## the stack again from the registers holding it, then read it back in
+  ## 16-byte loads that store-to-load forwarding cannot serve.  ``fields``
+  ## unrolls at compile time, so a field added to the object is copied too.
+  for d, s in fields(dst, src):
+    assignByField(d, s)
+
+proc assignByField(dst: var SavedState, src: SavedState) {.inline.} =
+  ## As the [ScalarState] overload.
+  for d, s in fields(dst, src):
+    assignByField(d, s)
+
+proc branchFields(typ: NimNode, kind: string): seq[string] =
+  ## The fields an object constructor of variant type ``typ`` with
+  ## ``kind: <kind>`` holds: those outside the ``case``, then those of the
+  ## branch ``kind`` selects.  A field under a ``when`` is listed whichever
+  ## arm it sits in; [emplaceInto] writes it only where it compiles.
+  proc fieldName(n: NimNode): string =
+    case n.kind
+    of nnkPostfix:
+      fieldName(n[1])
+    of nnkPragmaExpr:
+      fieldName(n[0])
+    else:
+      n.strVal
+
+  proc collect(n: NimNode, into: var seq[string]) =
+    case n.kind
+    of nnkRecList, nnkElifBranch, nnkElse, nnkRecWhen:
+      for c in n:
+        collect(c, into)
+    of nnkIdentDefs:
+      for i in 0 ..< n.len - 2:
+        into.add fieldName(n[i])
+    else:
+      discard
+
+  let impl = typ.getImpl
+  for n in impl[2][2]:
+    case n.kind
+    of nnkIdentDefs:
+      collect(n, result)
+    of nnkRecCase:
+      var found = false
+      for i in 1 ..< n.len:
+        let br = n[i]
+        if br.kind == nnkOfBranch:
+          for j in 0 ..< br.len - 1:
+            if eqIdent(br[j], kind):
+              collect(br[^1], result)
+              found = true
+      if not found:
+        error(kind & " names no branch of " & typ.strVal, typ)
+    else:
+      discard
+
+proc emplaceInto(
+    typ, buf, slot, ctor: NimNode, discr: string, prelude: var NimNode
+): NimNode =
+  ## Statements writing the variant constructor ``ctor`` into ``slot`` field
+  ## by field, the discriminator first; ``prelude`` gets the field values,
+  ## evaluated in the order written, before ``slot`` is taken.  ``buf`` is
+  ## the buffer ``slot`` lies in, read for its element type only.
+  ##
+  ## What a constructor built in a temporary and moved into a buffer slot
+  ## costs: gcc copied the 96-byte ``Choice`` with ``rep movsl``, and read the
+  ## temporary back in 16-byte loads over the narrower stores that had just
+  ## built it, which store-to-load forwarding cannot serve.  On the
+  ## TypeScript grammar's function-call pattern those copies were 59% of the
+  ## search.  A field the constructor leaves out is zeroed, as the
+  ## constructor zeroes it.
+  result = newStmtList()
+  var kindVal: NimNode = nil
+  var given: seq[string]
+  var writes = newStmtList()
+  for i in 1 ..< ctor.len:
+    let f = ctor[i]
+    f.expectKind nnkExprColonExpr
+    let name = $f[0]
+    if eqIdent(name, discr):
+      kindVal = f[1]
+      continue
+    let tmp = genSym(nskLet, name)
+    # Typed as the field, so a literal converts as the constructor would
+    # convert it.
+    prelude.add nnkLetSection.newTree(
+      nnkIdentDefs.newTree(
+        tmp,
+        newCall(
+          bindSym"typeof",
+          newDotExpr(nnkBracketExpr.newTree(buf, newLit(0)), ident(name)),
+        ),
+        f[1],
+      )
+    )
+    given.add name
+    writes.add newCall(ident"assignByField", newDotExpr(slot, ident(name)), tmp)
+  if kindVal != nil and kindVal.kind in {nnkOpenSymChoice, nnkClosedSymChoice}:
+    kindVal = ident(kindVal[0].strVal)
+  if kindVal == nil or kindVal.kind notin {nnkIdent, nnkSym}:
+    error("emplaceInto: the " & discr & " must be a literal enum value", ctor)
+  result.add nnkPragmaBlock.newTree(
+    nnkPragma.newTree(nnkCast.newTree(newEmptyNode(), ident"uncheckedAssign")),
+    newStmtList(newAssignment(newDotExpr(slot, ident(discr)), kindVal)),
+  )
+  result.add writes
+  for name in branchFields(typ, kindVal.strVal):
+    # Compared as Nim compares identifiers, so a constructor spelling a
+    # field ``aFrameslen`` is not taken for one leaving ``aFramesLen`` out.
+    var isGiven = eqIdent(name, discr)
+    for g in given:
+      isGiven = isGiven or eqIdent(g, name)
+    if not isGiven:
+      let lhs = newDotExpr(slot, ident(name))
+      result.add nnkWhenStmt.newTree(
+        nnkElifBranch.newTree(
+          newCall(bindSym"compiles", lhs),
+          newAssignment(lhs, newCall(bindSym"default", newCall(bindSym"typeof", lhs))),
+        )
+      )
+
+macro pushFrame(ctx: MatchContext, frame: untyped): ContId =
   ## Push a frame and return its index.  The pusher must pop it
   ## (``ctx.framesLen = fid``) before returning to its caller.
+  ##
+  ## A ``Frame(kind: ..., ...)`` constructor is written into its slot field
+  ## by field ([emplaceInto]); anything else goes through [pushFrameSlot].
+  if frame.kind != nnkObjConstr:
+    return newCall(ident"pushFrameSlot", ctx, frame)
+  var prelude = newStmtList()
+  let c = genSym(nskLet, "ctx")
+  let f = genSym(nskLet, "f")
+  let writes = emplaceInto(
+    bindSym"Frame", newDotExpr(ctx, ident"frames"), f, frame, "kind", prelude
+  )
+  result = quote:
+    block:
+      `prelude`
+      let `c` = `ctx`
+      if `c`.framesLen >= `c`.frames.len:
+        `c`.frames.setLen(max(16, `c`.frames.len * 2))
+      let `f` = addr `c`.frames[`c`.framesLen]
+      `writes`
+      inc `c`.framesLen
+      ContId(`c`.framesLen - 1)
+
+proc pushFrameSlot(ctx: MatchContext, frame: sink Frame): ContId {.inline.} =
+  ## [pushFrame] for a frame that is not spelled as a constructor at the
+  ## call, such as one a proc returns.
   ##
   ## ``sink`` keeps the parameter callee-owned: an lvalue argument -- say
   ## ``pushFrame(ctx, ctx.frames[i])`` -- is materialised into a temporary, so
@@ -1294,8 +1446,9 @@ proc pushSeqFrame(
 # one of them.
 requireBitwiseCopyable(Choice)
 
-proc pushChoice(ctx: MatchContext, choice: sink Choice) {.inline.} =
-  ## Push a backtrack entry, growing only when full.
+proc pushChoiceSlot(ctx: MatchContext, choice: sink Choice) {.inline.} =
+  ## [pushChoice] for an entry that is not spelled as a constructor at the
+  ## call.
   ##
   ## ``sink`` and ``storeSlot`` for the reasons ``pushFrame`` above gives;
   ## like ``Frame``, ``Choice`` holds plain values only.
@@ -1305,6 +1458,31 @@ proc pushChoice(ctx: MatchContext, choice: sink Choice) {.inline.} =
   inc ctx.choicesLen
   if ctx.choicesLen > ctx.choicesPeak:
     ctx.choicesPeak = ctx.choicesLen
+
+macro pushChoice(ctx: MatchContext, choice: untyped): untyped =
+  ## Push a backtrack entry, growing only when full.
+  ##
+  ## A ``Choice(kind: ..., ...)`` constructor is written into its slot field
+  ## by field ([emplaceInto]); anything else goes through [pushChoiceSlot].
+  if choice.kind != nnkObjConstr:
+    return newCall(ident"pushChoiceSlot", ctx, choice)
+  var prelude = newStmtList()
+  let c = genSym(nskLet, "ctx")
+  let p = genSym(nskLet, "p")
+  let writes = emplaceInto(
+    bindSym"Choice", newDotExpr(ctx, ident"choices"), p, choice, "kind", prelude
+  )
+  result = quote:
+    block:
+      `prelude`
+      let `c` = `ctx`
+      if `c`.choicesLen >= `c`.choices.len:
+        `c`.choices.setLen(max(16, `c`.choices.len * 2))
+      let `p` = addr `c`.choices[`c`.choicesLen]
+      `writes`
+      inc `c`.choicesLen
+      if `c`.choicesLen > `c`.choicesPeak:
+        `c`.choicesPeak = `c`.choicesLen
 
 template copyCaptures(dst, src, n: untyped) =
   ## ``Span`` is a plain two-int value, so a snapshot moves in one block.
