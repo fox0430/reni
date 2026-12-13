@@ -7240,7 +7240,40 @@ proc runEndShared(body: Node, flags: RegexFlags): bool =
   else:
     true
 
-proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
+type LeadTail = object
+  ## One level of what follows a node [leadSimpleRepeat] descends to: the
+  ## children of ``node``, a concat, after ``idx``, read under ``flags``.  A
+  ## nil ``node`` is a boundary past which nothing is stated: the pattern's
+  ## end, or a look-ahead's.
+  node {.cursor.}: Node
+  idx: int
+  flags: RegexFlags
+
+proc leadTailReq(tails: seq[LeadTail]): ContinuationReq =
+  ## What follows the node the innermost [LeadTail] was pushed for, folded
+  ## outermost first: each level's continuation is the one around it.
+  result = UnknownReq
+  for t in tails:
+    if t.node == nil:
+      result = UnknownReq
+      continue
+    for i in countdown(t.node.children.high, t.idx + 1):
+      result = before(ownReq(t.node.children[i], t.flags), result)
+
+proc oneCharLeaf(node: Node, flags: RegexFlags): bool =
+  ## Whether ``node`` takes exactly one character, one way: a literal or a
+  ## class with no multi-character fold.  The caller has ruled folding out.
+  node.kind in {nkLiteral, nkEscapedLiteral, nkCharClass} and singleWayLeaf(node, flags)
+
+proc leadSimpleRepeat(
+    node: Node,
+    flags: RegexFlags,
+    tails: var seq[LeadTail],
+    inRepeat: bool,
+    ahead: int,
+    lead: var int,
+    runFlags: var RegexFlags,
+): Node =
   ## Unbounded greedy or possessive repeat over a leaf whose run ends in one
   ## place from every start inside it ([runEndShared]), which every match
   ## must start inside, or nil. The run must be unbounded: a bounded one
@@ -7250,9 +7283,23 @@ proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
   ## ``\w+``.
   ## Possessive qualifies too, and more simply: it has one end, the run's,
   ## from every start inside it. Fixed-width prefix leaves are allowed only
-  ## as a subset of the repeat body, so skipped starts share the same run end.
+  ## as a subset of the repeat body, so skipped starts share the same run end
+  ## -- or one leaf of any one character, where it is the only character
+  ## before the run at every level: the starts skipped are then all inside
+  ## the run, past the character it took.  ``ahead`` counts the characters
+  ## the levels around ``node`` take ahead of it; ``lead`` is set to the
+  ## count ``node`` takes ahead of the run it answers, and ``runFlags`` to
+  ## the flags the run's leaf is read under.
   ## Leading anchors that test the position alone ([PositionAnchors]) are
   ## stepped over, and a flag group is read through with its flags added.
+  ##
+  ## An alternation qualifies where one branch leads with such a repeat and
+  ## no other branch, with what follows the alternation (``tails``), can
+  ## begin with a character the repeat's body takes: every skipped start
+  ## holds one, so those branches fail there, and the repeat's branch fails
+  ## as it does past any refuted run.  Only where the alternation stands at
+  ## the start, and not below a repeat (``inRepeat``), where a later
+  ## iteration may reach the branch at another position.
   if node == nil:
     return nil
   case node.kind
@@ -7271,30 +7318,88 @@ proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
       inc first
     if first >= node.children.len:
       return nil
-    let head = leadSimpleRepeat(node.children[first], flags)
+    tails.add LeadTail(node: node, idx: first, flags: flags)
+    let head = leadSimpleRepeat(
+      node.children[first], flags, tails, inRepeat, ahead, lead, runFlags
+    )
+    tails.setLen(tails.len - 1)
     if head != nil:
       return head
     # Case folding widens ASCII leaves.
     if foldsCase(flags):
       return nil
     var prefix: set[uint8]
-    for child in node.children.toOpenArray(first, node.children.high):
+    var prefixLen = 0
+    var wide = false # the one leaf is not an exact ASCII set
+    for i in first .. node.children.high:
+      let child = node.children[i]
       var leaf: set[uint8]
-      if exactAsciiLeaf(child, leaf):
+      if not wide and exactAsciiLeaf(child, leaf):
         prefix = prefix + leaf
+        inc prefixLen
         continue
-      let q = leadSimpleRepeat(child, flags)
-      var body: set[uint8]
-      if q == nil or not exactAsciiLeaf(q.quantBody, body) or not (prefix <= body):
+      if prefixLen == 0 and oneCharLeaf(child, flags):
+        wide = true
+        inc prefixLen
+        continue
+      if prefixLen == 0:
+        # The head, refused above.
         return nil
-      return q
+      var inner = 0
+      tails.add LeadTail(node: node, idx: i, flags: flags)
+      let q = leadSimpleRepeat(
+        child, flags, tails, inRepeat, ahead + prefixLen, inner, runFlags
+      )
+      tails.setLen(tails.len - 1)
+      if q == nil:
+        return nil
+      lead = prefixLen + inner
+      var body: set[uint8]
+      if not wide and exactAsciiLeaf(q.quantBody, body) and prefix <= body:
+        return q
+      # One character before the run, at every level: the skipped starts
+      # are all inside the run whatever that character was.
+      if ahead == 0 and prefixLen == 1 and inner == 0:
+        return q
+      return nil
     nil
+  of nkAlternation:
+    # Only at the start: past a character ``x(?:\w+a|b)`` from the run's
+    # last start reaches the other branches at the run's end.
+    if inRepeat or ahead > 0 or foldsCase(flags):
+      return nil
+    var q: Node = nil
+    var qi = -1
+    for i in 0 ..< node.alternatives.len:
+      q = leadSimpleRepeat(
+        node.alternatives[i], flags, tails, inRepeat, ahead, lead, runFlags
+      )
+      if q != nil:
+        qi = i
+        break
+    if q == nil:
+      return nil
+    # Read the body under the flags the run was found under: inside
+    # ``(?i:[a-z]+)`` it takes ``K`` too, which a sibling branch may begin with.
+    var body: AcceptSet
+    if not leafAccept(q.quantBody, runFlags, body):
+      return nil
+    let tail = leadTailReq(tails)
+    for i in 0 ..< node.alternatives.len:
+      if i == qi:
+        continue
+      let r = before(ownReq(node.alternatives[i], flags), tail)
+      if not r.acceptKnown or not disjointAccept(r.accept, body):
+        return nil
+    q
   of nkCapture:
-    leadSimpleRepeat(node.captureBody, flags)
+    leadSimpleRepeat(node.captureBody, flags, tails, inRepeat, ahead, lead, runFlags)
   of nkNamedCapture:
-    leadSimpleRepeat(node.namedCaptureBody, flags)
+    leadSimpleRepeat(
+      node.namedCaptureBody, flags, tails, inRepeat, ahead, lead, runFlags
+    )
   of nkGroup:
-    leadSimpleRepeat(node.groupBody, flags)
+    leadSimpleRepeat(node.groupBody, flags, tails, inRepeat, ahead, lead, runFlags)
   of nkFlagGroup:
     # ``(?i)\s+todo``: the parser wraps the pattern after an isolated flag
     # group in one with a body.  Its flags reach the leaves, so ``(?i)`` turns
@@ -7302,7 +7407,15 @@ proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
     # nil test covers a group built bodiless, such as a lone ``(?y{g})``.
     if node.flagBody == nil or not flagGroupRunSafe(node):
       return nil
-    leadSimpleRepeat(node.flagBody, flags + node.flagsOn - node.flagsOff)
+    leadSimpleRepeat(
+      node.flagBody,
+      flags + node.flagsOn - node.flagsOff,
+      tails,
+      inRepeat,
+      ahead,
+      lead,
+      runFlags,
+    )
   of nkQuantifier:
     let body = node.quantBody
     if body == nil:
@@ -7316,10 +7429,14 @@ proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
         # possessive alike: a start inside the run need not share its end.
         if not runEndShared(body, flags):
           return nil
+        lead = 0
+        runFlags = flags
         return node
       of nkCharType:
         # ``\R`` and ``\X`` have variable-width runs.
         if body.charType notin {ctNewlineSeq, ctGraphemeCluster}:
+          lead = 0
+          runFlags = flags
           return node
         return nil
       else:
@@ -7327,10 +7444,42 @@ proc leadSimpleRepeat(node: Node, flags: RegexFlags): Node =
     # Mandatory repeat looks through to the body's run. Possessive is left
     # out here -- an atomic body's end is not the outer repeat's.
     if node.quantMin >= 1 and node.quantKind in {qkGreedy, qkLazy}:
-      return leadSimpleRepeat(body, flags)
+      tails.add LeadTail(node: nil)
+      result = leadSimpleRepeat(body, flags, tails, true, ahead, lead, runFlags)
+      tails.setLen(tails.len - 1)
+      return
     nil
   else:
     nil
+
+proc leadRunOf(ast: Node, flags: RegexFlags): Node =
+  ## [leadSimpleRepeat] of the pattern.  A positive look-ahead that is all
+  ## the pattern consumes -- after position anchors, with nothing after it
+  ## -- is read through: a start it refutes is refuted by its body, which
+  ## nothing follows that could read the start.  Anywhere else what follows
+  ## it begins at the start, which a skipped start moves.
+  var tails: seq[LeadTail]
+  var look {.cursor.} = ast
+  if look != nil and look.kind == nkConcat and look.children.len > 0:
+    var allAnchors = true
+    for i in 0 ..< look.children.high:
+      let c = look.children[i]
+      if c.kind != nkAnchor or c.anchor notin PositionAnchors:
+        allAnchors = false
+        break
+    if allAnchors:
+      look = look.children[^1]
+  if look != nil and look.kind == nkLookaround and look.lookKind == lkAhead:
+    tails.add LeadTail(node: nil)
+    var lead = 0
+    var runFlags: RegexFlags
+    let q = leadSimpleRepeat(look.lookBody, flags, tails, false, 0, lead, runFlags)
+    if q != nil:
+      return q
+    tails.setLen(0)
+  var lead = 0
+  var runFlags: RegexFlags
+  leadSimpleRepeat(ast, flags, tails, false, 0, lead, runFlags)
 
 proc holdsSearchBegin(node: Node): bool =
   ## Whether ``\G`` appears anywhere in ``node``.
@@ -7941,7 +8090,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
         # findLongest fails every start on purpose, so no skip applies.
         nil
       else:
-        let q = leadSimpleRepeat(ast, finalFlags)
+        let q = leadRunOf(ast, finalFlags)
         if q != nil and leadRunSkipSafe(ast): q else: nil,
     leadLeaf = leadLeaf,
     leadAnchors = leadAnchors,

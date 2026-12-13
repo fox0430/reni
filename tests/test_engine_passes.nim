@@ -415,15 +415,114 @@ suite "leadRun scan skip":
     check not skips("(?L)\\w+=")
     check not skips("(?L:\\w+=)")
 
-  test "a predicate atom in a leaf is refused":
-    # Even ASCII-staying ``[\h]`` is refused: its table reports lead bytes
-    # (a superset), which cannot prove exactness.
-    check not skips("[\\h][0-9a-fA-F]*=")
-    check not skips("[\\h][\\h]*=")
-    check not skips("[a-f][\\h]*=")
+  test "a predicate atom refuses the subset test":
+    # Even ASCII-staying ``[\h]`` is refused for the subset test: its table
+    # reports lead bytes (a superset), which cannot prove exactness.  Two
+    # leaves before the run need that test.
+    check not skips("[\\h][\\h][0-9a-fA-F]*=")
+    check not skips("a[\\h][\\h]*=")
+    check all("a0f 0ff=", "[\\h][\\h][0-9a-fA-F]*=") == @["0ff="]
+    # One leaf alone needs no test: every start it skips is inside the run.
+    check skips("[\\h][0-9a-fA-F]*=")
+    check skips("[a-f][\\h]*=")
     check all("ab 0f=", "[\\h][0-9a-fA-F]*=") == @["0f="]
     # Bare repeat needs no byte set, so a predicate body still qualifies.
     check skips("[\\h]*=")
+
+  test "one leaf of any character may lead the run":
+    # ``[[:alpha:]]`` takes characters past ASCII, so no subset test runs on
+    # it; as the only character before the run it needs none.
+    check skips("[_$[:alpha:]][_$[:alnum:]]*\\(")
+    check all("ab cd(", "[_$[:alpha:]][_$[:alnum:]]*\\(") == @["cd("]
+    check skips("1[a-z]*=")
+    check all("1ab 1x=", "1[a-z]*=") == @["1x="]
+    check all("11a=", "1[a-z]*=") == @["1a="]
+    # A second character before the run, at this level or another, is
+    # outside it: on "ccbab=" the match starts at 1.
+    check not skips("c(?:b[ab]+=)")
+    check all("ccbab=", "c(?:b[ab]+=)") == @["cbab="]
+
+  test "an alternation leads with a branch's run":
+    # The other branches cannot begin with a character the run takes, with
+    # what follows the alternation, so a start inside the run fails them.
+    check skips("(?:[a-z]+|\\.)\\(")
+    check skips("(?:[a-z]+(?:\\.[a-z]+)*|\\?\\.)\\s*\\(")
+    check skips("(?:[a-z]+|(?<=\\)))\\s*\\(")
+    check all("ab cd(", "(?:[a-z]+|(?<=\\)))\\s*\\(") == @["cd("]
+    check all("ab) (", "(?:[a-z]+|(?<=\\)))\\s*\\(") == @[" ("]
+    # A branch that may begin with a run character is refused, and so is
+    # one that may match empty where what follows may.
+    check not skips("(?:[a-z]+|b)=")
+    check not skips("(?:[a-z]+|)=?")
+    check not skips("(?:[a-z]+|(?<=\\)))[a-z]")
+    check not skips("(?:x[a-z]+|(?<=a))[a-z]")
+    check all("ab", "(?:x[a-z]+|(?<=a))[a-z]") == @["b"]
+    # Not past a character: from the run's last start the other branches
+    # are tried at its end.
+    check not skips("x(?:[a-z]+=|=)")
+    check all("xxa=", "x(?:[a-z]+=|=)") == @["xxa="]
+    check all("xx=", "x(?:[a-z]+:|=)") == @["x="]
+    # Nor below a repeat, where a later iteration takes the branch elsewhere.
+    check not skips("(?:[a-z]+|=)+:")
+    check all("ab=:", "(?:[a-z]+|=)+:") == @["ab=:"]
+    # The run's body is read under the flags it was found under: inside
+    # ``(?i:...)`` it takes ``K`` too, which the other branch begins with.
+    check not skips("(?:(?i:[a-z]+)x|K)=")
+    check all("aK=", "(?:(?i:[a-z]+)x|K)=") == @["K="]
+
+  test "a look-ahead that is the whole pattern is read through":
+    check skips("(?=[a-z]+\\()")
+    check skips("^(?=[a-z]+\\()")
+    check search("ab cd(", re("(?=[a-z]+\\()")).matchSpan.a == 3
+    # What follows the look-ahead begins at the start, which a skip moves.
+    check not skips("(?=[a-z]+:)b")
+    check all("ab:", "(?=[a-z]+:)b") == @["b"]
+    check not skips("(?![a-z]+:)")
+
+  test "the widened skips never turn a match away":
+    proc firstStart(subject: string, r: Regex): string =
+      var p = 0
+      while true:
+        let m = matchAt(subject, r, p)
+        if m.found:
+          return $m.matchSpan
+        if p >= subject.len:
+          return "none"
+        p += encLen(subject[p].uint8)
+        if p > subject.len:
+          return "none"
+
+    const shapes = [
+      "[a-z][a-z0-9]*\\(", "[[:alpha:]][[:alnum:]]*:", "x[ab]*y", "[ab][a-z]*b",
+      "(?:[a-z]+|\\.)\\(", "(?:[a-z]+|(?<=\\)))\\s*\\(", "(?:\\.|[a-z]+)\\(",
+      "(?:[a-z]+(?:\\.[a-z]+)*|\\?\\.)\\s*\\(", "(?=[a-z]+\\()",
+      "(?=(?:a[a-z]*|\\.)\\()", "(?=(?:[a-z]+|(?<=\\)))\\s*\\()", "^(?=[a-z]+:)",
+      "(?:[a-z]+|b)=", "x(?:[a-z]+=|=)", "(?:[a-z]+|=)+:", "(?=[a-z]+:)b",
+      "c(?:b[ab]+=)", "(?:a[a-z]*|(?<=a))[a-z]", "(?:[a-z]+|é)\\(",
+      "(?:é[a-z]*|\\.)\\(", "(?:(?i:[A-Z]+)x|b)=",
+    ]
+    const chars =
+      ["a", "b", "x", "y", "c", "1", ".", "?", "(", ")", ":", "=", " ", "é"]
+    var wrong: seq[string]
+    for shape in shapes:
+      let r = re(shape)
+      for a in chars:
+        for b in chars:
+          for c in chars:
+            for d in @[""] & @chars:
+              let subject = a & b & c & d
+              let m = search(subject, r)
+              let got =
+                if m.found:
+                  $m.matchSpan
+                else:
+                  "none"
+              let want = firstStart(subject, r)
+              if got != want:
+                wrong.add shape & " on " & subject.escape & ": " & got & " / " & want
+    check wrong.len == 0
+    for w in wrong[0 ..< min(wrong.len, 5)]:
+      echo w
 
   test "\\K only moves a successful attempt's start":
     check skips("\\w+\\K=")
