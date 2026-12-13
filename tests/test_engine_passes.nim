@@ -236,7 +236,7 @@ suite "a leading positive look-ahead's first byte":
       check lazy.bytes == {uint8('a') .. uint8('c')}
     # Nothing to join: every child optional, or an optional child or the
     # next one stating nothing.  ``^`` before it keeps the line-start hint.
-    for p in ["a?b*", "(?:a|)?b", "a?(?:b|)c"]:
+    for p in ["a?b*", "(?:a|)?b"]:
       check re(p).firstCharInfo.kind == fcNone
     check re("^a?b").firstCharInfo.kind == fcLineStart
     # A look-ahead past an optional child may stand where the match does not
@@ -246,6 +246,56 @@ suite "a leading positive look-ahead's first byte":
     if ahead.firstCharInfo.kind == fcByteSet:
       check uint8('a') in ahead.firstCharInfo.bytes
     check search("xab", ahead).matchSpan == 1 .. 3
+
+  test "a branch that consumes nothing reads as an optional child":
+    # ``(a|(?<=c))b``: the match begins with ``a``, or matches the empty
+    # branch and begins with ``b``.  TypeScript's function-call look-ahead
+    # leads with such a group, which left its hint, and every position, open.
+    let r = re("(a|(?<=c))b")
+    check r.firstCharInfo.kind == fcByteSet
+    if r.firstCharInfo.kind == fcByteSet:
+      check r.firstCharInfo.bytes == {uint8('a'), uint8('b')}
+    check search("cb", r).matchSpan == 1 .. 2
+    let opt = re("a?(?:b|)c")
+    check opt.firstCharInfo.kind == fcByteSet
+    if opt.firstCharInfo.kind == fcByteSet:
+      check opt.firstCharInfo.bytes == {uint8('a') .. uint8('c')}
+
+  test "nested groups of branches read each branch once":
+    # ``(?:(?:bc|b)c|b)…``: reading a group's branches for an empty one, then
+    # again for the group's own hint, took time doubling with the depth.
+    # The look-ahead takes the walk that reads look-aheads, which has no
+    # cache.
+    for extra in ["b", "\\w*|", "^a|", "b|(?<=x)"]:
+      var p = "b"
+      for _ in 1 .. 40:
+        p = "(?:" & p & "c|" & extra & ")"
+      let r = re(p & "(?=z)")
+      check search("bcz", r).found
+    let r = re("(?:(?:a|(?<=x))c|(?<=y))d")
+    check r.firstCharInfo.kind == fcByteSet
+    if r.firstCharInfo.kind == fcByteSet:
+      check r.firstCharInfo.bytes == {uint8('a'), uint8('c'), uint8('d')}
+
+  test "a look-ahead past an optional child joins its bytes":
+    # Where every optional child matched empty, the look-ahead stands on the
+    # match's first byte: ``\s*(?=[(<])`` begins with a space, ``(`` or
+    # ``<``.  TypeScript's arrow-function pattern is one.
+    let r = re("\\s*(?=[(<])")
+    check r.firstCharInfo.kind == fcByteSet
+    if r.firstCharInfo.kind == fcByteSet:
+      check {uint8(' '), uint8('('), uint8('<')} <= r.firstCharInfo.bytes
+      check uint8('a') notin r.firstCharInfo.bytes
+    check search("ab (", r).matchSpan == 2 .. 3
+    check search("ab(", r).matchSpan == 2 .. 2
+    # Past the look-ahead, the next consuming child's hint is narrowed by it
+    # and joined: within the hint read without the look-aheads.
+    let narrowed = re("a?(?=b)[bc]")
+    check narrowed.firstCharInfo.kind == fcByteSet
+    if narrowed.firstCharInfo.kind == fcByteSet:
+      check narrowed.firstCharInfo.bytes == {uint8('a'), uint8('b')}
+    # A look-ahead that need not consume states nothing to join.
+    check re("a?(?=b?)").firstCharInfo.kind == fcNone
 
   test "an optional lead never turns a match away":
     # Each search against the first start ``matchAt`` takes, trying every
@@ -266,7 +316,10 @@ suite "a leading positive look-ahead's first byte":
       "a?b", "a*?b", "a{0,2}b", "(?:ab)?c", "(a?)?b", "a?\\bb", "a?(?=b)\\w",
       "(?=a)b?a", "a?(?!b)\\w", "a?(?<=a)b", "a?$", "a?\\Z", "(?i)a?k", "a?é", "é?a",
       "(?:a?b|c)", "x(?:a?b|c)", "(?:a?b|c?d)e", "(?i:a?)b", "a?(?i)b", "(?:a?)+b",
-      "[^a]?b", "\\s?b", "\\ba?b", "a?^b", "(?m)a?.b",
+      "[^a]?b", "\\s?b", "\\ba?b", "a?^b", "(?m)a?.b", "a?(?=b)", "a?(?=b)c",
+      "a?(?=b)(?=\\w)", "a?(?=b).", "a?(?=b|c)", "a?(?=b?)c", "(?:a|)(?=b)", "(?:b|)c",
+      "(a|(?<=c))b", "(?:a|\\b)b", "(?:a|(?=k))\\w", "a?(?:b|)c", "(?:(?:a|)|b)c",
+      "((?:a|b)|$)c", "(?:a|)?(?=b)", "x?(a|(?<=a))(?=b)",
     ]
     # Whole characters only: a stray lead byte's positions are another matter
     # (notes/MALFORMED_SUBJECTS.md).

@@ -5245,6 +5245,45 @@ suite "an alternation takes no capture snapshot":
     check readsUnset("(?:a|a.)(?:\\K(b)x|c)")
     check readsUnset("(?:a|a.)(?:(b)\\1x|c)")
 
+suite "a repetition watching no group takes no capture snapshot":
+  # A repetition's choice puts back the scalars only, unless its empty check
+  # watches a group: as for an alternation, every capture an iteration
+  # writes carries an undo of its own, popped before the choice is reached.
+  # Each row writes group 1 in an iteration it gives up, and the match that
+  # wins never writes it.
+  proc readsUnset(pattern: string): bool =
+    let m = search("abc", re(pattern))
+    m.matchSpan == 0 .. 3 and m.boundaries[1] == UnsetSpan
+
+  test "a group closed in the iteration":
+    check readsUnset("a(?:(b)x)*bc")
+    check readsUnset("a(?:(b)x)+?|abc")
+    check readsUnset("a(?:(b)x|b)*?c")
+
+  test "a group written inside a construct that commits":
+    check readsUnset("a(?:(?=(b))bx)*bc")
+    check readsUnset("a(?:(?>(b))x)*bc")
+    check readsUnset("a(?:(?=(b))bx|b)*?c")
+
+suite "a kept look-ahead undoes the groups it wrote":
+  # A look-ahead keeps its body's captures behind one entry: a run of the
+  # groups that changed, or past a share of them the whole snapshot.  Both
+  # put back every group when the match backtracks past the look-ahead.
+  proc allUnset(pattern: string): bool =
+    let m = search("abc", re(pattern))
+    if m.matchSpan != 0 .. 3:
+      return false
+    for i in 1 ..< m.boundaries.len:
+      if m.boundaries[i] != UnsetSpan:
+        return false
+    true
+
+  test "a few groups of many":
+    check allUnset("(z)?".repeat(30) & "a(?:(?=(b)(c)?)bx|bc)")
+
+  test "every group":
+    check allUnset("a(?:(?=(b)(c)?" & "()".repeat(30) & ")bx|bc)")
+
 suite "a (?i) string unravels as Oniguruma's fold windows":
   # Oniguruma's ``unravel_case_fold_string`` cuts a ``(?i)`` string left to
   # right into windows: three or two characters whose folds spell a
