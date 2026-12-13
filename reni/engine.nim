@@ -12,6 +12,13 @@ import types, unicode_utils, stackguard, leafgate, fold_unravel, word_edge, byte
 # Re-exported so callers can read the compiled-in budget (used by tests).
 export stackguard.MaxStackBytes
 
+const CapDirtyMax = 16
+  ## Writes [noteCapWrite] records slot by slot before ``resetForPosition``
+  ## clears the whole vector instead.  A match of a TypeScript pattern of a
+  ## hundred groups writes a few, and clearing them all after it was most of
+  ## the clears' cost; an attempt that writes more is rarer and dearer anyway.
+const CapDirtyAll = CapDirtyMax + 1 ## ``capDirtyLen`` for "clear every slot".
+
 type
   ContId = int32
     ## Index into ``MatchContext.frames`` identifying a continuation.
@@ -217,11 +224,16 @@ type
       ## true when at least one ``captureStacks[i]`` is non-empty, letting
       ## ``resetForPosition`` skip the per-group ``setLen(0)`` loop in the
       ## common case.
-    capturesDirty: bool
-      ## true when ``captures`` may hold something other than ``UnsetSpan``,
-      ## letting ``resetForPosition`` skip the clearing loop.  Set wherever a
-      ## capture span is written; a copy back from ``capSaves`` needs none,
-      ## since what was pushed there went through one of those sites.
+    capDirty: array[CapDirtyMax, int32]
+      ## The slots of ``captures`` written since the last clear, in the order
+      ## written, repeats included: the first ``capDirtyLen`` of them.
+    capDirtyLen: int
+      ## How many of ``capDirty`` are live: 0 when ``captures`` holds only
+      ## ``UnsetSpan``, letting ``resetForPosition`` skip the clear, and
+      ## ``CapDirtyAll`` when any slot may hold something else.  Every site
+      ## that writes a capture span notes its slot ([noteCapWrite]); a copy
+      ## back from ``capSaves`` or an undo needs none, since what it puts back
+      ## went through one of those sites since the clear, or is ``UnsetSpan``.
     groupDepthDirty: bool
       ## true when some ``groupRecursionDepth[i]`` may be non-zero. Only
       ## subexpression recursion ever increments one.
@@ -1484,6 +1496,16 @@ macro pushChoice(ctx: MatchContext, choice: untyped): untyped =
       if `c`.choicesLen > `c`.choicesPeak:
         `c`.choicesPeak = `c`.choicesLen
 
+template noteCapWrite(ctx: MatchContext, slot: int) =
+  ## Record that ``captures[slot]`` was written, for ``resetForPosition`` to
+  ## put back.  Past ``CapDirtyMax`` writes it stops recording and clears all.
+  let k = ctx.capDirtyLen
+  if k < CapDirtyMax:
+    ctx.capDirty[k] = int32(slot)
+    ctx.capDirtyLen = k + 1
+  else:
+    ctx.capDirtyLen = CapDirtyAll
+
 const BulkCaptureSlots = 8
   ## Past this many slots a capture vector is copied or cleared as one block
   ## (``copyMem``, ``memset``) rather than a slot at a time: below it the
@@ -1624,6 +1646,22 @@ proc restore(ctx: MatchContext, s: SavedState) {.inline.} =
   ## Roll back to ``s`` and release its slot on the side stack.
   restoreScalars(ctx, s.scalars)
   popCapturesTo(ctx, s.capOff)
+
+proc restoreUndone(ctx: MatchContext, s: SavedState) {.inline.} =
+  ## Roll back to ``s`` after a body run above it failed, and release its
+  ## slot.  A failed machine pops every choice it pushed down to its base,
+  ## and every capture it wrote left one that puts the group back, so the
+  ## captures already hold the snapshot: copying it back, a ``Span`` per
+  ## group, was most of a failed look-ahead's cost in a pattern of a hundred
+  ## groups.  Debug builds compare, as [altCheckPop] does.
+  restoreScalars(ctx, s.scalars)
+  when not defined(release):
+    ctx.checkSlot s.capOff
+    let off = int(s.capOff)
+    for i in 0 ..< ctx.captures.len:
+      doAssert ctx.capSaves[off + i] == ctx.captures[i],
+        "a failed body left a capture written"
+  releaseTo(ctx, s.capOff)
 
 proc rewind(ctx: MatchContext, s: SavedState) {.inline.} =
   ## Roll back to ``s`` but keep its slot, so it can be replayed again.
@@ -2910,6 +2948,7 @@ proc recordOpened(ctx: MatchContext, capIdx: int, opened: int32): Span {.inline.
   let slot = ctx.openedSlot(capIdx)
   result = ctx.captures[slot]
   ctx.captures[slot] = Span(a: opened, b: opened)
+  ctx.noteCapWrite(slot)
 
 proc resolveCapture(ctx: MatchContext, capIdx: int, level: int, leveled: bool): Span =
   ## Resolve a capture, optionally using recursion-level stack.
@@ -3119,7 +3158,7 @@ proc clearOnOpen(
           ucFlags: ctx.flags,
         )
       ctx.captures[capIdx] = openSpan(ctx.captures[capIdx])
-      ctx.capturesDirty = true
+      ctx.noteCapWrite(capIdx)
     result = ctx.openStamp()
 
 proc matchCapture(ctx: MatchContext, index: int, body: Node, cont: ContId): bool =
@@ -3169,7 +3208,7 @@ proc runCapture(ctx: MatchContext, contId: ContId): bool =
   let endPos = ctx.pos
   let savedCap = ctx.captures[capIdx]
   ctx.captures[capIdx] = span(startPos, endPos)
-  ctx.capturesDirty = true
+  ctx.noteCapWrite(capIdx)
   let opened = ctx.frames[contId].cOpened
   let recordsOpened = ctx.trackOpenOrder and opened != 0
   var savedOpened: Span
@@ -4285,7 +4324,7 @@ proc seqRunWriteCapture(ctx: MatchContext, start, posOff, iters: int) {.noinline
       doAssert u >= 0 and ctx.choices[u].kind == chUndoCapture and
         int(ctx.choices[u].ucCapIdx) == capIdx, "first seqRun capture undo moved"
     ctx.captures[capIdx] = ctx.choices[ctx.choicesLen - 2].ucSavedCap
-    ctx.capturesDirty = true
+    ctx.noteCapWrite(capIdx)
     return
   let a =
     if iters == 1:
@@ -4311,7 +4350,7 @@ proc seqRunWriteCapture(ctx: MatchContext, start, posOff, iters: int) {.noinline
   if ctx.choicesLen > ctx.choicesPeak:
     ctx.choicesPeak = ctx.choicesLen
   ctx.captures[capIdx] = span(a, ctx.pos)
-  ctx.capturesDirty = true
+  ctx.noteCapWrite(capIdx)
 
 proc seqRunRegion(ctx: MatchContext, node: Node): int {.noinline.} =
   ## First position at or after ``ctx.pos`` that no element of ``node``
@@ -5164,7 +5203,7 @@ proc runMachine(
           )
           mode = mCont
         else:
-          restore(ctx, saved)
+          restoreUndone(ctx, saved)
           mode = mFail
       of nkLookaround:
         # Lookarounds commit to the first answer; no choice point, no extra
@@ -5180,8 +5219,8 @@ proc runMachine(
             let stackSnap = saveStackLens(ctx)
             # With no choice below, in the attempt's own machine, nothing can
             # backtrack past here: a failure fails the attempt, whose captures
-            # the next ``resetForPosition`` clears (every write set
-            # ``capturesDirty``).  So the captures need neither a snapshot on
+            # the next ``resetForPosition`` clears (every write noted its
+            # slot).  So the captures need neither a snapshot on
             # the way in nor a rollback on the way out, and in a pattern that
             # is one look-ahead over a hundred groups (TypeScript's
             # function-call test) those two were a copy and a compare of every
@@ -5214,7 +5253,7 @@ proc runMachine(
               if bare:
                 restoreScalars(ctx, saved.scalars)
               else:
-                restore(ctx, saved)
+                restoreUndone(ctx, saved)
               restoreStackLens(ctx, stackSnap)
               mode = mFail
         of lkNegAhead:
@@ -5227,7 +5266,10 @@ proc runMachine(
             let saved = save(ctx)
             ctx.enterLookaroundBody(NoLookLimit) # as ``lkAhead``
             let bodyMatch = matchDiscardedBody(ctx, node.lookBody, TrueCont)
-            restore(ctx, saved)
+            if bodyMatch:
+              restore(ctx, saved)
+            else:
+              restoreUndone(ctx, saved)
             restoreStackLens(ctx, stackSnap)
             mode = if bodyMatch: mFail else: mCont
         of lkBehind:
@@ -5283,7 +5325,7 @@ proc runMachine(
                 restoreStackLens(ctx, stackSnap)
                 mode = mCont
               else:
-                restore(ctx, saved)
+                restoreUndone(ctx, saved)
                 restoreStackLens(ctx, stackSnap)
                 mode = mFail
         of lkNegBehind:
@@ -5551,7 +5593,7 @@ proc runMachine(
         let parent = ctx.frames[cont].parent
         let savedCap = ctx.captures[capIdx]
         ctx.captures[capIdx] = span(startPos, ctx.pos)
-        ctx.capturesDirty = true
+        ctx.noteCapWrite(capIdx)
         var savedStackEntry = UnsetSpan
         # ``-1`` is the established "no history entry" marker, so recording it
         # in the choice point is what makes ``chUndoCapture`` skip the restore
@@ -6626,7 +6668,7 @@ proc newMatchContext*(maxCapCount: int = 0): MatchContext =
   if maxCapCount > 0:
     result.captures = newSeq[Span](maxCapCount + 1)
     # ``newSeq`` zero-fills, and ``Span(0, 0)`` is not ``UnsetSpan``.
-    result.capturesDirty = true
+    result.capDirtyLen = CapDirtyAll
     result.groupRecursionDepth = newSeq[int](maxCapCount)
     result.captureStacks = newSeq[seq[Span]](maxCapCount)
 
@@ -6802,7 +6844,7 @@ proc resetForRegex(
   if ctx.captures.len != ctx.capturesLen:
     ctx.captures.setLen(ctx.capturesLen)
     # ``setLen`` zero-fills new entries, and ``Span(0, 0)`` is not ``UnsetSpan``.
-    ctx.capturesDirty = true
+    ctx.capDirtyLen = CapDirtyAll
 
 const StepBudgetBlocks = 16
   ## A search earns ``1 / StepBudgetBlocks`` of its step limit, rounded down
@@ -6895,22 +6937,35 @@ proc resetForPosition(ctx: MatchContext, startPos: int, searchStart: int) =
   # ``stackLensSaves``, and the loops are waste when nothing was written.
   if ctx.stackLensSaves.len > 0:
     ctx.stackLensSaves.setLen(0)
-  if ctx.capturesDirty:
+  let dirty = ctx.capDirtyLen
+  if dirty != 0:
+    # The slots written, when few enough were to be recorded and fewer than
+    # the vector holds.  After a match of a hundred groups, clearing the
+    # whole vector was 42 MB of stores per TypeScript scan of one file.
+    if dirty <= CapDirtyMax and dirty < ctx.captures.len:
+      # Each slot was written under the current length: a resize records
+      # ``CapDirtyAll``.
+      let caps = cast[ptr UncheckedArray[Span]](addr ctx.captures[0])
+      for k in 0 ..< dirty:
+        caps[ctx.capDirty[k]] = UnsetSpan
     # ``UnsetSpan`` is all ones, so a long vector is cleared with one
     # ``memset``.  The loop stores a group at a time behind a bounds check,
     # about seven instructions a group, and after an attempt over a hundred
     # groups that wrote one it was a tenth of the attempt; a short vector
     # keeps it, cheaper than the call.
-    static:
-      doAssert UnsetSpan.a == -1 and UnsetSpan.b == -1 and
-        sizeof(Span) == 2 * sizeof(int)
-    if ctx.captures.len > BulkCaptureSlots:
+    elif ctx.captures.len > BulkCaptureSlots:
+      static:
+        doAssert UnsetSpan.a == -1 and UnsetSpan.b == -1 and
+          sizeof(Span) == 2 * sizeof(int)
       discard
         cMemset(addr ctx.captures[0], 0xFF, csize_t(ctx.captures.len * sizeof(Span)))
     else:
       for i in 0 ..< ctx.captures.len:
         ctx.captures[i] = UnsetSpan
-    ctx.capturesDirty = false
+    ctx.capDirtyLen = 0
+  when not defined(release):
+    for i in 0 ..< ctx.captures.len:
+      doAssert ctx.captures[i] == UnsetSpan, "a capture write was not recorded"
   if ctx.groupDepthDirty:
     for i in 0 ..< ctx.groupRecursionDepth.len:
       ctx.groupRecursionDepth[i] = 0
@@ -6957,8 +7012,8 @@ proc writeFoundCopy(m: var Match, captures: seq[Span], n, startChar: int) {.inli
 proc writeFoundAttempt(ctx: MatchContext, m: var Match, startPos: int) {.inline.} =
   ## Fill ``m`` with what the attempt at ``startPos`` matched: its groups
   ## out of ``ctx.captures``, its span from ``ctx.pos`` and ``keepStart``.
-  ## The span goes into ``m`` alone: written into ``captures[0]`` it set
-  ## ``capturesDirty``, and the next attempt cleared the whole vector.
+  ## The span goes into ``m`` alone: written into ``captures[0]`` it would
+  ## leave a slot for the next attempt to clear.
   ## Every found path goes through here, so after a search or a match
   ## ``captures[0]`` never holds the match: read it from ``m``.
   when not defined(release):
