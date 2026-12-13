@@ -1484,6 +1484,15 @@ macro pushChoice(ctx: MatchContext, choice: untyped): untyped =
       if `c`.choicesLen > `c`.choicesPeak:
         `c`.choicesPeak = `c`.choicesLen
 
+const BulkCaptureSlots = 8
+  ## Past this many slots a capture vector is copied or cleared as one block
+  ## (``copyMem``, ``memset``) rather than a slot at a time: below it the
+  ## call costs more than the loop.
+
+proc cMemset(
+  p: pointer, c: cint, n: csize_t
+): pointer {.importc: "memset", header: "<string.h>".}
+
 template copyCaptures(dst, src, n: untyped) =
   ## ``Span`` is a plain two-int value, so a snapshot moves in one block.
   ## A template so the ``addr`` operands are only taken when ``n > 0``.
@@ -1597,7 +1606,9 @@ proc restoreScalarsKeepingStart(ctx: MatchContext, s: ScalarState) {.inline.} =
   ## lookaround the way it keeps the captures: the assertion is zero-width, yet
   ## the match start it moved survives.  The caller's rollback still carries the
   ## old ``keepStart``, so backtracking past the lookaround undoes this along
-  ## with the captures.  A ``lookBodyPure`` body pushes no rollback and never
+  ## with the captures.  A bare ``lkAhead`` (call depth 1, no choice below it)
+  ## leaves no rollback at all and calls this directly: nothing can backtrack
+  ## past it, and a failure fails the attempt.  A ``lookBodyPure`` body pushes no rollback and never
   ## comes here: the look-arounds roll it back with ``restoreScalars``, and the
   ## conditional passes ``keepKeptStart = false`` to [keepLookCaptures].  That
   ## is safe only because ``markQuantBodyPure`` calls ``akKeep`` impure.
@@ -5167,7 +5178,20 @@ proc runMachine(
             mode = if pureLookaheadMatches(ctx, node.lookBody): mCont else: mFail
           else:
             let stackSnap = saveStackLens(ctx)
-            let saved = save(ctx)
+            # With no choice below, in the attempt's own machine, nothing can
+            # backtrack past here: a failure fails the attempt, whose captures
+            # the next ``resetForPosition`` clears (every write set
+            # ``capturesDirty``).  So the captures need neither a snapshot on
+            # the way in nor a rollback on the way out, and in a pattern that
+            # is one look-ahead over a hundred groups (TypeScript's
+            # function-call test) those two were a copy and a compare of every
+            # group per attempt.
+            let bare = ctx.callDepth == 1 and ctx.choicesLen == 0
+            let saved =
+              if bare:
+                SavedState(scalars: saveScalars(ctx), capOff: NoCapOff)
+              else:
+                save(ctx)
             # A look-ahead reads forward, outside the enclosing body's span, so
             # a running look-behind window does not bound it. ``saved`` carries
             # the window back on both exits.
@@ -5176,14 +5200,21 @@ proc runMachine(
               # Keep the captures the lookahead body made, and the absent
               # range it moved (see the ``abRange`` arm).  The rollback
               # ``keepLookCaptures`` leaves restores the range with the
-              # other scalars.
+              # other scalars.  A bare look-ahead leaves none: nothing can
+              # backtrack past it to need one.
               let bodyEnd = ctx.absentEnd
-              keepLookCaptures(ctx, node, saved)
+              if bare:
+                restoreScalarsKeepingStart(ctx, saved.scalars)
+              else:
+                keepLookCaptures(ctx, node, saved)
               ctx.absentEnd = bodyEnd
               restoreStackLens(ctx, stackSnap)
               mode = mCont
             else:
-              restore(ctx, saved)
+              if bare:
+                restoreScalars(ctx, saved.scalars)
+              else:
+                restore(ctx, saved)
               restoreStackLens(ctx, stackSnap)
               mode = mFail
         of lkNegAhead:
@@ -6865,8 +6896,20 @@ proc resetForPosition(ctx: MatchContext, startPos: int, searchStart: int) =
   if ctx.stackLensSaves.len > 0:
     ctx.stackLensSaves.setLen(0)
   if ctx.capturesDirty:
-    for i in 0 ..< ctx.captures.len:
-      ctx.captures[i] = UnsetSpan
+    # ``UnsetSpan`` is all ones, so a long vector is cleared with one
+    # ``memset``.  The loop stores a group at a time behind a bounds check,
+    # about seven instructions a group, and after an attempt over a hundred
+    # groups that wrote one it was a tenth of the attempt; a short vector
+    # keeps it, cheaper than the call.
+    static:
+      doAssert UnsetSpan.a == -1 and UnsetSpan.b == -1 and
+        sizeof(Span) == 2 * sizeof(int)
+    if ctx.captures.len > BulkCaptureSlots:
+      discard
+        cMemset(addr ctx.captures[0], 0xFF, csize_t(ctx.captures.len * sizeof(Span)))
+    else:
+      for i in 0 ..< ctx.captures.len:
+        ctx.captures[i] = UnsetSpan
     ctx.capturesDirty = false
   if ctx.groupDepthDirty:
     for i in 0 ..< ctx.groupRecursionDepth.len:
@@ -6900,8 +6943,16 @@ proc writeFoundCopy(m: var Match, captures: seq[Span], n, startChar: int) {.inli
   # which over a scan's matches it mostly does.
   if m.boundaries.len != n:
     m.boundaries.setLen(n)
-  for i in 0 ..< n:
-    m.boundaries[i] = captures[i]
+  # Many groups move in one block: a group at a time, behind two bounds
+  # checks, was a third of ``searchImplInto`` over a scan of matches with a
+  # hundred groups.  A few stay in the loop, which beats a call to
+  # ``memcpy`` for the one slot of a pattern without groups.
+  if n > BulkCaptureSlots:
+    doAssert n <= captures.len, "writeFoundCopy: more slots than captures"
+    copyCaptures(m.boundaries[0], captures[0], n)
+  else:
+    for i in 0 ..< n:
+      m.boundaries[i] = captures[i]
 
 proc writeFoundAttempt(ctx: MatchContext, m: var Match, startPos: int) {.inline.} =
   ## Fill ``m`` with what the attempt at ``startPos`` matched: its groups

@@ -366,3 +366,41 @@ suite "a kept look-ahead undoes the groups it wrote":
 
   test "every group":
     check allUnset("a(?:(?=(b)(c)?" & "()".repeat(30) & ")bx|bc)")
+
+suite "a look-ahead with nothing below it keeps no rollback":
+  # A positive look-ahead met with no choice below it, in the attempt's own
+  # machine, takes no capture snapshot: a failure past it fails the attempt,
+  # and the next attempt starts from cleared groups.  Answers are libonig's.
+
+  test "a failed attempt leaves nothing for the next":
+    # At 0 the body sets both groups and ``\w\s`` fails; at 2 group 2 does
+    # not take part, and must not read as the ``1`` the first attempt left.
+    let m = search("a1b ", re("(?=(\\w)(\\d)?)\\w\\s"))
+    check m.matchSpan == 2 .. 4
+    check m.boundaries[1] == 2 .. 3
+    check m.boundaries[2] == UnsetSpan
+
+  test "past the look-ahead the groups read as it left them":
+    let m = search("ab", re("(?=(a)(b))\\1\\2"))
+    check m.matchSpan == 0 .. 2
+    check m.boundaries[1] == 0 .. 1
+    check m.boundaries[2] == 1 .. 2
+
+  test "a whole pattern of one look-ahead over many groups":
+    let pattern = "(?=" & "(x)?".repeat(20) & "(a)(b)?)"
+    # The failed attempt at 0 writes group 1, so the attempt that matches
+    # starts from the many-slot clear in ``resetForPosition``.
+    let m = search("xzax ab", re(pattern))
+    check m.matchSpan == 2 .. 2
+    check m.boundaries[21] == 2 .. 3
+    check m.boundaries[22] == UnsetSpan
+    for i in 1 .. 20:
+      check m.boundaries[i] == UnsetSpan
+
+  test "a look-ahead below a choice still rolls back":
+    # The alternation's second branch must not see the groups the
+    # look-ahead in the first one wrote.
+    let m = search("ab", re("(?:(?=(a)(b))ax|ab)"))
+    check m.matchSpan == 0 .. 2
+    check m.boundaries[1] == UnsetSpan
+    check m.boundaries[2] == UnsetSpan
