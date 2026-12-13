@@ -2754,13 +2754,51 @@ proc altBranchPossible(node: Node, i: int, b: uint8, hasByte: bool): bool {.inli
   else:
     true
 
-proc nextAltBranch(node: Node, start: int, b: uint8, hasByte: bool): int {.inline.} =
+proc maskedAltBranch(
+    ctx: MatchContext, mask: AltMask, start: int, b: uint8, hasByte: bool
+): int {.noinline.} =
+  ## [nextAltBranch] for an alternation with an [AltMask], out of line:
+  ## inlined at its two call sites, the walk made ``runMachine`` run 4.7%
+  ## more instructions on a five-branch alternation that has no mask
+  ## (rebar ``sherlock-casei-en``, 2026-12-13).
+  # One row of bits per byte: mask off the branches before ``start`` and
+  # take the lowest bit left, a word at a time.
+  let words = mask.words
+  var w = start shr 6
+  if w >= words:
+    return -1
+  let row = (if hasByte: int(b) else: 256) * words
+  if mask.second.len != 0 and b < 0x80'u8 and hasByte and ctx.pos + 1 < ctx.subjectEnd:
+    # The byte after an ASCII one rules out more ([AltMask.second]).
+    let row2 = int(uint8(ctx.subject[ctx.pos + 1])) * words
+    var bits =
+      mask.bits[row + w] and mask.second[row2 + w] and (not 0'u64 shl (start and 63))
+    while bits == 0:
+      inc w
+      if w >= words:
+        return -1
+      bits = mask.bits[row + w] and mask.second[row2 + w]
+    return w * 64 + countTrailingZeroBits(bits)
+  var bits = mask.bits[row + w] and (not 0'u64 shl (start and 63))
+  while bits == 0:
+    inc w
+    if w >= words:
+      return -1
+    bits = mask.bits[row + w]
+  return w * 64 + countTrailingZeroBits(bits)
+
+proc nextAltBranch(
+    ctx: MatchContext, node: Node, start: int, b: uint8, hasByte: bool
+): int {.inline.} =
   ## First alternative at or after ``start`` that ``altBranchPossible``
   ## admits, or -1.  Callers hold the next *untried* index and run this again
   ## when they backtrack, instead of storing its answer at the push.  The
   ## answer is the same either way -- backtracking undoes every change to
   ## ``subjectEnd`` made after the push, ``(?~|)``'s included -- so the second
   ## run is put off until a backtrack needs it.
+  let mask {.cursor.} = node.altMask
+  if mask != nil:
+    return maskedAltBranch(ctx, mask, start, b, hasByte)
   var i = start
   while i < node.alternatives.len:
     if altBranchPossible(node, i, b, hasByte):
@@ -4884,7 +4922,7 @@ proc runMachine(
               ctx.subject[ctx.pos].uint8
             else:
               0'u8
-          let first = nextAltBranch(node, 0, b, hasByte)
+          let first = nextAltBranch(ctx, node, 0, b, hasByte)
           if first < 0:
             # Every branch was passed over, so the alternation cannot match
             # here at all -- the whole point of carrying the hints.
@@ -5764,7 +5802,7 @@ proc runMachine(
             ctx.subject[ctx.pos].uint8
           else:
             0'u8
-        let nxt = nextAltBranch(altNode, int(ctx.choices[top].aIdx), b, hasByte)
+        let nxt = nextAltBranch(ctx, altNode, int(ctx.choices[top].aIdx), b, hasByte)
         if nxt < 0:
           # No untried branch can start here: drop the choice and keep
           # failing, as ``chAlt`` does when its index runs out.

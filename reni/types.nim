@@ -424,6 +424,13 @@ type
         ## widens a hint or gives up, so the entry stays a superset whatever
         ## flags are live at match time.  Empty means "no hints" and every
         ## alternative is tried.
+      altMask*: AltMask
+        ## Set beside ``altFirst`` when the alternation has
+        ## [AltMaskMinBranches] branches or more and no ``altTrie``: the same
+        ## hints, one bit per branch per byte, so the next admitted branch is
+        ## a mask and a count of trailing zeros rather than a test of every
+        ## hint between.  Dropped, with the hints, where neither its rows nor
+        ## its second-byte rows tell a branch from another.
       altTrie*: AltTrie
         ## Set when every branch is a plain literal and the pattern never
         ## switches ``rfIgnoreCase`` on partway through: the matcher then
@@ -715,6 +722,20 @@ type
         ## [hasLiteralPrefix] reads the repeat Oniguruma keeps while the
         ## matcher and the search hints read the whole string.  0 otherwise.
         ## In the padding after the flags above.
+
+  AltMask* = ref object
+    ## ``altFirst`` turned around: row ``b`` holds bit ``i`` when alternative
+    ## ``i`` may start on byte ``b`` ([altBranchPossible]); row 256 is the
+    ## subject's end, where only a branch with no byte hint may start.  Each
+    ## row is ``words`` words, row-major in ``bits``.
+    words*: int
+    bits*: seq[uint64]
+    second*: seq[uint64]
+      ## Rows for the byte after the first, laid out as ``bits`` (256 rows,
+      ## no end row): bit ``i`` when alternative ``i``'s matches whose first
+      ## byte is ASCII may have this byte next.  Read only after an ASCII
+      ## byte with a byte left after it.  Empty where it would pass over no
+      ## branch.
 
   AltTrieEdge* = object
     ## One labelled step of an [AltTrie]. The edges leaving a state are
