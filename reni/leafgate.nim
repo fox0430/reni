@@ -520,6 +520,36 @@ const ConcatAnswerAnchors = {
   ## The anchors ``concatAnswer`` admits: tests of the position alone, which
   ## write nothing (not ``\K``) and read no grapheme mode.
 
+proc concatItem(child: Node, cap: var int, wraps: var int): Node =
+  ## The item [concatAnswer] runs for ``child`` of a sequence: ``child`` past
+  ## the groups the matcher steps straight into (``groupBodyKeepsFlags``)
+  ## and at most one capture, or nil where a wrapper is not one of those.
+  ## ``cap`` is the capture's slot (1-based), or -1; ``wraps`` counts the
+  ## wrappers, one step each, as the machine charges on entering them.  A
+  ## capture a call can run is refused: a call level opens with it.
+  cap = -1
+  wraps = 0
+  result = child
+  while result != nil:
+    case result.kind
+    of nkGroup:
+      if not result.groupBodyKeepsFlags:
+        return nil
+      result = result.groupBody
+    of nkCapture:
+      if cap >= 0 or not result.captureBodyKeepsFlags or result.captureCalled:
+        return nil
+      cap = result.captureIndex + 1
+      result = result.captureBody
+    of nkNamedCapture:
+      if cap >= 0 or not result.namedCaptureBodyKeepsFlags or result.namedCaptureCalled:
+        return nil
+      cap = result.namedCaptureIndex + 1
+      result = result.namedCaptureBody
+    else:
+      return
+    inc wraps
+
 proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
   ## Raise ``Node.concatAnswer`` on ``ast`` when it is a sequence every item
   ## of which the matcher answers in place, under ``flags``: an anchor of
@@ -533,13 +563,24 @@ proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
   ## longest run nothing after it can refuse.  Not ``\B`` or
   ## ``\<``, which fail at the end of every run of word characters and give
   ## back what the machine would not (``\w+\B`` 1.8x main).
+  ##
+  ## A leaf or a repeat may sit inside groups and one capture
+  ## ([concatItem]), which ``concatAnswer`` writes the span of; anchors and
+  ## look-aheads may not.  No item can refer back or call, so nothing reads
+  ## a capture before the match ends (``Regex.opensUnset``, close records).
   if ast == nil or ast.kind != nkConcat or ast.children.len < 2:
     return
   const Leaves = {nkString, nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}
   let folds = foldsCase(flags)
   var afterChoice = false
+  var wrapped = false
   let last {.cursor.} = ast.children[^1]
-  for child in ast.children.view:
+  for outer in ast.children.view:
+    var cap, wraps: int
+    let child {.cursor.} = concatItem(outer, cap, wraps)
+    if child == nil or wraps > 0 and child.kind notin Leaves + {nkQuantifier}:
+      return
+    wrapped = wrapped or wraps > 0
     case child.kind
     of nkAnchor:
       if child.anchor notin ConcatAnswerAnchors or
@@ -561,7 +602,7 @@ proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
         # greedy one's when it ends the pattern, since nothing after it can
         # refuse that run.  The choice before it answers its failure.
         if child.quantKind == qkPossessive or
-            child.quantKind == qkGreedy and child == last:
+            child.quantKind == qkGreedy and outer == last:
           continue
         return
       case child.quantKind
@@ -577,3 +618,4 @@ proc markConcatAnswer*(ast: Node, flags: RegexFlags) =
     else:
       return
   ast.concatAnswer = true
+  ast.concatWrapped = wrapped

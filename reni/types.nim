@@ -408,12 +408,18 @@ type
         ## Raised by ``markConcatAnswer`` on a whole pattern the matcher
         ## answers item by item without the machine: anchors, leaf
         ## look-aheads, single-way leaves and greedy, possessive or lazy
-        ## repeats of them.  At most one repeat leaves a choice, greedy or
+        ## repeats of them, a leaf or repeat possibly inside groups and one
+        ## capture (``concatWrapped``).  At most one repeat leaves a choice, greedy or
         ## lazy, and only single-way leaves, anchors (not ``\B`` or ``\<``),
         ## possessive repeats and a greedy repeat that ends the pattern
         ## (``.*=.*``) come after it; ``concatAnswer`` gives back or takes
         ## one more itself, never handing over to the machine.  Derived
         ## under ``Regex.flags``, which every attempt starts from.
+      concatWrapped*: bool
+        ## Raised with ``concatAnswer`` when an item sits inside groups or a
+        ## capture (``leafgate.concatItem``): the matcher then runs the form
+        ## that steps through them and writes spans; the other form reads no
+        ## wrapper at all.
     of nkAlternation:
       alternatives*: seq[Node]
       altFirst*: seq[FirstCharInfo]
