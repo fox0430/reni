@@ -4402,7 +4402,7 @@ suite "a whole pattern that is a sequence the matcher answers in place":
   # choice gives back or takes one more in place, without the machine.
   # ``concatAnswer`` and the machine are run here from every start, and
   # must agree on the answer, the end, the steps charged, the lead-run end,
-  # and where a step limit raises.
+  # the captured spans, and where a step limit raises.
   proc compare(
       pattern: string,
       flags: set[RegexFlag],
@@ -4419,7 +4419,7 @@ suite "a whole pattern that is a sequence the matcher answers in place":
       return false
     let ctx = newMatchContext(r.captureCount)
     for start in 0 .. subject.len:
-      var answers: array[2, (bool, int, int, int, bool)]
+      var answers: array[2, (bool, int, int, int, bool, seq[Span])]
       for side in 0 .. 1:
         resetForRegex(ctx, subject, addr r, stepLimit, DefaultMaxRecursionDepth)
         resetForPosition(ctx, start, start)
@@ -4429,18 +4429,30 @@ suite "a whole pattern that is a sequence the matcher answers in place":
         try:
           found =
             if side == 0:
-              concatAnswer(ctx, node)
+              # ``matchNode``'s choice of form.
+              if node.concatWrapped:
+                concatAnswerWrapped(ctx, node)
+              else:
+                concatAnswer(ctx, node)
             else:
               matchWithCont(ctx, node, TrueCont)
         except RegexLimitError:
           raised = true
         answers[side] =
           if raised:
-            (false, -1, ctx.steps, -1, true)
+            (false, -1, ctx.steps, -1, true, newSeq[Span]())
           else:
             # ``pos`` after a failure is the machine's leftover, which no
-            # caller reads: every attempt starts by setting it.
-            (found, (if found: ctx.pos else: -1), ctx.steps, ctx.leadRunEnd, false)
+            # caller reads: every attempt starts by setting it, and so are the
+            # spans, which the next attempt's reset clears.
+            (
+              found,
+              (if found: ctx.pos else: -1),
+              ctx.steps,
+              ctx.leadRunEnd,
+              false,
+              (if found: ctx.captures[1 .. r.captureCount] else: newSeq[Span]()),
+            )
       if answers[0] != answers[1]:
         inc bad
         echo pattern,
@@ -4528,6 +4540,26 @@ suite "a whole pattern that is a sequence the matcher answers in place":
       ("\\w+(?<=a)", {}, false),
       ("\\w{2}\\w", {}, true),
       ("\\w+?\\s", {}, true),
+      # Items in groups and one capture: the machine charges a step a
+      # wrapper, and the spans are compared.
+      ("([a-z]+)=(\\d+)", {}, true),
+      ("(?:[a-z]+)=(?:\\d+)", {}, true),
+      ("\\A([A-Z0-9]+);([^;]+);([0-9]*);(\\w*)\\z", {}, true),
+      ("(\\w+)(\\d)", {}, true), # the choice captured, handing back
+      ("(\\w+)(?:\\d)(5)", {}, true),
+      ("\"(.*)\"(x?)", {}, true),
+      ("\"(.*)\"x", {}, true),
+      ("\"(.*?)\"(\\w)", {}, true), # a lazy choice captured
+      ("(\".*\")x", {}, false), # a capture around a sequence
+      ("(x)(.*)", {}, true), # a greedy repeat ending the pattern
+      ("(?<k>\\w+)=(?<v>\\w*)", {}, true),
+      ("(?:(\\w+))=", {}, true),
+      ("((\\w+))=", {}, false), # two captures on one item
+      ("(\\b)\\w+", {}, false), # an anchor in a capture
+      ("(?i:\\w+)=", {}, false), # a group that switches flags
+      ("(\\w+)\\1", {}, false),
+      ("(\\w+)=\\g<1>", {}, false),
+      ("(a|b)c", {}, false),
     ]
     const subjects = [
       "", "proc procs xproc", "foo(bar) x", "abc def\nghi", "a\nb",
@@ -4539,6 +4571,7 @@ suite "a whole pattern that is a sequence the matcher answers in place":
       "x5 15 555 \xE4\xB8\xAD5", "\"\xE0\"x\"\x80\"",
       "x=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "a=b=c\nd=\n=e", "=\xC3\xA9=\x80",
       "ab12 ab 1 a=12x a=1x 12345 ab5\xC3\xA9",
+      "0041;LATIN A;Lu;0;;N;x\n00E9;\xC3\xA9;Ll;;12;\n;;;",
     ]
     var bad = 0
     for (p, flags, takes) in cases:
@@ -4551,6 +4584,48 @@ suite "a whole pattern that is a sequence the matcher answers in place":
         echo p, " ", flags, ": takes the fast path: ", took
       check took == takes
     check bad == 0
+
+  test "the next attempt's reset clears every span the wrapped form wrote":
+    # The comparison above resets the context before each side, and a
+    # match by the machine writes every slot, so neither notices a span
+    # ``concatAnswerWrapped`` writes without ``noteCapWrite``: the next
+    # attempt on the same context would report it.  Here one context runs
+    # every start in turn, and each reset must leave every slot unset.
+    privateAccess(MatchContext)
+    const patterns = [
+      "([a-z]+)=(\\d+)", "(\\w+)(\\d)", "\"(.*?)\"(\\w)", "(?<k>\\w+)=(?<v>\\w*)",
+      "(?:(\\w+))=", "(x)(.*)",
+    ]
+    const subjects =
+      ["ab=12 ab= =1", "abc123 x5", "\"a\"b \"c\" \"", "k=v k= =v", "abc=", "xyz x"]
+    var written = 0
+    for p in patterns:
+      var r = re(p)
+      let node = r.ast
+      check node.kind == nkConcat and node.concatAnswer and node.concatWrapped
+      let ctx = newMatchContext(r.captureCount)
+      for s in subjects:
+        resetForRegex(ctx, s, addr r, DefaultStepLimit, DefaultMaxRecursionDepth)
+        for start in 0 .. s.len:
+          resetForPosition(ctx, start, start)
+          for i in 0 ..< ctx.captures.len:
+            if ctx.captures[i] != UnsetSpan:
+              echo p,
+                " on ",
+                s.escape,
+                " from ",
+                start,
+                ": slot ",
+                i,
+                " left ",
+                ctx.captures[i]
+            check ctx.captures[i] == UnsetSpan
+          discard concatAnswerWrapped(ctx, node)
+          for i in 1 .. r.captureCount:
+            if ctx.captures[i] != UnsetSpan:
+              inc written
+    # Pins that attempts left spans for the resets to clear.
+    check written > 0
 
   test "a give-back reads the ends the run read":
     # ``concatRepEnds`` reads a greedy run's ends again three ways: an

@@ -4178,6 +4178,7 @@ proc matchNodeRecursive(ctx: MatchContext, node: Node, cont: ContId): bool =
 
 proc soleRunAnswer(ctx: MatchContext, node: Node): bool {.noinline, gcsafe.}
 proc concatAnswer(ctx: MatchContext, node: Node): bool {.noinline, gcsafe.}
+proc concatAnswerWrapped(ctx: MatchContext, node: Node): bool {.noinline, gcsafe.}
 
 proc matchNode(ctx: MatchContext, node: Node): bool {.inline.} =
   # A whole pattern that is one greedy repeat of a single-way leaf is answered
@@ -4188,6 +4189,8 @@ proc matchNode(ctx: MatchContext, node: Node): bool {.inline.} =
       ctx.isSingleWayLeaf(node.quantBody):
     return soleRunAnswer(ctx, node)
   if node.kind == nkConcat and node.concatAnswer:
+    if node.concatWrapped:
+      return concatAnswerWrapped(ctx, node)
     return concatAnswer(ctx, node)
   matchWithCont(ctx, node, TrueCont)
 
@@ -6564,7 +6567,7 @@ proc concatRepEnds(
   ctx.pos = saved
   off
 
-proc concatAnswer(ctx: MatchContext, node: Node): bool =
+template concatAnswerIn(ctx: MatchContext, node: Node, wrapped: static bool): bool =
   ## ``matchWithCont`` under ``TrueCont`` for a sequence ``markConcatAnswer``
   ## raised ``concatAnswer`` on, item by item as the machine runs it, with
   ## the same steps: one for the sequence, then each item's.  Every item
@@ -6574,7 +6577,11 @@ proc concatAnswer(ctx: MatchContext, node: Node): bool =
   ## runs the items after it again.  A greedy run that went past one byte a
   ## repetition stored no ends to hand back, so they are read again
   ## ([concatRepEnds]) the first time one is needed.
-  # Out of line, as [soleRunAnswer].
+  ##
+  ## An item inside groups and a capture ([concatItem]) is charged a step a
+  ## wrapper, as the machine enters each, and its span is written once the
+  ## item answers; the choice's again after each give-back or extra
+  ## repetition.  Nothing reads it before the match ends, so no undo.
   let startPos = ctx.pos
   inc ctx.steps
   if ctx.steps > ctx.stepLimit:
@@ -6584,9 +6591,58 @@ proc concatAnswer(ctx: MatchContext, node: Node): bool =
   var repStart, repCount = 0 ## Where its repetitions began, and how many.
   var choiceEnd = 0 ## Where the choice's repetitions end.
   var ends = -1 ## Where [concatRepEnds] put a greedy choice's ends, once read.
+  when wrapped:
+    var choiceCap = -1 ## The capture slot around the choice, or -1.
+    var choiceItem {.cursor.}: Node = nil ## The choice's repeat, past its wrappers.
+  template capWrite(slot, first, last: int) =
+    # A set slot was noted when it was written since the attempt's clear
+    # (``capDirtyLen``), so only an unset one is noted: a choice handing
+    # back many times does not run the list past ``CapDirtyMax``.
+    when not defined(release):
+      assert not ctx.trackCloses and not ctx.regex[].opensUnset(slot)
+    if ctx.captures[slot].a < 0:
+      ctx.noteCapWrite(slot)
+    ctx.captures[slot] = span(first, last)
+
   var i = 0
   while i < n:
-    let child {.cursor.} = node.children[i]
+    when wrapped:
+      var child {.cursor.} = node.children[i]
+      var cap = -1
+      when not defined(release):
+        var wraps = 0
+      # The wrappers [concatItem] let through, read here without its checks
+      # (``markConcatAnswer`` ran them) and without a ``ref`` to hand back.
+      while true:
+        case child.kind
+        of nkGroup:
+          child = child.groupBody
+        of nkCapture:
+          when not defined(release):
+            assert cap < 0
+          cap = child.captureIndex + 1
+          child = child.captureBody
+        of nkNamedCapture:
+          when not defined(release):
+            assert cap < 0
+          cap = child.namedCaptureIndex + 1
+          child = child.namedCaptureBody
+        else:
+          break
+        when not defined(release):
+          inc wraps
+        inc ctx.steps
+        if ctx.steps > ctx.stepLimit:
+          raise newException(RegexLimitError, "match step limit exceeded")
+      when not defined(release):
+        # The items ``markConcatAnswer`` admits inside a wrapper: a kind
+        # [concatItem] learns to step through must be added above too.
+        assert wraps == 0 or
+          child.kind in
+          {nkString, nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType, nkQuantifier}
+      let itemStart = ctx.pos
+    else:
+      let child {.cursor.} = node.children[i]
     var ok: bool
     case child.kind
     of nkAnchor:
@@ -6644,15 +6700,21 @@ proc concatAnswer(ctx: MatchContext, node: Node): bool =
     else:
       ok = leafAnswer(ctx, child)
     if ok:
+      when wrapped:
+        if cap >= 0:
+          capWrite(cap, itemStart, ctx.pos)
       if i == choice:
         choiceEnd = ctx.pos
+        when wrapped:
+          choiceCap = cap
+          choiceItem = child
       inc i
       continue
     if choice < 0:
       ctx.pos = startPos
       return false
     # Back into the choice, then the items after it again.
-    let rep {.cursor.} = node.children[choice]
+    let rep {.cursor.} = (when wrapped: choiceItem else: node.children[choice])
     if rep.quantKind == qkLazy:
       # ``lazyScanResume``: one more repetition, then on to the next leaf.
       ctx.pos = choiceEnd
@@ -6698,8 +6760,21 @@ proc concatAnswer(ctx: MatchContext, node: Node): bool =
         ctx.pos = endOf(back)
       repCount = back
     choiceEnd = ctx.pos
+    when wrapped:
+      if choiceCap >= 0:
+        capWrite(choiceCap, repStart, ctx.pos)
     i = choice + 1
   true
+
+proc concatAnswerWrapped(ctx: MatchContext, node: Node): bool =
+  ## [concatAnswerIn] for a sequence with an item in a wrapper
+  ## (``Node.concatWrapped``).  Out of line, as [soleRunAnswer].
+  concatAnswerIn(ctx, node, true)
+
+proc concatAnswer(ctx: MatchContext, node: Node): bool =
+  ## [concatAnswerIn] for a sequence with no wrapper, which reads none.  Out
+  ## of line, as [soleRunAnswer].
+  concatAnswerIn(ctx, node, false)
 
 proc matchWithCont(ctx: MatchContext, node: Node, cont: ContId): bool =
   ## Match ``node``, then run ``cont``. Leaves answer here so possessive,
