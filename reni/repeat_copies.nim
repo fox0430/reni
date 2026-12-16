@@ -90,7 +90,7 @@ proc bare(node: Node): Node =
     else:
       break
 
-proc surelyConsumes(node: Node): bool =
+proc surelyConsumes*(node: Node): bool =
   ## Whether every match of ``node`` consumes a character: Oniguruma's
   ## ``node_min_byte_len`` is then above 0, so a repeat over it has no empty
   ## check to compile.  False where unsure, which costs the bound the check's

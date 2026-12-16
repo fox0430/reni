@@ -2152,6 +2152,7 @@ suite "a lead chain that reads the whole match":
     # Within one search they keep step, as the answer ends it.
     ctx.leadLeafTried = 0
     ctx.leadLeafSkips = 0
+    ctx.leadLeafSpared = 0
     ctx.leadLeafOff = false
     var m: Match
     try:

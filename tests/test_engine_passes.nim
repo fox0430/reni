@@ -2137,6 +2137,304 @@ suite "leading look-behind scan":
     check all(".\xE0\xE0a", "(?<=\\.)\\w+").len == 1
     check all("a\xC3.b", "(?<=\\.)\\w+") == @["b"]
 
+suite "byte before a start":
+  # [leadPrevOf] only removes candidate starts, so a wrong verdict drops
+  # matches: pin what the compiler stated *and* that no start a candidate
+  # scan passes over is one ``matchAt`` takes.
+  proc prevOf(pattern: string): seq[string] =
+    let l = re(pattern).leadPrev
+    if l == nil:
+      return
+    for t in l.terms:
+      var s = ""
+      for b in t.prev:
+        s.add char(b)
+      result.add s
+
+  proc candidate(subject, pattern: string, start = 0): int =
+    let r = re(pattern)
+    nextCandidateIntoCtx(newMatchContext(r.captureCount), subject, r, start)
+
+  test "a leading look-behind states the byte before":
+    check prevOf("(?<=[(=,])\\s*x") == @["(,="]
+    check prevOf("(?<=a|bc|^d)x") == @["acd"]
+    # Past the assertions and a capture, and through a positive look-ahead
+    # whose other branch consumes: that branch's bytes pass on their own.
+    check prevOf("(?=(y)|(?<=\\)))\\s*\\(") == @[")"]
+    let l = re("(?=(y)|(?<=\\)))\\s*\\w").leadPrev
+    check l != nil and uint8('y') in l.free and uint8(' ') notin l.free
+
+  test "flag groups state their body's byte and restore the outer flags":
+    check prevOf("(?=(?m:(?<=[ab])))x") == @["ab"]
+    check prevOf("((?m)(?<=[ab])x)") == @["ab"]
+    check prevOf("(?<=(?m:[ab]))x") == @["ab"]
+    check candidate("ax", "(?=(?m:(?<=[ab])))x") == 1
+    check candidate("cx", "(?=(?m:(?<=[ab])))x") == -1
+    # A folding switch inside the group still turns the look-behind off.
+    check prevOf("(?=(?i:(?<=[ab])))x").len == 0
+    # The group's flags do not leak onto the continuation after it.
+    let r = re("((?-i:(?<=[ab])))a", {rfIgnoreCase})
+    check r.leadPrev != nil
+    let l = r.leadPrev
+    check uint8('a') in l.terms[0].prev and uint8('b') in l.terms[0].prev
+    check uint8('A') in l.terms[0].cur
+    check nextCandidateIntoCtx(newMatchContext(r.captureCount), "aA", r, 1) == 1
+
+  test "what cannot be stated states nothing":
+    check prevOf("(?<!a)x").len == 0
+    check prevOf("(?i)(?<=a)x").len == 0
+    check prevOf("(?:(?<=a)b)?x").len == 0
+    check prevOf("(?<=ab*)x").len == 0
+    check prevOf("x(?<=x)").len == 0
+    # A leaf past ASCII takes malformed bytes that end on any byte.
+    check prevOf("(?<=\\w)x").len == 0
+    check prevOf("(?<=[^a])x").len == 0
+    # Every byte a start may stand on passes whatever precedes it.
+    check prevOf("(?:(?<=a)|)x").len == 0
+
+  test "a repeat and an atomic group state their first iteration's":
+    check prevOf("((?<=a)|b)+x") == @["a"]
+    check prevOf("(?:(?<=a)b|x){2}") == @["a"]
+    check prevOf("(?>(?<=[ab])x)y") == @["ab"]
+    check prevOf("(?<=(?:a|b)+)x") == @["ab"]
+    # An empty first iteration hands on to the rest.
+    check candidate("ax", "((?<=a)|b)+x") == 1
+    check candidate("yx", "((?<=a)|b)+x") == -1
+    # A body that may match empty states nothing of its own.
+    check prevOf("(?>(?<=[ab])x?)y").len == 0
+
+  test "a look-behind literal is read past its first byte":
+    # [leadBehindLiteral] compares only that one, and is off under ``\\z``.
+    check prevOf("(?<=\\.)\\w+") == @["."]
+    check prevOf("(?<=ab)x") == @["b"]
+    check candidate("acx", "(?<=ab)x") == -1
+    check candidate("abx", "(?<=ab)x") == 2
+    check candidate("bx", "(?<=a)x\\z") == -1
+    check candidate("ax", "(?<=a)x\\z") == 1
+
+  test "a long alternation after it leaves what it states":
+    var words: seq[string]
+    for i in 1 .. 300:
+      words.add "kw" & $i
+    let pattern = "(?<=[(,])(?:" & words.join("|") & ")"
+    check prevOf(pattern) == @["(,"]
+    check candidate(" kw1 kw2 kw300", pattern) == -1
+    check candidate(" kw1 (kw300", pattern) == 6
+    # As a look-ahead, on either side of the look-behind.
+    let ahead = "(?=" & words.join("|") & ")"
+    for p in [ahead & "(?<=[(,])k", "(?<=[(,])" & ahead & "k"]:
+      checkpoint p[0 ..< 12]
+      check prevOf(p) == @["(,"]
+      check candidate(" kw1 kw2 kw300", p) == -1
+      check candidate(" kw1 (kw300", p) == 6
+    # One whose branches may start on anything stops at the first.
+    check prevOf("(?=.|" & words.join("|") & ")(?<=[(,])k") == @["(,"]
+
+  test "branches that read the same byte before count once":
+    check prevOf("(?:(?<=a)x|b|c|d|e|f|g|h|i|j)") == @["a"]
+    check candidate("cx", "(?:(?<=a)x|[k-m]|n|o|p|q|r|s|t|u|v)") == -1
+    check candidate("cxj", "(?:(?<=a)x|b|d|e|f|g|h|i|j|k)") == 2
+    check candidate("cax", "(?:(?<=a)x|b|d|e|f|g|h|i|j|k)") == 2
+    # Nine different bytes before are past the cap.
+    var many: seq[string]
+    for i in 0 .. 8:
+      many.add "(?<=" & $char(ord('a') + i) & ")" & $char(ord('p') + i)
+    check prevOf("(?:" & many[0 .. 7].join("|") & ")").len == 8
+    check prevOf("(?:" & many.join("|") & ")").len == 0
+
+  test "two conditions past the cap keep the one with fewer terms":
+    # Nine terms together, three and four apart: either alone still holds.
+    const
+      three = "(?=(?<=[amo])\\w|(?<=[bno])\\w|(?<=[cmn])\\w)"
+      four = "(?=(?<=[abcm])\\w|(?<=[nabcx])\\w|(?<=[oabc])\\w|(?<=[mnoz])\\w)"
+    for p in [three & four & "\\w", four & three & "\\w"]:
+      checkpoint p
+      check prevOf(p) == @["amo", "bno", "cmn"]
+      check candidate("zw", p) == -1
+      # Refused by the other condition alone or by none: never passed over.
+      for c in "abcmno":
+        check candidate(c & "w", p) == 1
+
+  test "a look-behind is read through an atomic group":
+    check prevOf("(?<=(?>[ab]))x") == @["ab"]
+    check prevOf("(?<=(?>a|bc))x") == @["ac"]
+    check candidate("cx", "(?<=(?>[ab]))x") == -1
+    check candidate("bx", "(?<=(?>[ab]))x") == 1
+
+  test "under (?L) too":
+    check candidate("cx", "(?L)(?<=[ab])x") == -1
+    check candidate("cxax", "(?L)(?<=[ab])x") == 3
+
+  test "not derived where no candidate scan reads it":
+    check re("(?<=[ab])x").leadPrev != nil
+    check re("(?<=[ab])x", {rfLineMode}).leadPrev == nil
+    check re("\\G(?<=[ab])x").leadPrev == nil
+    let alt = re("(?=(y)|(?<=\\)))\\s*[(y]")
+    check alt.altScan
+    check alt.leadPrev == nil
+
+  test "a candidate scan steps over starts the byte before refuses":
+    check candidate("a  x", "(?<=[(=,])\\s*x") == -1
+    check candidate("(  x", "(?<=[(=,])\\s*x") == 1
+    check candidate("(  x", "(?<=[(=,])\\s*x", 2) == -1
+    check candidate("  (", "(?=y|(?<=\\)))\\s*\\(") == -1
+    check candidate(")  (", "(?=y|(?<=\\)))\\s*\\(") == 1
+    check candidate("y)  (", "(?=y|(?<=\\)))\\s*\\(", 1) == 2
+
+  test "a walk hands over at a byte no match leads with":
+    # The walk states no start byte for these, the lead set does: left at
+    # every byte, ``starts`` never gave way to the faster lead scan.
+    for p in ["(?<=[(,])(?i:foo|bar)", "(?<=[(,])(?:é|ü)", "(?<=[(,])(?:é|あ)"]:
+      checkpoint p
+      let r = re(p)
+      check r.firstCharInfo.kind == fcByteSet
+      check r.leadPrev != nil
+      check r.leadPrev.starts == r.firstCharInfo.bytes
+    check candidate("foo -- bar (Bar", "(?<=[(,])(?i:foo|bar)") == 12
+    check candidate("é -- ü (ü", "(?<=[(,])(?:é|ü)") == 10
+    check candidate("é -- ü ü", "(?<=[(,])(?:é|ü)") == -1
+
+  test "no start a candidate scan passes over is one matchAt takes":
+    const shapes = [
+      "(?<=[(=,])\\s*x", "(?<=a|bc)x", "(?<=a)x|y", "(?=y|(?<=a))\\s*[xy]", "(?<=^a)x",
+      "(?<=a)(?<=[ab])x", "(?:(?<=a)|b)x", "(?<=a\\b)x", "\\b(?<=a)x",
+      "(?<=a)\\s*(?=x)", "(?<=\\))\\s*\\(", "(?<=é)x", "(?<=a)", "(?:(?<=a)x|(?<=b)y)",
+      "((?<=a)|(?<=b))\\s*x", "(?<=a[bx])x", "(?<=[ab]\\s)x", "(?<=(?:a|b)\\b)x",
+      "((?<=a)|b)+x", "(?:(?<=a)b|x){2}", "((?<=a)|b){2}x", "(?>(?<=[ab])x)y",
+      "(?>(?<=a)|b)x", "(?<=(?:a|b)+)x", "(?<=ab)x", "(?<=a)x\\z", "(?L)(?<=[ab])x",
+      "(?=y|(?<=a))\\s*\\w", "(?<=a)[xy(]+b", "(?<=[ab])\\w+\\s+\\w", "(?<=[ab])$",
+      "(?<=(?>a|b))x", "(?:(?<=a)x|b|c|d|e|f|g|h|i|y)", "(?=x|y|é)(?<=[ab])\\w",
+      "(?<=[ab])(?i:x|y)", "(?<=[ab])(?:é|ü)", "(?<=[ab])(?:é|あ)", "(?<=\\w)x",
+      "(?<=[^a])x", "(?<=[ab])\\W", "(?<=[ab])[^x]", "(?:(?<=a)|é)\\w",
+    ]
+    # Those [leadPrevOf] states nothing for: swept all the same.
+    const unstated = [
+      "(?=y|(?<=a))\\s*[xy]", "(?<=é)x", "(?<=[ab]\\s)x", "(?>(?<=a)|b)x", "(?<=\\w)x",
+      "(?<=[^a])x", "(?:(?<=a)|é)\\w",
+    ]
+    # Malformed pieces too: lead bytes cut short, a lone continuation byte
+    # and an overlong lead, which the decode joins to what follows and the
+    # scan steps over by their declared length.
+    const
+      chars = ["a", "b", "x", "y", " ", "(", ")", "\n", "é"]
+      malformed = ["\xC3", "\xE3", "\x80", "\xC1"]
+    proc firstFrom(subject: string, r: Regex, s: int): int =
+      var p = s
+      while p <= subject.len:
+        if matchAt(subject, r, p).found:
+          return p
+        if p >= subject.len:
+          break
+        p += encLen(subject[p].uint8)
+      -1
+
+    var wrong: seq[string]
+    for shape in shapes:
+      checkpoint shape
+      let r = re(shape)
+      check (r.leadPrev == nil) == (shape in unstated)
+      # The same scan without the byte before: what the other skips leave.
+      var plain = r
+      plain.setLeadPrev(nil)
+      var refused = 0 ## Starts only the byte before refused.
+      let ctx = newMatchContext(r.captureCount)
+      let plainCtx = newMatchContext(r.captureCount)
+      # By pieces, not by ``runeLen``, which counts malformed bytes its own way.
+      # The malformed ones up to three pieces, which keeps the sweep short.
+      var subjects = @[""]
+      var longest = subjects
+      for len in 1 .. 4:
+        var next: seq[string]
+        for prefix in longest:
+          for c in chars:
+            next.add prefix & c
+          if len <= 3:
+            for c in malformed:
+              next.add prefix & c
+        subjects.add next
+        longest = next
+      for subject in subjects:
+        var s = 0
+        while s <= subject.len:
+          let cand = nextCandidateIntoCtx(ctx, subject, r, s)
+          let want = firstFrom(subject, r, s)
+          if want >= 0 and (cand < 0 or cand > want):
+            wrong.add shape & " on " & subject.escape & " from " & $s & ": " & $cand &
+              " past " & $want
+          if cand != nextCandidateIntoCtx(plainCtx, subject, plain, s):
+            inc refused
+          if s >= subject.len:
+            break
+          s += encLen(subject[s].uint8)
+      # A look-behind literal's own skip ([leadBehind]) may leave none.
+      if not r.leadBehind.valid:
+        check (refused > 0) == (shape notin unstated)
+    for w in wrong[0 ..< min(wrong.len, 10)]:
+      checkpoint w
+    check wrong.len == 0
+
+  test "starts the byte before refuses keep the lead prefilter on":
+    # The few starts that pass mostly pass ``$`` too in the first subjects:
+    # weighed alone, they turned the prefilter off, and the next ones then
+    # gave every start after a ``,``.
+    let r = re("(?<=[,;])$")
+    check r.leadPrev != nil
+    let ctx = newMatchContext(r.captureCount)
+    for _ in 1 .. 100:
+      check nextCandidateIntoCtx(ctx, "foo(bar);", r, 0) == 9
+    for _ in 1 .. 100:
+      check nextCandidateIntoCtx(ctx, "f(a, b, c, d);", r, 0) == 14
+
+  test "starts the byte before refuses do not keep on a prefilter that refuses none":
+    # Counted as its own refusals, they kept ``\\w``'s test on every start.
+    privateAccess(MatchContext)
+    let r = re("(?<=[a-z])\\w")
+    check r.leadPrev != nil
+    let s = "let foo = bar(baz, qux); ".repeat(20)
+    let ctx = newMatchContext(r.captureCount)
+    var p = 0
+    while p >= 0 and not ctx.leadLeafOff:
+      p = nextCandidateIntoCtx(ctx, s, r, p)
+      if p >= 0:
+        inc p
+    check ctx.leadLeafOff
+
+  test "starts a candidate scan spared do not weigh in a search":
+    # Left near the cap, they kept on a prefilter that refuses nothing.
+    privateAccess(MatchContext)
+    let r = re("(?<=[a-z])\\w")
+    let ctx = newMatchContext(r.captureCount)
+    check nextCandidateIntoCtx(ctx, "W".repeat(4000) & "ab", r, 0) == 4001
+    let spared = ctx.leadLeafSpared
+    check spared > 1000
+    var m: Match
+    for _ in 1 .. 40:
+      check searchIntoCtx(ctx, "ab", r, m)
+    check ctx.leadLeafOff
+
+  test "a walk over refused starts stops where one passes":
+    let run = "w".repeat(300)
+    check candidate(run & ";w 1", "(?<=[.;])\\w+\\s+\\d") == 301
+    check candidate(run & "é;w 1", "(?<=[.;])\\w+\\s+\\d") == 303
+    check candidate(run & " 1", "(?<=[.;])\\w+\\s+\\d") == -1
+    check candidate(run & "y", "(?<=[.;])w|y") == 300
+    # A last character the end truncates: the end is weighed too.
+    check candidate("ww\xE3", "(?<=[.;])$") == 3
+
+  test "the first position reads no byte before it":
+    # A string's first position passes only on the bytes that need none.
+    check candidate("x", "(?<=a)x") == -1
+    check candidate("y", "(?<=a)x|y") == 0
+    check candidate("ax", "(?<=a)x") == 1
+    check candidate("a\nx", "(?<=\\n)x") == 2
+
+  test "malformed bytes before a start":
+    # ``\xC3`` declares two bytes, so ``"\xC3-"`` reads as one character: a
+    # class past ASCII ends on ``-`` there.
+    check candidate("\xC3-x", "(?<=\\w)x") == 2
+    check candidate("\xC3-x", "(?<=[\\w-])x") == 2
+    check search("\xC3-x", re("(?<=\\w)x")).matchSpan == 2 .. 3
+
 suite "(?i) class table":
   # ``classFoldOf`` reads a class's ``(?i)`` answers off its plain ASCII set
   # where every atom folds by its fold class; ``classFoldExhaustive`` asks
