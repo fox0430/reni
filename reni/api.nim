@@ -114,9 +114,14 @@ proc nextCandidateIntoCtx*(
     start: int = 0,
     sameSubject: bool = false,
 ): int =
-  ## The first position at or after ``start`` where ``searchIntoCtx`` would
-  ## try a match, or -1 when it would try none: what its quick rejects, its
-  ## first-byte skips and its lead prefilter leave, with no attempt run.
+  ## A position at or after ``start`` before which no match begins, or -1
+  ## when none can: what ``searchIntoCtx``'s quick rejects, its first-byte
+  ## skips and its lead prefilter leave, with no attempt run.  It also
+  ## refuses starts by the byte before them, which a leading look-behind
+  ## reads and the search does not, so the answer may lie past the first
+  ## position the search would try.  That check weighs a start with the
+  ## byte it stands on, so it never refuses the end of ``subject``:
+  ## ``(?<=[,;])$`` may be answered there whatever the last byte is.
   ## No match begins at a position between ``start`` and the answer, so a
   ## caller walking ``subject`` forward, such as a set of patterns tried
   ## position by position, may keep the answer for any later start up to

@@ -247,12 +247,17 @@ assert m.boundaries[0] == 3 .. 6
 
 ### Next candidate start
 
-`nextCandidateIntoCtx` returns where `searchIntoCtx` would try its next
-match, without trying it: the first position at or after `start` that its
-quick rejects and skips leave, or -1. No match begins before it, so a caller
-trying many patterns along a line, as a TextMate tokenizer does, can keep
-each pattern's answer and call `matchAtIntoCtx` only where one is due,
-stepping past a refused candidate with `nextRunePos`. Under `rfLineMode`,
+`nextCandidateIntoCtx` returns a position at or after `start` before which
+no match begins, without trying it: what `searchIntoCtx`'s quick rejects,
+its first-byte skips and its lead prefilter leave, or -1. It also refuses
+starts by the byte before them, which a leading look-behind reads and the
+search does not, so the answer may lie past the first position
+`searchIntoCtx` would try. The end of the subject, where no byte starts, is
+never refused that way: `(?<=[,;])$` may be answered there whatever the last
+byte is. A caller trying many patterns along a line, as
+a TextMate tokenizer does, can keep each pattern's answer and call
+`matchAtIntoCtx` only where one is due, stepping past a refused candidate
+with `nextRunePos`. Under `rfLineMode`,
 for patterns searched by their own caseless scans, and for patterns whose
 every match begins with `\G`, the answer is `start`; with `\G` it holds for
 that start alone. Under `rfLineMode`, step one byte where no well-formed

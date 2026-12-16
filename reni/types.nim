@@ -1638,6 +1638,35 @@ type
       ## which a search looks for once before it tries a start, as it looks
       ## for a required string.  nil otherwise.  Last, for the reason
       ## ``repeatCopies`` gives.
+    leadPrev: LeadPrev
+      ## Where not nil, what the byte a match starts on and the one before it
+      ## must be, which a leading look-behind states ([leadPrevOf]).  A
+      ## candidate scan (``nextCandidateIntoCtx``) reads it before the lead
+      ## prefilter; a search does not.  Last, for the reason ``repeatCopies``
+      ## gives.
+
+  LeadPrevTerm* = object
+    ## One way a start can pass: its byte in ``cur`` and the byte before it
+    ## in ``prev``.
+    cur*: set[uint8]
+    prev*: set[uint8]
+
+  LeadPrev* = ref object
+    ## A start passes if one term holds ([leadPrevHolds]).  A necessary
+    ## condition, so a refused start cannot match.  Read only by a candidate
+    ## scan over a whole string, never in line mode, and not at the end,
+    ## where no byte starts.
+    free*: set[uint8]
+      ## The ``cur`` of the terms that read no byte before: a start on one
+      ## passes whatever precedes it, at a string's first position too.
+    terms*: seq[LeadPrevTerm] ## The terms that do read it.
+    halt*: set[uint8]
+      ## Every ``prev`` of ``terms``, ``free``, and every byte past ASCII.  A
+      ## byte outside refuses a start on it that no such byte precedes, and
+      ## the next start is the next byte: what a walk passes on one test.
+    starts*: set[uint8]
+      ## Every byte a start may stand on: ``free`` and each ``cur``, less what
+      ## an ``fcByteSet`` ``firstCharInfo`` leaves out.
 
   SoleScan* = ref object
     ## A pattern that is one greedy repeat of a single-way leaf with a
@@ -1854,6 +1883,23 @@ proc hasSoleScan*(r: Regex): bool {.inline.} =
 proc setSoleScan*(r: var Regex, s: SoleScan) {.inline.} =
   ## **Internal API.** Fill in ``Regex.soleScan``, after the gates.
   r.soleScan = s
+
+proc leadPrev*(r: Regex): lent LeadPrev {.inline.} =
+  ## **Internal API.** See ``Regex.leadPrev``.
+  r.leadPrev
+
+proc setLeadPrev*(r: var Regex, l: LeadPrev) {.inline.} =
+  ## **Internal API.** Fill in ``Regex.leadPrev``.
+  r.leadPrev = l
+
+proc leadPrevHolds*(l: LeadPrev, prev, cur: uint8): bool {.inline.} =
+  ## **Internal API.** Whether a start on ``cur``, after ``prev``, passes.
+  if cur in l.free:
+    return true
+  for t in l.terms:
+    if cur in t.cur and prev in t.prev:
+      return true
+  false
 
 proc setClassFolds*(r: var Regex, folds: sink seq[ClassFold]) {.inline.} =
   ## **Internal API.** Fill in [ClassFold]s, as [setLeafGates] does gates.

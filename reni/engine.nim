@@ -303,6 +303,11 @@ type
       ## attempt unless these counters turn it off. Outlives one search since a
       ## ``findAll`` loop pays the cost a few positions at a time.
     leadLeafSkips: int32
+    leadLeafSpared: int32
+      ## Starts the byte before them refused (``leadPrev``) ahead of the
+      ## prefilter, which never saw them: no refusals of its own, but where
+      ## they are most starts its tests are too few to cost much.  At most
+      ## ``LeadLeafSparedCap``.
     leadLeafOff: bool
       ## Whether the counters turned the prefilter off. Retried after
       ## ``leadLeafCool`` positions: a refusing-nothing prefix says nothing
@@ -2563,6 +2568,10 @@ const LeadLeafPayoff = 8'i32
   ## Minimum refusal rate to stay on: one in eight. A refusal saves a whole
   ## attempt, worth well over eight character tests.
 
+const LeadLeafSpare = 8'i32
+  ## Starts the byte before must refuse per one the lead prefilter tests for
+  ## it to stay on whatever it refuses.
+
 const RegionTrial = 32 ## Occurrences answered before a useless region stands down.
 
 const RegionPayoff = 4 ## Average skipped bytes per occurrence for the region to pay off.
@@ -2570,8 +2579,12 @@ const RegionPayoff = 4 ## Average skipped bytes per occurrence for the region to
 const LeadLeafRetry = 4096'i32 ## Positions an off prefilter sits out before retry.
 
 const LeadLeafCapacity = 256'i32
-  ## Counter ceiling: both counters halve here, keeping the recent ratio
+  ## Counter ceiling: the counters halve here, keeping the recent ratios
   ## without reaching the int32 limit.
+
+const LeadLeafSparedCap = LeadLeafCapacity * LeadLeafSpare
+  ## What ``leadLeafSpared`` stops at, so that a long refused stretch keeps
+  ## the prefilter on for no more than ``LeadLeafCapacity`` tests.
 
 proc leadWideEnd(ctx: MatchContext, node: Node): int {.gcsafe, noinline.}
 
@@ -6942,6 +6955,7 @@ proc resetForRegex(
     ctx.leadLeafFor = leadLeafFor
     ctx.leadLeafTried = 0
     ctx.leadLeafSkips = 0
+    ctx.leadLeafSpared = 0
     ctx.leadLeafOff = false
     ctx.leadLeafCool = 0
     ctx.trackCaptureStacks = regex[].levelBackrefs
@@ -7234,6 +7248,74 @@ template runAttempt(ctx: MatchContext, startPos, searchStart: int, attempt: unty
         if not stepLimitLagged(ctx, attemptSteps, startPos):
           raise
 
+# Off: ``result`` stays below ``stop`` where it reads, and above 0 where it
+# reads the byte before.
+{.push checks: off.}
+
+proc leadPrevNext(
+    data: ptr UncheckedArray[char],
+    l: LeadPrev,
+    p, stop: int,
+    byteScan, runOnly: bool,
+    inside: var int,
+): int {.noinline, raises: [].} =
+  ## ``p`` where a start there passes ``l``; else the next start worth
+  ## trying, every one before it refused, walked to as the scan steps.  At or
+  ## past ``stop`` where none before it passes.  In one call, so that a run
+  ## of refused starts does not cost the search a pass of its loop each.
+  ##
+  ## ``runOnly``: hand over too at a byte no match starts on, for a scan that
+  ## looks for a lead byte faster than this walks.
+  ##
+  ## ``inside`` grows by the bytes passed that are no start of their own, so
+  ## the starts refused are the answer less ``p`` and those.
+  ##
+  ## A string's first position has no byte before it to read.  Only a
+  ## candidate scan, over a whole string, asks: line mode never reads
+  ## ``leadPrev``, so no line view, whose first position's look-behind may
+  ## read the line before, comes here.
+  result = p
+  while result < stop:
+    let cur = uint8(data[result])
+    if (
+      if result > 0: l.leadPrevHolds(uint8(data[result - 1]), cur)
+      else: cur in l.free
+    ):
+      return
+    if byteScan or cur < 0x80'u8:
+      inc result
+    else:
+      let n = encLen(cur)
+      result += n
+      inside += n - 1
+    if runOnly:
+      if result < stop and uint8(data[result]) notin l.starts:
+        return
+    elif cur notin l.halt:
+      while result < stop and uint8(data[result]) notin l.halt:
+        inc result
+
+{.pop.}
+
+template leadLeafRest(ctx: MatchContext, n: int) =
+  ## ``n`` starts passed with the lead prefilter off; back on once it has
+  ## sat out ``LeadLeafRetry``.
+  ctx.leadLeafCool = int32(max(0, int(ctx.leadLeafCool) - n))
+  if ctx.leadLeafCool == 0:
+    ctx.leadLeafOff = false
+    ctx.leadLeafTried = 0
+    ctx.leadLeafSkips = 0
+    ctx.leadLeafSpared = 0
+
+template leadLeafHalve(ctx: MatchContext) =
+  ## Halve (not reset) at capacity: keeps the recent ratios, bounds the
+  ## counters, and covers the refuses-everything case, which never reaches
+  ## the off check.
+  if ctx.leadLeafTried >= LeadLeafCapacity:
+    ctx.leadLeafTried = ctx.leadLeafTried shr 1
+    ctx.leadLeafSkips = ctx.leadLeafSkips shr 1
+    ctx.leadLeafSpared = ctx.leadLeafSpared shr 1
+
 template searchScan(foldRegion: static bool, candidate: static bool = false) {.dirty.} =
   ## The scan over start positions behind ``searchImplInto``, from ``start``
   ## over ``subject``: the whole string, or in line mode one line's view
@@ -7347,9 +7429,17 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
   let leadRepeatNode {.cursor.} = regex.leadRepeat
   # Hoisted: one load instead of a field read per candidate.
   let hasLeadAnchors = ctx.leadAnchorsLen > 0
+  # Read by a candidate scan only: in ``searchImplInto``'s loop the test moved
+  # gcc's code for every pattern, those without one too (+0.8% of
+  # ``bench_reni``'s instructions with every ``leadPrev`` nil).
+  let leadPrevTerms {.cursor.}: LeadPrev = (when candidate: regex.leadPrev else: nil)
   let hasPrefilter =
     leadLeafNode != nil or leadRepeatNode != nil or hasLeadAnchors or
     regex.leadChain != nil
+  when candidate:
+    # Where a skip above looks for a lead byte faster than [leadPrevNext]
+    # walks, that walk ends with the run of them.
+    let leadPrevRunOnly = fc.kind == fcByteSet and (fc.pairOk or leadBlocks)
   # [nextRepeatPairPos] answers the same refusal [leadRepeatHolds] does, eight
   # positions at a time, so it is on whenever that prefilter is.  Out under
   # ``fcAnchorStart``, whose only candidate is position 0 and which the skip
@@ -7611,17 +7701,56 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
       # First-byte skip left the region; rebind.
       continue
 
+    when candidate:
+      # The byte before a start, which a leading look-behind reads: ahead of
+      # the lead prefilter and its off switch, which weighs the matcher's
+      # tests.  A candidate scan is over a whole string, whose first position
+      # has none to read; line mode does not come here.
+      if leadPrevTerms != nil and startPos < subject.len:
+        # One step where a skip above jumps over bytes rather than walks them
+        # (the look-behind literal's, the byte pair's, the lone lead byte's,
+        # the next line's), and none past the region, which is bound again
+        # there.
+        let stop =
+          if lbActive or pairScan or fc.kind in {fcAnchorStart, fcLineStart, fcByte}:
+            startPos + 1
+          elif regionEnd < subject.len:
+            regionEnd + 1
+          else:
+            subject.len
+        var inside = 0 ## Bytes passed inside characters.
+        let next = leadPrevNext(
+          scanData(subject),
+          leadPrevTerms,
+          startPos,
+          stop,
+          byteScan,
+          leadPrevRunOnly,
+          inside,
+        )
+        if next > startPos:
+          # Counted for the off switch apart from the prefilter's own
+          # refusals: as those, they kept on one that refuses nothing.  Left
+          # out, the few starts that pass here turned it off where it costs
+          # little and refuses most of the next line.
+          let refused = next - startPos - inside
+          if ctx.leadLeafOff:
+            leadLeafRest(ctx, refused)
+          else:
+            ctx.leadLeafSpared =
+              int32(min(int(ctx.leadLeafSpared) + refused, int(LeadLeafSparedCap)))
+          # A truncated last character steps past the end, which is weighed
+          # too, as below.
+          startPos = min(next, subject.len)
+          continue
+
     # Leading-prefix prefilter: a refused position cannot match. Restores the
     # inputs an attempt may have moved, as ``resetForPosition`` does.
     var prefiltered = false
     var answered = false ## The lead chain read the whole match.
     if hasPrefilter:
       if ctx.leadLeafOff:
-        dec ctx.leadLeafCool
-        if ctx.leadLeafCool <= 0:
-          ctx.leadLeafOff = false
-          ctx.leadLeafTried = 0
-          ctx.leadLeafSkips = 0
+        leadLeafRest(ctx, 1)
       else:
         if prefilterDirty:
           ctx.flags = regex.flags
@@ -7658,24 +7787,27 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
             inc ctx.leadLeafSkips
         # Adaptive off switch: an accepted position costs a second character
         # test the matcher repeats anyway, so stay on well past break-even.
-        # Halve (not reset) at capacity: keeps the recent ratio, bounds both
-        # counters, and covers the refuses-everything case, which never
-        # reaches the off check below.
-        if ctx.leadLeafTried >= LeadLeafCapacity:
-          ctx.leadLeafTried = ctx.leadLeafTried shr 1
-          ctx.leadLeafSkips = ctx.leadLeafSkips shr 1
+        leadLeafHalve(ctx)
         inc ctx.leadLeafTried
         if prefiltered:
           inc ctx.leadLeafSkips
         elif ctx.leadLeafTried >= LeadLeafTrial and
-            ctx.leadLeafSkips * LeadLeafPayoff < ctx.leadLeafTried:
+            ctx.leadLeafSkips * LeadLeafPayoff < ctx.leadLeafTried and (
+          # Only a candidate scan spares the prefilter starts: a search tests
+          # them all, whatever a scan before it in the same context left.
+          when candidate:
+            ctx.leadLeafSpared < ctx.leadLeafTried * LeadLeafSpare
+          else:
+            true
+        ):
           ctx.leadLeafOff = true
           ctx.leadLeafCool = LeadLeafRetry
 
     when candidate:
-      # [nextCandidateImplInto]: the first start the skips and the lead
-      # prefilter leave, which an attempt would try next.  A start the lead
-      # chain answers is one too: its match is the attempt's.
+      # [nextCandidateImplInto]: the first start that the skips, the byte
+      # before it (``leadPrev``, which a search does not read) and the lead
+      # prefilter leave.  A start the lead chain answers is one too: its
+      # match is the attempt's.
       if not prefiltered:
         result = startPos
         return
@@ -7907,11 +8039,13 @@ proc nextCandidateImplInto*(
     start: int = 0,
     sameSubject: bool = false,
 ): int =
-  ## The first start at or after ``start`` that [searchImplInto] would try,
-  ## or -1 when it would try none: what its skips and its lead prefilter
-  ## leave, with no attempt run.  No match of ``regex`` begins between
-  ## ``start`` and the answer, so it answers any later start up to it too, and
-  ## -1 any later start at all.
+  ## A start at or after ``start`` with no match of ``regex`` beginning
+  ## between ``start`` and it, or -1 when none can match: what
+  ## [searchImplInto]'s skips and lead prefilter leave, with no attempt run.
+  ## It also refuses by the byte before a start (``leadPrev``), which the
+  ## search does not read, so it may lie past the first start the search
+  ## tries.  It answers any later start up to it too, and -1 any later start
+  ## at all.
   result = -1
   const stepLimit = DefaultStepLimit
   const maxRecursionDepth = DefaultMaxRecursionDepth

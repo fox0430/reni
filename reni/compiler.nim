@@ -2833,6 +2833,283 @@ proc ownReq(node: Node, flags: RegexFlags): OwnReq =
   result = PassOwn
   result.step = addReq(node, flags, result.req)
 
+const
+  HighBytes = {0x80'u8 .. 0xFF'u8} ## The bytes past ASCII.
+  AllBytes = {0'u8 .. 0xFF'u8} ## What a bucket holds where nothing is known.
+  MaxLeadPrevTerms = 8
+
+type PrevDnf = seq[LeadPrevTerm]
+  ## An OR of [LeadPrevTerm]s.  ``@[]`` is false; a term of two full sets is
+  ## true.
+
+template TruePrev(): PrevDnf =
+  @[LeadPrevTerm(cur: AllBytes, prev: AllBytes)]
+
+proc acceptBytes(a: AcceptSet): set[uint8] =
+  ## The bytes a character from ``a`` can begin on: past ASCII, any high
+  ## one.  Not what it can end on, which [lastBytes] states.
+  result = a.ascii
+  if a.nonAscii != {}:
+    result = result + HighBytes
+
+proc isTrue(a: PrevDnf): bool =
+  ## Whether ``a`` is [TruePrev], which [orPrev] leaves as the only term.
+  a.len == 1 and a[0].cur == AllBytes and a[0].prev == AllBytes
+
+proc addTerm(a: var PrevDnf, t: LeadPrevTerm) =
+  ## Or ``t`` in, joined to the term that reads the same bytes before, so
+  ## that many branches of one kind count once against [MaxLeadPrevTerms].
+  for x in a.mitems:
+    if x.prev == t.prev:
+      x.cur = x.cur + t.cur
+      return
+  a.add t
+
+proc andPrev(a, b: PrevDnf): PrevDnf =
+  ## Both hold.  Past [MaxLeadPrevTerms] terms, the side with fewer: a
+  ## weaker condition.  Neither is true there, which would leave the other's
+  ## terms as they are.
+  for x in a:
+    for y in b:
+      let t = LeadPrevTerm(cur: x.cur * y.cur, prev: x.prev * y.prev)
+      if t.cur != {} and t.prev != {}:
+        result.addTerm t
+  if result.len > MaxLeadPrevTerms:
+    result = if a.len <= b.len: a else: b
+
+proc orPrev(a: var PrevDnf, b: PrevDnf) =
+  ## Either holds.  Past [MaxLeadPrevTerms] terms, or with a term that is
+  ## true by itself, true.
+  for t in b:
+    a.addTerm t
+  var whole = a.len > MaxLeadPrevTerms
+  for t in a:
+    if t.cur == AllBytes and t.prev == AllBytes:
+      whole = true
+  if whole:
+    a = TruePrev
+
+proc lastBytes(node: Node, flags: RegexFlags, s: var set[uint8]): bool =
+  ## The bytes the last character ``node`` consumes can end on, or false
+  ## where unsure, or where ``node`` may consume nothing.
+  if node == nil:
+    return false
+  case node.kind
+  of nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType:
+    # A leaf that takes a character past ASCII takes malformed bytes the
+    # decode reads as one, which may end on any byte: ``\w`` reads
+    # ``"\xC3-"`` as one character.
+    var a: AcceptSet
+    if not leafAccept(node, flags, a):
+      return false
+    s = if a.nonAscii != {}: AllBytes else: a.ascii
+    true
+  of nkString:
+    # Compared byte for byte, so its last byte is its own.
+    if foldsCase(flags) or node.runes.len == 0:
+      return false
+    let r = int32(node.runes[^1])
+    s =
+      if r < 128:
+        {uint8(r)}
+      else:
+        HighBytes
+    true
+  of nkConcat:
+    # The last child that consumes, past the assertions after it.
+    for i in countdown(node.children.high, 0):
+      let c {.cursor.} = node.children[i]
+      if c.kind in {nkAnchor, nkLookaround}:
+        continue
+      return surelyConsumes(c) and lastBytes(c, flags, s)
+    false
+  of nkAlternation:
+    if node.alternatives.len == 0:
+      return false
+    var all: set[uint8]
+    for alt in node.alternatives.view:
+      var one: set[uint8]
+      if not lastBytes(alt, flags, one):
+        return false
+      all = all + one
+    s = all
+    true
+  of nkCapture:
+    lastBytes(node.captureBody, flags, s)
+  of nkNamedCapture:
+    lastBytes(node.namedCaptureBody, flags, s)
+  of nkGroup:
+    lastBytes(node.groupBody, flags, s)
+  of nkAtomicGroup:
+    # It only cuts backtracking: the last byte is still the body's.
+    lastBytes(node.atomicBody, flags, s)
+  of nkFlagGroup:
+    node.flagBody != nil and
+      lastBytes(node.flagBody, (flags + node.flagsOn) - node.flagsOff, s)
+  of nkQuantifier:
+    node.quantMin >= 1 and lastBytes(node.quantBody, flags, s)
+  else:
+    false
+
+const MaxLeadPrevWalk = 256
+  ## [leadPrevSeq] calls one pattern may spend; past it, true.  Each
+  ## alternation a sequence leads with walks the rest once per branch.
+
+type PrevRest = ref object
+  ## The nodes still to match, a list the walk shares between branches: one
+  ## node, or a concat's children from ``idx`` on, then ``tail``.  ``flags``
+  ## are those in effect for the nodes it holds: a scoped flag group's body
+  ## gets the changed flags, while ``tail`` resumes under the outer ones.
+  node {.cursor.}: Node
+  concat {.cursor.}: Node
+  idx: int
+  flags: RegexFlags
+  tail: PrevRest
+
+proc head(r: PrevRest): Node =
+  if r.concat != nil:
+    r.concat.children[r.idx]
+  else:
+    r.node
+
+proc next(r: PrevRest): PrevRest =
+  if r.concat != nil and r.idx + 1 < r.concat.children.len:
+    PrevRest(concat: r.concat, idx: r.idx + 1, flags: r.flags, tail: r.tail)
+  else:
+    r.tail
+
+proc leadPrevSeq(cs: PrevRest, budget: var int): PrevDnf =
+  ## What the nodes ``cs`` matching at a start need of the start's byte and
+  ## the one before: their leading assertions and the first character they
+  ## consume.  True where unsure.
+  dec budget
+  if budget < 0 or cs == nil:
+    return TruePrev
+  let c {.cursor.} = cs.head
+  let flags = cs.flags
+  let rest = cs.next
+  if c == nil:
+    return leadPrevSeq(rest, budget)
+  template thenRest(body: Node): PrevDnf =
+    leadPrevSeq(PrevRest(node: body, flags: flags, tail: rest), budget)
+
+  case c.kind
+  of nkConcat:
+    result =
+      if c.children.len == 0:
+        leadPrevSeq(rest, budget)
+      else:
+        leadPrevSeq(PrevRest(concat: c, idx: 0, flags: flags, tail: rest), budget)
+  of nkCapture:
+    result = thenRest(c.captureBody)
+  of nkNamedCapture:
+    result = thenRest(c.namedCaptureBody)
+  of nkGroup:
+    result = thenRest(c.groupBody)
+  of nkFlagGroup:
+    # The body runs under the switched flags; the continuation after it
+    # resumes under the outer ones.  A body-less group (not produced by the
+    # parser today) stays true.
+    result =
+      if c.flagBody == nil:
+        TruePrev
+      else:
+        leadPrevSeq(
+          PrevRest(
+            node: c.flagBody, flags: (flags + c.flagsOn) - c.flagsOff, tail: rest
+          ),
+          budget,
+        )
+  of nkAlternation:
+    # The rest follows whichever branch runs.
+    for alt in c.alternatives.view:
+      result.orPrev(thenRest(alt))
+      if budget < 0:
+        return TruePrev
+      if result.isTrue:
+        break # No branch left can narrow it: keep the budget for the rest.
+  of nkAnchor:
+    result = leadPrevSeq(rest, budget)
+  of nkLookaround:
+    var own =
+      case c.lookKind
+      of lkAhead:
+        # On half of what is left, so that a long body does not leave the
+        # nodes after it, a look-behind among them, unread.
+        let share = budget div 2
+        var left = share
+        let body = leadPrevSeq(PrevRest(node: c.lookBody, flags: flags), left)
+        budget -= share - max(left, 0)
+        body
+      of lkBehind:
+        var s: set[uint8]
+        if lastBytes(c.lookBody, flags, s):
+          @[LeadPrevTerm(cur: AllBytes, prev: s)]
+        else:
+          TruePrev
+      else:
+        TruePrev
+    result = andPrev(own, leadPrevSeq(rest, budget))
+  of nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType, nkString:
+    var a: AcceptSet
+    result =
+      if leafAccept(c, flags, a):
+        @[LeadPrevTerm(cur: acceptBytes(a), prev: AllBytes)]
+      else:
+        TruePrev
+  else:
+    if c.kind == nkQuantifier and c.quantMin >= 1:
+      # Its first iteration consumes first, or hands on to the rest.
+      result = thenRest(c.quantBody)
+    elif c.kind == nkAtomicGroup and surelyConsumes(c.atomicBody):
+      result = leadPrevSeq(PrevRest(node: c.atomicBody, flags: flags), budget)
+    else:
+      # It may match empty: the start's byte is any the nodes from here can
+      # begin with, up to one that consumes.
+      result = TruePrev
+      var cur: set[uint8]
+      var r = cs
+      while r != nil and budget >= 0:
+        dec budget
+        let own = ownReq(r.head, r.flags)
+        if own.step == fsUnknown or not own.req.acceptKnown:
+          break
+        cur = cur + acceptBytes(own.req.accept)
+        if own.step == fsStop:
+          result = @[LeadPrevTerm(cur: cur, prev: AllBytes)]
+          break
+        r = r.next
+
+proc leadPrevOf(ast: Node, flags: RegexFlags, first: FirstCharInfo): LeadPrev =
+  ## [LeadPrev] for a pattern, or nil where no start's byte depends on the
+  ## one before it: the lead byte set already reads the start's own.  A walk
+  ## that ran out of budget still states what it read: the rest is true.
+  ## ``first`` is the pattern's lead bytes, which hold where the walk states
+  ## no start byte: a folded leaf, or a string that starts past ASCII.
+  var budget = MaxLeadPrevWalk
+  let dnf = leadPrevSeq(PrevRest(node: ast, flags: flags), budget)
+  if dnf.len == 0:
+    # Nothing can start; leave that to the matcher.
+    return nil
+  result = LeadPrev()
+  for t in dnf:
+    if t.prev == AllBytes:
+      result.free = result.free + t.cur
+  for t in dnf:
+    if t.prev != AllBytes and t.cur - result.free != {}:
+      result.terms.add LeadPrevTerm(cur: t.cur - result.free, prev: t.prev)
+  if result.terms.len == 0:
+    # Every byte a start may stand on passes whatever comes before.
+    return nil
+  result.starts = result.free
+  result.halt = result.free + {0x80'u8 .. 0xFF'u8}
+  for t in result.terms:
+    result.halt = result.halt + t.prev
+    result.starts = result.starts + t.cur
+  if first.kind == fcByteSet:
+    # Left at every byte, the walk would never hand over to the lead scan.
+    result.starts = result.starts * first.bytes
+
 type RegionStep = enum
   ## Walk-back result on the mandatory path to the required byte.
   rsNone ## no byte found; bytes seen joined the union
@@ -4625,10 +4902,6 @@ proc lineLiteral(ast: Node, flags: RegexFlags): RequiredLiteral =
     else:
       result.kind = rlSet
       result.set = w.set.bs
-
-const
-  HighBytes = {0x80'u8 .. 0xFF'u8} ## The bytes past ASCII.
-  AllBytes = {0'u8 .. 0xFF'u8} ## What a bucket holds where nothing is known.
 
 func hasHigh(bs: set[uint8]): bool {.inline.} =
   ## Whether ``bs`` holds a byte past ASCII, by its last two words.
@@ -8208,6 +8481,14 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # validity check is against the flags the ``Regex`` carries.
   result.setLeafGates(buildLeafGates(result.nodes, result.flags))
   result.setSoleScan(soleScanOf(result))
+  # Only a positive look-behind narrows the byte before, and only a candidate
+  # scan that does not answer its start at once (``nextCandidateIntoCtx``) asks
+  # for it.
+  # With a ``leadBehind`` too, which compares a literal's first byte alone and
+  # may stand down.  Under ``rfFindLongest`` too: every match needs it.
+  if p.sawPosBehind and rfLineMode notin result.flags and not result.altScan and
+      akSearchBegin notin result.leadAnchors:
+    result.setLeadPrev(leadPrevOf(result.ast, result.flags, result.firstCharInfo))
   # Same numbering; from ``result.flags`` for the same reason, since the
   # matcher's flags start there and move through the flag groups.
   result.setClassFolds(buildClassFolds(result.ast, result.nodes, result.flags))
