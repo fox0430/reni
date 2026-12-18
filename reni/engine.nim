@@ -545,7 +545,8 @@ type
       lsNext: NodeId ## continuation leaf, ``Node.quantNextLeaf``
       lsCont: ContId
       lsFramesLen: int32
-      lsCount: int32 ## repetitions currently handed to the continuation
+      lsCount: int32
+        ## repetitions currently handed to the continuation; see [storedCount]
       lsMaxRep: int32
       lsPos: int ## stop position of those reps; the scan only moves forward
       lsScalars: ScalarState ## state at repeat start; see ``srScalars``
@@ -2492,8 +2493,9 @@ template leafRunLimit(ctx: MatchContext, qmax: int): int =
   ## not only the verdict.  One exception: a greedy run [concatAnswer] hands
   ## repetitions back from is read again for their ends ([concatRepEnds])
   ## when it went past one byte a repetition, so an attempt may do up to
-  ## twice the work its steps show.  Shared by [leafRunSpan] and
-  ## [leafRepeatRun], whose step charges must raise at the same count.
+  ## twice the work its steps show.  Shared by [leafRunSpan],
+  ## [leafRepeatRun], [runPastAscii] and [lazyScanAdvance], whose step
+  ## charges must raise at the same count.
   block:
     var limit =
       if qmax < 0:
@@ -2513,8 +2515,8 @@ template leafRunSpan(ctx: MatchContext, node: Node, qmax: int): int =
   ## repetitions (``qmax < 0`` is unbounded), or 0 when no byte set decides
   ## ``node``. ``ctx.pos`` is left to the caller; the steps are not -- one is
   ## charged per repetition, as ``matchWithCont`` charges them, so the same
-  ## count raises on the same inputs.  [leafRepeatRun] charges the same way;
-  ## keep the two in step.
+  ## count raises on the same inputs.  [leafRepeatRun], [runPastAscii]
+  ## and [lazyScanAdvance] charge the same way; keep the four in step.
   ##
   ## A template, not a proc: both repeat arms go through here on the hot path,
   ## where a call costs more than a short run saves.
@@ -2649,21 +2651,139 @@ proc leadRepeatHolds(ctx: MatchContext, node: Node): bool {.inline.} =
     return false
   equalMem(addr ctx.subject.data[ctx.pos], addr ctx.subject.data[e], w)
 
+template leafAnswer(ctx: MatchContext, node: Node): bool =
+  ## ``matchWithCont`` for a leaf under ``TrueCont``: one step, then the leaf's
+  ## first way.  A template so [leafRepeatRun] and [lazyScanAdvance] repeat a
+  ## leaf without calling back into ``matchWithCont``, whose steps they must
+  ## charge: the recursion lost gcc's split of that proc,
+  ## +3% Ir on the ``".*?"`` bench item.
+  block:
+    inc ctx.steps
+    if ctx.steps > ctx.stepLimit:
+      raise newException(RegexLimitError, "match step limit exceeded")
+    var e = -1
+    case node.kind
+    of nkString:
+      e = stringAdvance(ctx, node)
+    of nkCharType:
+      e = charTypeAdvance(ctx, node.charType)
+    else:
+      var ways = leafWays(ctx, node)
+      e = firstWayEnd(ways, leafVariantAdvance(ctx, node, v))
+    if e >= 0:
+      ctx.pos = e
+    e >= 0
+
 proc lazyScanAdvance(
-    ctx: MatchContext, body, nextLeaf: Node, count: var int32, maxRep: int32
-): bool =
-  ## Step ``body`` forward to where ``nextLeaf`` matches. ``count`` and
-  ## ``ctx.pos`` are left at what the walk reached; the caller restores them
-  ## on a false. One scan suffices since a single-way body has no second way
-  ## per repetition.
-  while true:
+    ctx: MatchContext, body, nextLeaf: Node, count: var int, maxRep: int
+): bool {.noinline.} =
+  ## Step the lazy repeat's single-way ``body`` forward to the first
+  ## position ``nextLeaf`` matches at, one repetition a step.  The machine's
+  ## lazy arm and [concatAnswer] share it; both rule out a fold, then and
+  ## now.  Where a byte set decides ``body`` and the ASCII bytes ``nextLeaf``
+  ## can start with are known (a string or a literal past ASCII will do), the
+  ## ASCII bytes ``body`` takes and ``nextLeaf`` cannot start with go as one
+  ## run, charged as [leafRepeatRun] charges its run: each was a repetition,
+  ## and ``nextLeaf`` fails before each.  ``ctx.pos`` and ``count`` are left at
+  ## what the walk reached; the caller restores them on a false.
+  ##
+  ## The first position is tested before the run sets are built: where
+  ## ``nextLeaf`` matches at most positions the scan ends here, and the sets
+  ## cost ``\A(?:z|.*?[a-z]!)`` +10% ``Ir``.  A class or a type whose gate
+  ## decides the byte is answered from it, and both sets are read where they
+  ## lie: the call and the copies cost ``a(.*?)[,;]z`` +9% ``Ir``.
+  when not defined(release):
+    doAssert not foldsCase(ctx.flags)
+  var refused = true # ``nextLeaf`` is known to fail at ``ctx.pos``
+  var runSet: set[uint8]
+  var sets: bool
+  block first:
+    if nextLeaf.kind in {nkCharClass, nkCharType} and ctx.gates != nil and
+        ctx.flags == ctx.boundFlags and ctx.pos < ctx.subjectEnd:
+      let b = ctx.subject[ctx.pos].uint8
+      let next = ctx.gateAt(nextLeaf.id)
+      if b < 0x80 and next.runnable:
+        when not defined(release):
+          doAssert (b in next.accept) == (leadLeafEnd(ctx, nextLeaf) >= 0),
+            "a gate that left its leaf"
+        if b in next.accept:
+          return true
+        let own = ctx.gateAt(body.id)
+        sets = own.runnable
+        if sets:
+          runSet = own.accept - next.accept
+        break first
+    # With no fold an ASCII literal is its byte and a string begins with its
+    # first: tested here without the call, which cost ``".*?"`` +3% ``Ir``
+    # where nearly every entry refuses.
+    if nextLeaf.kind == nkLiteral and int(nextLeaf.rune) < 0x80 and
+        ctx.pos < ctx.subjectEnd:
+      if ctx.subject[ctx.pos] == char(nextLeaf.rune):
+        return true
+      sets = leafRunAccepts(ctx, body, runSet)
+      if sets:
+        runSet.excl uint8(nextLeaf.rune)
+      break first
+    if nextLeaf.kind == nkString and nextLeaf.bytes.len > 0 and ctx.pos < ctx.subjectEnd and
+        ctx.subject[ctx.pos] != nextLeaf.bytes[0]:
+      sets = leafRunAccepts(ctx, body, runSet)
+      if sets:
+        runSet.excl nextLeaf.bytes[0].uint8
+      break first
     if ctx.pos < ctx.subjectEnd and leadLeafEnd(ctx, nextLeaf) >= 0:
       return true
+    # The set is cut down in place: a one-byte set built apart and subtracted
+    # is read back wider than it was written, a stall no ``Ir`` count shows.
+    sets = leafRunAccepts(ctx, body, runSet)
+    if not sets:
+      break first
+    case nextLeaf.kind
+    of nkLiteral, nkEscapedLiteral:
+      # A literal's gate is never runnable, but with no fold an ASCII one
+      # answers an ASCII byte by itself, and one past ASCII, compared by its
+      # encoded bytes, begins at no ASCII byte: nothing to take out.
+      let r = if nextLeaf.kind == nkLiteral: nextLeaf.rune else: nextLeaf.escapedRune
+      if int(r) < 0x80:
+        runSet.excl uint8(r)
+    of nkString:
+      # Not a one-byte leaf, so no gate set; with no fold it can begin only
+      # at its first byte, so the run stops there and nowhere else.  A byte
+      # past ASCII is outside every run set anyway.
+      if nextLeaf.bytes.len > 0:
+        runSet.excl nextLeaf.bytes[0].uint8
+      else:
+        sets = false
+    else:
+      var nextAcc: set[uint8]
+      sets = leafRunAccepts(ctx, nextLeaf, nextAcc)
+      runSet = runSet - nextAcc
+  while true:
+    # Only where the run takes a byte: setting up an empty one cost Japanese
+    # and Cyrillic text, whose bytes are in no run set, up to +24% ``Ir``, and
+    # ``(.*?) \{`` over an indentation, each space a possible start of the
+    # string, +14%.
+    if sets and ctx.pos < ctx.subjectEnd and ctx.subject[ctx.pos].uint8 in runSet:
+      let limit = ctx.leafRunLimit(
+        if maxRep < 0:
+          maxRep
+        else:
+          maxRep - count
+      )
+      let e = leafRunEnd(ctx, runSet, limit)
+      let span = e - ctx.pos
+      ctx.steps += span
+      count += span
+      ctx.pos = e
+      if ctx.steps > ctx.stepLimit:
+        raise newException(RegexLimitError, "match step limit exceeded")
+      refused = false
+    if not refused and ctx.pos < ctx.subjectEnd and leadLeafEnd(ctx, nextLeaf) >= 0:
+      return true
+    refused = false
     if maxRep >= 0 and count >= maxRep:
       return false
     let before = ctx.pos
-    if not matchWithCont(ctx, body, TrueCont):
-      ctx.pos = before
+    if not leafAnswer(ctx, body):
       return false
     if ctx.pos == before:
       return false # zero-width: a single-way leaf cannot vary, so stop
@@ -4295,6 +4415,12 @@ type MachineMode = enum
   mCont ## run the continuation chain from ``cont``
   mFail ## backtrack into the most recent choice
 
+template storedCount(count: int): int32 =
+  ## ``count`` as ``lsCount`` holds it.  A bounded repeat's count never passes
+  ## its ``int32`` bound; an unbounded one's may, over a subject past 2 GiB,
+  ## but is compared with nothing, so it stops at the top instead of raising.
+  int32(min(count, int(int32.high)))
+
 proc lazyScanResume(ctx: MatchContext, top: int): bool {.noinline.} =
   ## Resume the scan at ``ctx.choices[top]`` with one more rep, then scan on.
   ## Out of line to keep ``runMachine``'s switch small enough for ``pushChoice``
@@ -4305,13 +4431,13 @@ proc lazyScanResume(ctx: MatchContext, top: int): bool {.noinline.} =
   let body {.cursor.} = ctx.nodeAt(ctx.choices[top].lsBody)
   let nextLeaf {.cursor.} = ctx.nodeAt(ctx.choices[top].lsNext)
   let maxRep = ctx.choices[top].lsMaxRep
-  var count = ctx.choices[top].lsCount
+  var count = int(ctx.choices[top].lsCount)
   if maxRep < 0 or count < maxRep:
     let before = ctx.pos
-    if matchWithCont(ctx, body, TrueCont) and ctx.pos != before:
+    if leafAnswer(ctx, body) and ctx.pos != before:
       inc count
-      if lazyScanAdvance(ctx, body, nextLeaf, count, maxRep):
-        ctx.choices[top].lsCount = count
+      if lazyScanAdvance(ctx, body, nextLeaf, count, int(maxRep)):
+        ctx.choices[top].lsCount = storedCount(count)
         ctx.choices[top].lsPos = ctx.pos
         return true
     else:
@@ -5164,23 +5290,23 @@ proc runMachine(
               ctx.isSingleWayLeaf(nextLeaf):
             # Mandatory reps, then scan to the first admissible position.
             let scalars = saveScalars(ctx)
-            var count = 0'i32
+            var count = 0
             var atMin = true
-            while count < int32(qmin):
+            while count < qmin:
               let before = ctx.pos
               if not matchWithCont(ctx, body, TrueCont) or ctx.pos == before:
                 ctx.pos = before
                 atMin = false
                 break
               inc count
-            if atMin and lazyScanAdvance(ctx, body, nextLeaf, count, int32(qmax)):
+            if atMin and lazyScanAdvance(ctx, body, nextLeaf, count, qmax):
               ctx.pushChoice Choice(
                 kind: chLazyScan,
                 lsBody: body.id,
                 lsNext: nextLeaf.id,
                 lsCont: cont,
                 lsFramesLen: ctx.framesLen.int32,
-                lsCount: count,
+                lsCount: storedCount(count),
                 lsMaxRep: int32(qmax),
                 lsPos: ctx.pos,
                 lsScalars: scalars,
@@ -6127,28 +6253,6 @@ proc runMachine(
         ctx.choicesLen = top
         mode = mFail
 
-template leafAnswer(ctx: MatchContext, node: Node): bool =
-  ## ``matchWithCont`` for a leaf under ``TrueCont``: one step, then the leaf's
-  ## first way.  A template so [leafRepeatRun] repeats a leaf without calling
-  ## back into ``matchWithCont``: the recursion lost gcc's split of that proc,
-  ## +3% Ir on the ``".*?"`` bench item.
-  block:
-    inc ctx.steps
-    if ctx.steps > ctx.stepLimit:
-      raise newException(RegexLimitError, "match step limit exceeded")
-    var e = -1
-    case node.kind
-    of nkString:
-      e = stringAdvance(ctx, node)
-    of nkCharType:
-      e = charTypeAdvance(ctx, node.charType)
-    else:
-      var ways = leafWays(ctx, node)
-      e = firstWayEnd(ways, leafVariantAdvance(ctx, node, v))
-    if e >= 0:
-      ctx.pos = e
-    e >= 0
-
 template pastAsciiEnd(ctx: MatchContext, body: Node): int =
   ## The end of a single-way class or type ``body`` at a byte past ASCII at
   ## ``ctx.pos``, or -1, as ``leafAnswer`` finds it without its dispatch.
@@ -6484,57 +6588,6 @@ proc soleRunAnswer(ctx: MatchContext, node: Node): bool =
   var count: int
   leafRepeatRun(ctx, node, count, sole = true)
 
-proc concatLazyScan(
-    ctx: MatchContext, body, nextLeaf: Node, count: var int, maxRep: int
-): bool {.noinline.} =
-  ## [lazyScanAdvance] for [concatAnswer], with its steps: on to the first
-  ## position ``nextLeaf`` matches at, one repetition of ``body`` a step.
-  ## Where a byte set decides both leaves, the ASCII bytes ``body`` takes and
-  ## ``nextLeaf`` refuses go as one run, charged as [leafRepeatRun] charges
-  ## its run.  ``ctx.pos`` and ``count`` are left at what the walk reached.
-  var bodyAcc, nextAcc: set[uint8]
-  var sets = leafRunAccepts(ctx, body, bodyAcc)
-  if sets:
-    case nextLeaf.kind
-    of nkLiteral, nkEscapedLiteral:
-      # A literal's gate is never runnable, but with no fold
-      # (``markConcatAnswer``) an ASCII one answers an ASCII byte by itself.
-      when not defined(release):
-        doAssert not foldsCase(ctx.flags)
-      let r = if nextLeaf.kind == nkLiteral: nextLeaf.rune else: nextLeaf.escapedRune
-      if int(r) < 0x80:
-        nextAcc = {uint8(r)}
-      else:
-        sets = false
-    else:
-      sets = leafRunAccepts(ctx, nextLeaf, nextAcc)
-  let runSet = bodyAcc - nextAcc
-  while true:
-    if sets:
-      let limit = ctx.leafRunLimit(
-        if maxRep < 0:
-          maxRep
-        else:
-          maxRep - count
-      )
-      let e = leafRunEnd(ctx, runSet, limit)
-      let span = e - ctx.pos
-      ctx.steps += span
-      count += span
-      ctx.pos = e
-      if ctx.steps > ctx.stepLimit:
-        raise newException(RegexLimitError, "match step limit exceeded")
-    if ctx.pos < ctx.subjectEnd and leadLeafEnd(ctx, nextLeaf) >= 0:
-      return true
-    if maxRep >= 0 and count >= maxRep:
-      return false
-    let before = ctx.pos
-    if not leafAnswer(ctx, body):
-      return false
-    if ctx.pos == before:
-      return false # zero-width: a single-way leaf cannot vary, so stop
-    inc count
-
 proc concatRepEnds(
     ctx: MatchContext, body: Node, repStart, repCount: int
 ): int {.noinline.} =
@@ -6695,7 +6748,7 @@ template concatAnswerIn(ctx: MatchContext, node: Node, wrapped: static bool): bo
             break
           inc repCount
         if ok:
-          ok = concatLazyScan(ctx, body, child.quantNextLeaf, repCount, child.quantMax)
+          ok = lazyScanAdvance(ctx, body, child.quantNextLeaf, repCount, child.quantMax)
         if ok:
           choice = i
       elif choice >= 0:
@@ -6737,7 +6790,7 @@ template concatAnswerIn(ctx: MatchContext, node: Node, wrapped: static bool): bo
         let before = ctx.pos
         if leafAnswer(ctx, body) and ctx.pos != before:
           inc repCount
-          ok = concatLazyScan(ctx, body, rep.quantNextLeaf, repCount, rep.quantMax)
+          ok = lazyScanAdvance(ctx, body, rep.quantNextLeaf, repCount, rep.quantMax)
       if not ok:
         ctx.pos = startPos
         return false

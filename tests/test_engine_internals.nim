@@ -2467,6 +2467,233 @@ suite "a lazy repeat of a single-way leaf is a scan, not a choice per rep":
     check lazyScanned("(a*?b)c") # ... but the sibling inside it is still safe
     check search("aabaa", re("(a*?)b\\g<1>")).boundaries[0] == 0 .. 3
 
+suite "the lazy scan agrees with a walk of one repetition at a time":
+  # The machine's lazy arm and ``concatAnswer`` run one scan,
+  # [lazyScanAdvance], so checking ``concatAnswer`` against the machine no
+  # longer covers it.  The reference here is the walk the machine ran before
+  # the two shared it: one repetition of the body through ``matchWithCont``
+  # at a time, the next leaf tested before each.  Both run from every start,
+  # and must agree on the answer, the position, the count, the steps
+  # charged, and where a step limit raises.
+
+  proc walkReference(
+      ctx: MatchContext, body, nextLeaf: Node, count: var int, maxRep: int
+  ): bool =
+    privateAccess(MatchContext)
+    while true:
+      if ctx.pos < ctx.subjectEnd and leadLeafEnd(ctx, nextLeaf) >= 0:
+        return true
+      if maxRep >= 0 and count >= maxRep:
+        return false
+      let before = ctx.pos
+      if not matchWithCont(ctx, body, TrueCont):
+        ctx.pos = before
+        return false
+      if ctx.pos == before:
+        return false
+      inc count
+
+  proc lazyNodes(n: Node, acc: var seq[Node]) =
+    if n == nil:
+      return
+    if n.kind == nkQuantifier and n.quantKind == qkLazy and n.quantNextLeaf != nil:
+      acc.add n
+    for c in n.childNodes:
+      lazyNodes(c, acc)
+
+  proc compareScan(
+      pattern: string,
+      subject: string,
+      flags: RegexFlags = {},
+      inForce: Option[RegexFlags] = none(RegexFlags),
+      lookLimit = -1,
+  ): int =
+    ## The starts, counts and limits the scan and the walk differ at; -1
+    ## when ``pattern`` has no lazy repeat the scan would run.
+    privateAccess(MatchContext)
+    var r = re(pattern, flags)
+    var nodes: seq[Node]
+    lazyNodes(r.ast, nodes)
+    if nodes.len == 0:
+      return -1
+    let ctx = newMatchContext(r.captureCount)
+    for node in nodes:
+      let body = node.quantBody
+      let nextLeaf = node.quantNextLeaf
+      for stepLimit in [0, 1, 2, 3, 5, 8, 13, 40]:
+        for start in 0 .. subject.len:
+          for (count0, maxRep) in [
+            (0, node.quantMax), (0, -1), (0, 0), (0, 1), (0, 3), (2, 4), (1, -1)
+          ]:
+            var answers: array[2, (bool, int, int, int, bool)]
+            for side in 0 .. 1:
+              resetForRegex(ctx, subject, addr r, stepLimit, DefaultMaxRecursionDepth)
+              resetForPosition(ctx, start, start)
+              if inForce.isSome:
+                ctx.flags = inForce.get
+              if lookLimit >= 0:
+                ctx.lookLimit = lookLimit
+              ctx.steps = 0
+              var count = count0
+              var found = false
+              var raised = false
+              try:
+                found =
+                  if side == 0:
+                    lazyScanAdvance(ctx, body, nextLeaf, count, maxRep)
+                  else:
+                    walkReference(ctx, body, nextLeaf, count, maxRep)
+              except RegexLimitError:
+                raised = true
+              # A false leaves ``pos`` and ``count`` to the caller, which
+              # restores both; a raise leaves only the steps.
+              answers[side] =
+                if raised:
+                  (false, -1, -1, ctx.steps, true)
+                elif found:
+                  (true, ctx.pos, count, ctx.steps, false)
+                else:
+                  (false, -1, -1, ctx.steps, false)
+            if answers[0] != answers[1]:
+              inc result
+              echo pattern,
+                " on ",
+                subject.escape,
+                " from ",
+                start,
+                " count ",
+                count0,
+                " max ",
+                maxRep,
+                " limit ",
+                stepLimit,
+                ": ",
+                answers[0],
+                " vs ",
+                answers[1]
+
+  const Subjects = [
+    "", "x", "ab {c}", "a b c {d} e {f}", "aaa{ab {", " { {{  {", "line\nnext {x}\n {",
+    "caf\xC3\xA9 {\xE6\x97\xA5 {", "\x80 {\xC3 {\xF0\x9F {", "--x-->--->x",
+    "aaaaaaaaaaaaaaaaaaaab",
+  ]
+
+  test "a string as the next leaf":
+    for subject in Subjects:
+      check compareScan(".*? \\{", subject) == 0
+      check compareScan("[^}]*? \\{", subject) == 0
+      check compareScan("\\w*?ab", subject) == 0
+      check compareScan("[a-z]*?\\{x", subject) == 0 # the body refuses the first byte
+      check compareScan("[ {]*?\\{\\{", subject) == 0 # the body takes it
+      check compareScan("<!--.*?-->", subject) == 0
+      check compareScan(".*?\xC3\xA9 ", subject) == 0 # a first byte past ASCII
+      check compareScan(".{2,5}? \\{", subject) == 0
+      check compareScan(".*? \\{", subject, {rfMultiline}) == 0
+
+  test "a literal, a class and a type as the next leaf":
+    for subject in Subjects:
+      check compareScan(".*?\\{", subject) == 0
+      check compareScan("a*?b", subject) == 0
+      check compareScan(".*?[{}]", subject) == 0
+      check compareScan(".*?\\s", subject) == 0
+      check compareScan("\\S*?\xC3\xA9", subject) == 0
+      check compareScan(".*?\xC3\xA9", subject) == 0 # the run passes every ASCII byte
+      check compareScan(".*?\xE6\x97\xA5", subject) == 0
+      check compareScan(".{0,3}?\\x{E9}", subject) == 0
+      check compareScan("[^\\n]*?\\n", subject) == 0
+
+  test "the flags in force, not the pattern's, decide the run":
+    # The machine scans under ``ctx.flags``, which a flag group moves away
+    # from the flags the gates were bound under; ``.`` takes ``\n`` under
+    # ``(?m)`` only.
+    for subject in Subjects:
+      check compareScan(".*? \\{", subject, inForce = some({rfMultiline})) == 0
+      check compareScan(
+        ".*? \\{", subject, {rfMultiline}, inForce = some(RegexFlags({}))
+      ) == 0
+      check compareScan("\\w*?ab", subject, inForce = some({rfAsciiWord})) == 0
+
+  test "a count past int32 is stored at its top, not raised on":
+    # An unbounded repeat over a subject past 2 GiB, which no test can hold.
+    check storedCount(0) == 0
+    check storedCount(int(int32.high)) == int32.high
+    when sizeof(int) > 4: # a 32-bit ``int`` cannot hold the count
+      check storedCount(int(int32.high) + 1) == int32.high
+
+  test "a look-behind window bounds the run":
+    for subject in Subjects:
+      for limit in 0 .. subject.len:
+        check compareScan(".*? \\{", subject, lookLimit = limit) == 0
+        check compareScan("a*?b", subject, lookLimit = limit) == 0
+
+  test "the scan answers where the machine reaches it":
+    # Shapes ``concatAnswer`` never takes, each run by the machine; an
+    # alternation branch no subject here holds (``|\\x{10FFFF}{2}``) keeps the oracle's
+    # body off the scan, so it repeats one ``matchWithCont`` at a time.
+    const shapes = [
+      # the header part of rebar's unstructured-to-json/extract: a lazy class
+      # inside a capture inside a repeated alternation group
+      (
+        "((?:(?:\\[[^\\]]*?\\]|\\([^\\)]*?\\)): )*)(.*?) \\{([^\\}]*)\\}",
+        "((?:(?:\\[(?:[^\\]]|\\x{10FFFF}{2})*?\\]|\\((?:[^\\)]|\\x{10FFFF}{2})*?\\)): )*)((?:.|\\x{10FFFF}{2})*?) \\{([^\\}]*)\\}",
+      ),
+      ("(?:x|(.*?) \\{)!", "(?:x|((?:.|\\x{10FFFF}{2})*?) \\{)!"),
+      ("a(?m).*? \\{", "a(?m)(?:.|\\x{10FFFF}{2})*? \\{"),
+      ("(?<=a.*? \\{)x", "(?<=a(?:.|\\x{10FFFF}{2})*? \\{)x"),
+      ("(?<=\\{.{0,3}? \\{)x", "(?<=\\{(?:.|\\x{10FFFF}{2}){0,3}? \\{)x"),
+      ("(?=.*? \\{)\\w+", "(?=(?:.|\\x{10FFFF}{2})*? \\{)\\w+"),
+      (
+        "(?:\\x{10FFFF}|(\\w*?)\xC3\xA9 \\{)",
+        "(?:\\x{10FFFF}|((?:\\w|\\x{10FFFF}{2})*?)\xC3\xA9 \\{)",
+      ),
+      (
+        "(?:\\x{10FFFF}|(\\w*?)\xC3\xA9)",
+        "(?:\\x{10FFFF}|((?:\\w|\\x{10FFFF}{2})*?)\xC3\xA9)",
+      ),
+      (
+        "(?:\\x{10FFFF}|\\S*? \\{(\\d))",
+        "(?:\\x{10FFFF}|(?:\\S|\\x{10FFFF}{2})*? \\{(\\d))",
+      ),
+      ("([ab]*?)ab\\1", "((?:[ab]|\\x{10FFFF}{2})*?)ab\\1"),
+    ]
+    const subjects = [
+      "[1:2]: (3): msg here {src:1}",
+      "x! a b {! a {",
+      "a\nb {x",
+      "aa {x a\n {x",
+      "\xC3\xA9 {x caf\xC3\xA9 {",
+      "{ab {x{ {x",
+      "abab abaab",
+      "\x80a \xC3 {1",
+      # these two need repetitions before the string: a run, then the rest
+      "x {1 xyz {2",
+      "aaba",
+    ]
+    for (pattern, oracle) in shapes:
+      var hit, miss: seq[Node]
+      lazyNodes(re(pattern).ast, hit)
+      lazyNodes(re(oracle).ast, miss)
+      check hit.len > 0
+      for n in miss: # annotated, but the body is no leaf
+        check n.quantBody.kind notin
+          {nkString, nkLiteral, nkEscapedLiteral, nkCharClass, nkCharType}
+      let r = re(pattern)
+      let o = re(oracle)
+      check not (r.ast.kind == nkConcat and r.ast.concatAnswer)
+      for subject in subjects:
+        for start in 0 .. subject.len:
+          let a = search(subject, r, start)
+          let b = search(subject, o, start)
+          check a.found == b.found
+          if a.found and b.found:
+            check a.boundaries == b.boundaries
+    # The answers after a run, pinned: the oracle alone would not show that a
+    # subject reached one.
+    let d = search("xyz {2", re("(?:\\x{10FFFF}|\\S*? \\{(\\d))"))
+    check d.found and d.boundaries == @[Span(a: 0, b: 6), Span(a: 5, b: 6)]
+    let g = search("aaba", re("([ab]*?)ab\\1"))
+    check g.found and g.boundaries == @[Span(a: 0, b: 4), Span(a: 0, b: 1)]
+
 suite "the ASCII class bitset and the atom walk agree by construction":
   # ``classAdvance`` answers a one-byte class member test from a bitset the
   # compiler precomputed, instead of walking the class's atoms.  The bitset is
