@@ -2269,14 +2269,16 @@ suite "a greedy repeat retreats to the byte its continuation requires":
     # Every give-back rejected but the first: the retreat lands on zero.
     check search("ba", re(".*b")).boundaries[0] == 0 .. 1
 
-  test "a continuation with more than one first character keeps every give-back":
-    # ``\s*=`` can begin with a space or with ``=``, so no byte is written and
-    # the repeat gives back as it always did.
+  test "a continuation with more than one first character states no byte":
+    # ``\s*=`` can begin with a space or with ``=``, so no byte is written.
+    # Neither is in ``[a-z]``, so the repeat is made possessive instead (the
+    # suite below checks it); a set is read only where the body overlaps.
     check search("ab  = ef", re("[a-z]*\\s*=")).boundaries[0] == 0 .. 5
     # A singleton the body cannot match is the possessive rewrite's case, not
     # this one: ``\w`` and ``=`` are disjoint, so no give-back is left to skip.
     check search("ab cd=ef", re("\\w*=")).boundaries[0] == 3 .. 6
-    # A non-ASCII continuation states no byte either.
+    # A non-ASCII continuation states no byte either: a literal past ASCII
+    # states no first character at all (the suite below checks it).
     check search("ab本cd本", re(".*本")).boundaries[0] == 0 .. 10
 
   test "what ran after the skipped give-backs is still undone":
@@ -2299,6 +2301,129 @@ suite "a greedy repeat retreats to the byte its continuation requires":
     check search("aaa", re("(?i:a*A)")).boundaries[0] == 0 .. 3
     check search("aaa", re("a*A", {rfIgnoreCase})).boundaries[0] == 0 .. 3
     check not search("aaa", re("(?:(?i)a*)A")).found
+
+suite "a greedy repeat retreats to the bytes a set states":
+  # Where the continuation can begin with more than one character but not
+  # with every ASCII byte, ``annotateContinuations`` names a ``FollowSet``
+  # in ``quantFollowByte``, and the retreat skips the give-backs whose stop
+  # position holds a byte outside it.  The same failure mode as above: a
+  # skipped position that could have matched.  Every answer below is the
+  # one the give-backs gave before the set (checked against 468db10).
+
+  proc followOf(pattern: string): (int16, seq[FollowSet]) =
+    ## The first greedy repeat's ``quantFollowByte`` in ``pattern``, and the
+    ## pattern's sets.
+    privateAccess(Regex)
+    let r = re(pattern)
+    proc walk(n: Node): Node =
+      if n == nil:
+        return nil
+      if n.kind == nkQuantifier and n.quantKind == qkGreedy:
+        return n
+      for c in n.childNodes:
+        let q = walk(c)
+        if q != nil:
+          return q
+
+    (walk(r.ast).quantFollowByte, r.followSets)
+
+  test "several first characters name a set, past ASCII included":
+    let (follow, sets) = followOf(".*[^A-Z]")
+    check follow == int16(FollowSetBase)
+    check sets.len == 1
+    check 'A'.uint8 notin sets[0].bytes and 'Z'.uint8 notin sets[0].bytes
+    check '1'.uint8 in sets[0].bytes and '\n'.uint8 in sets[0].bytes
+    # Every byte from 0x80 up, whatever the continuation accepts there.
+    for b in 0x80'u8 .. 0xFF'u8:
+      check b in sets[0].bytes
+    let (f2, s2) = followOf(".*[A-Z]")
+    check f2 == int16(FollowSetBase)
+    check 'a'.uint8 notin s2[0].bytes and 0xE6'u8 in s2[0].bytes
+
+  test "a set that admits every ASCII byte is not written":
+    check followOf("[a-z]*[\\x00-\\x7F]")[0] == -1
+    # One ASCII byte keeps the byte, which ``memrchr`` reads faster.
+    check followOf(".*b")[0] == int16('b')
+
+  test "one ASCII byte with characters past ASCII names a set":
+    let (follow, sets) = followOf(".*[本x]")
+    check follow == int16(FollowSetBase)
+    check sets.len == 1
+    check sets[0].bytes == {'x'.uint8} + {0x80'u8 .. 0xFF'u8}
+    check search("x本ay", re(".*[本x]")).boundaries[0] == 0 .. 4
+    # A literal past ASCII states no first character, so nothing is named.
+    check followOf(".*本") == (-1'i16, newSeq[FollowSet]())
+
+  test "a continuation the body cannot begin is possessive, not a set":
+    proc firstQuant(n: Node): Node =
+      if n == nil:
+        return nil
+      if n.kind == nkQuantifier:
+        return n
+      for c in n.childNodes:
+        let q = firstQuant(c)
+        if q != nil:
+          return q
+
+    let q = firstQuant(re("[a-z]*\\s*=").ast)
+    check q.quantKind == qkPossessive
+    check q.quantFollowByte == -1
+
+  test "past the cap a repeat keeps every give-back":
+    # Distinct sets ``[^xy]``, one per branch, more than ``MaxFollowSets``.
+    privateAccess(Regex)
+    var branches: seq[string]
+    for x in 'a' .. 'z':
+      for y in succ(x) .. 'z':
+        branches.add ".*[^" & x & y & "]"
+    check branches.len > 256
+    let r = re(branches.join("|"))
+    check r.followSets.len == 256
+    var follows: seq[int16]
+    proc walk(n: Node) =
+      if n == nil:
+        return
+      if n.kind == nkQuantifier and n.quantKind == qkGreedy:
+        follows.add n.quantFollowByte
+      for c in n.childNodes:
+        walk(c)
+
+    walk(r.ast)
+    check follows.len == branches.len
+    check follows[255] == int16(FollowSetBase + 255)
+    check follows[256] == -1 and follows[^1] == -1
+    check search("abab", r).boundaries[0] == 0 .. 4
+
+  test "one set is stored once":
+    let (follow, sets) = followOf(".*[^A-Z]|x.*[^A-Z]")
+    check follow == int16(FollowSetBase)
+    check sets.len == 1
+
+  test "it lands on the last position whose byte is in the set":
+    check search("AA1A", re(".*[^A-Z]")).boundaries[0] == 0 .. 3
+    check not search("AAAA", re(".*[^A-Z]")).found
+    check search("ab12cd", re("\\w+\\d")).boundaries[0] == 0 .. 4
+    # Every start reads the run to the end and back: rebar's quadratic.
+    var spans: seq[Span]
+    for m in findAll("A".repeat(100), re(".*[^A-Z]|[A-Z]")):
+      spans.add m.boundaries[0]
+    check spans.len == 100
+    check spans[0] == 0 .. 1 and spans[99] == 99 .. 100
+
+  test "the repeat's minimum still bounds the retreat":
+    check search("AA1A", re("[A-Z0-9]{2,}[^A-Z]")).boundaries[0] == 0 .. 3
+    # The only admitted byte is below the minimum.
+    check not search("A1AA", re("[A-Z0-9]{2,}[^A-Z]")).found
+
+  test "a multibyte tail is walked by its stored positions":
+    check search("本AA", re(".*[^A-Z]")).boundaries[0] == 0 .. 3
+    check search("A本A", re(".*[^A-Z]")).boundaries[0] == 0 .. 4
+    check search("a\u2003b", re("\\w+\\s")).boundaries[0] == 0 .. 4
+    check search("x本y本z", re(".*\\p{Han}")).boundaries[0] == 0 .. 8
+
+  test "a malformed byte past ASCII is never skipped":
+    check search("\xC1\x81AA", re(".*[^A-Z]")).boundaries[0] == 0 .. 2
+    check search("A\xC1\x81A", re("A.*[^B-Z]")).boundaries[0] == 0 .. 4
 
 suite "a lazy repeat of a single-way leaf is a scan, not a choice per rep":
   # The mirror image of the greedy scan above.  Greedy takes every repetition

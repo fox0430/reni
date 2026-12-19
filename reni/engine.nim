@@ -534,7 +534,8 @@ type
       srFollow: int16
         ## ``Node.quantFollowByte``, or -1.  A give-back hands the continuation
         ## the character at its stop position, so a position not holding this
-        ## byte is skipped rather than dispatched -- see [retreatToFollowByte].
+        ## byte (or a byte of the [FollowSet] it names) is skipped rather than
+        ## dispatched -- see [retreatToFollowByte].
       srScalars: ScalarState
         ## State at repeat start. Only ``pos`` comes from the body; the rest
         ## covers what the continuation changed (``\K``, flags). Captures need
@@ -4445,6 +4446,28 @@ proc lazyScanResume(ctx: MatchContext, top: int): bool {.noinline.} =
   restoreScalars(ctx, ctx.choices[top].lsScalars)
   false
 
+proc retreatToFollowSet(ctx: MatchContext, top: int, back, minRep: int32): int32 =
+  ## [retreatToFollowByte] for an ``srFollow`` naming a [FollowSet]: the
+  ## byte at the position handed must be in it.  A pattern holding no such
+  ## set (one the follow was not derived for) skips nothing.
+  let fs = followSetAt(ctx.regex, ctx.choices[top].srFollow)
+  if fs == nil:
+    return back
+  let runCount = ctx.choices[top].srRunCount
+  let posOff = int(ctx.choices[top].srPosOff)
+  let start = ctx.pos
+  result = back
+  while result > runCount and result >= minRep:
+    let p = ctx.repPositions[posOff + int(result - runCount) - 1]
+    if uint8(ctx.subject[p]) in fs.bytes:
+      return
+    dec result
+  if result >= minRep:
+    let q = rfindAnyByte(
+      ctx.subject.data, start + int(minRep), start + int(result) + 1, fs.bytes, fs.scan
+    )
+    result = (if q < 0: minRep - 1 else: int32(q - start))
+
 proc retreatToFollowByte(
     ctx: MatchContext, top: int, back, minRep: int32
 ): int32 {.noinline.} =
@@ -4452,7 +4475,8 @@ proc retreatToFollowByte(
   ## can use.  It requires ``srFollow`` at the position it is handed, so every
   ## other position fails at its first leaf and is skipped rather than
   ## dispatched.  ``ctx.pos`` is the repeat's start, which ``restoreScalars``
-  ## has just put back.
+  ## has just put back.  An ``srFollow`` from ``FollowSetBase`` up names a
+  ## byte set instead ([retreatToFollowSet]).
   ##
   ## The caller passes ``back = count - 1``, so every position read below ends
   ## a repetition the repeat already took and is inside the subject; the
@@ -4461,6 +4485,8 @@ proc retreatToFollowByte(
   ##
   ## Out of line for the same reason [lazyScanResume] is: only an annotated
   ## repeat calls it, and the arm stays the size the other items pay for.
+  if ctx.choices[top].srFollow >= FollowSetBase:
+    return retreatToFollowSet(ctx, top, back, minRep)
   let want = char(ctx.choices[top].srFollow)
   let runCount = ctx.choices[top].srRunCount
   let posOff = int(ctx.choices[top].srPosOff)
@@ -6800,7 +6826,14 @@ template concatAnswerIn(ctx: MatchContext, node: Node, wrapped: static bool): bo
       let minRep = rep.quantMin
       let follow = rep.quantFollowByte
       var back = repCount - 1
-      if choiceEnd - repStart == repCount:
+      if follow >= FollowSetBase:
+        (back, ends) = concatRetreatToSet(
+          ctx, rep, back, repStart, choiceEnd - repStart == repCount, ends
+        )
+        if back < minRep:
+          ctx.pos = startPos
+          return false
+      elif choiceEnd - repStart == repCount:
         # One byte a repetition: repetition ``k`` ends ``k`` bytes in.
         if follow >= 0 and back >= minRep:
           let q = rfindByte(
@@ -6831,6 +6864,44 @@ template concatAnswerIn(ctx: MatchContext, node: Node, wrapped: static bool): bo
         capWrite(choiceCap, repStart, ctx.pos)
     i = choice + 1
   true
+
+proc concatRetreatToSet(
+    ctx: MatchContext, rep: Node, back, repStart: int, oneByte: bool, ends: int
+): (int, int) {.noinline.} =
+  ## [concatAnswerIn]'s give-back for a repeat whose follow names a
+  ## [FollowSet]: the last repetition at or below ``back``, and at or above
+  ## the minimum, whose end holds a byte of the set, as [retreatToFollowSet]
+  ## reads it, so the two skip the same give-backs.  Puts ``ctx.pos`` at its
+  ## end, or returns less than the minimum and leaves it.  ``oneByte`` says
+  ## every repetition is one byte wide; otherwise ``ends`` locates them,
+  ## worked out here the first time and returned beside the answer.  Out of
+  ## line, and ``ends`` by value: inlined, or with ``ends`` a ``var`` the
+  ## caller must keep in memory, every ``concatAnswer`` call paid 5-8
+  ## instructions more.
+  let minRep = rep.quantMin
+  let fs = followSetAt(ctx.regex, rep.quantFollowByte)
+  var back = back
+  var ends = ends
+  if oneByte:
+    if fs != nil and back >= minRep:
+      let q = rfindAnyByte(
+        ctx.subject.data, repStart + minRep, repStart + back + 1, fs.bytes, fs.scan
+      )
+      back = (if q < 0: minRep - 1 else: q - repStart)
+    if back >= minRep:
+      ctx.pos = repStart + back
+  else:
+    if ends < 0:
+      ends = concatRepEnds(ctx, rep.quantBody, repStart, back + 1)
+    template endOf(k: int): int =
+      (if k == 0: repStart else: ctx.repPositions[ends + k - 1])
+
+    if fs != nil:
+      while back >= minRep and uint8(ctx.subject[endOf(back)]) notin fs.bytes:
+        dec back
+    if back >= minRep:
+      ctx.pos = endOf(back)
+  (back, ends)
 
 proc concatAnswerWrapped(ctx: MatchContext, node: Node): bool =
   ## [concatAnswerIn] for a sequence with an item in a wrapper

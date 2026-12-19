@@ -504,10 +504,15 @@ type
         ## checks those flags have not moved, as for a [LeafGate].
       quantFollowByte*: int16 = -1
         ## Set by ``annotateContinuations``: the ASCII byte the continuation
-        ## must have where a give-back hands it the position, or -1 where it
-        ## can begin with more than one character.  A greedy repeat over a one-way
-        ## leaf then retreats straight to the positions holding that byte --
-        ## see ``retreatToFollowByte``.
+        ## must have where a give-back hands it the position; or, from
+        ## ``FollowSetBase`` up, ``FollowSetBase`` plus the index of a
+        ## [FollowSet] in ``Regex.followSets`` the byte there must be in; or
+        ## -1 where neither is stated: the continuation's first characters
+        ## are not known (folding, a literal past ASCII, ...), they take in
+        ## 128 or more ASCII bytes, or the pattern names ``MaxFollowSets``
+        ## sets already.  A greedy repeat over a
+        ## one-way leaf then retreats straight to the positions that byte or
+        ## set admits -- see ``retreatToFollowByte``.
         ##
         ## -1 is both the safe value and the declared default, so a node no
         ## pass visits keeps every give-back.  Build an ``nkQuantifier`` with
@@ -867,6 +872,11 @@ const EveryNamedGroup* = high(int32)
   ## inside: for ``\g<name>``, and for a bare ``(?(name)...)``.  Oniguruma
   ## reads the bare spelling as a condition on the pattern ``name``; reni
   ## reads it as PCRE2 does, as a test of every group so named.
+
+const FollowSetBase* = 256
+  ## **Internal API.** The least ``Node.quantFollowByte`` that names a
+  ## [FollowSet] rather than a byte: past every byte, so a test for "some
+  ## follow" stays ``>= 0``.
 
 const NoNodeId* = NodeId(0)
   ## **Internal API.** The node table's reserved slot 0, which holds ``nil``.
@@ -1644,6 +1654,22 @@ type
       ## candidate scan (``nextCandidateIntoCtx``) reads it before the lead
       ## prefilter; a search does not.  Last, for the reason ``repeatCopies``
       ## gives.
+    followSets: seq[FollowSet]
+      ## The [FollowSet]s a ``Node.quantFollowByte`` of ``FollowSetBase``
+      ## and up names, by that value less ``FollowSetBase``.  Empty where no
+      ## repeat names one.  Last, for the reason ``repeatCopies`` gives.
+
+  FollowSet* = object
+    ## The bytes a greedy repeat's continuation can begin with, where that is
+    ## not one ASCII byte alone (bytes past ASCII among them, or several ASCII
+    ## bytes) and fewer than 128 ASCII bytes can: a give-back to a position
+    ## holding none of them fails at the continuation's first leaf, so the
+    ## matcher retreats past it.  Every byte from 0x80 up is in ``bytes``,
+    ## whatever the continuation accepts past ASCII: a lenient decode reads
+    ## an overlong form as the ASCII character, so a lead byte past ASCII
+    ## proves nothing.
+    bytes*: set[uint8]
+    scan*: ByteSetScan ## ``bytes`` laid out for [rfindAnyByte]
 
   LeadPrevTerm* = object
     ## One way a start can pass: its byte in ``cur`` and the byte before it
@@ -1849,6 +1875,19 @@ proc soleMemoAsk*(r: Regex, leaf: int, after: int32): bool {.noinline.} =
   ## writes its gates (a [LeafGate] is written after the pattern compiled):
   ## ``r`` is the caller's, never a copy, being an object this large.
   askWideMemo(cast[ptr LeafGate](unsafeAddr r.leafGates[leaf]), after)
+
+proc setFollowSets*(r: var Regex, sets: sink seq[FollowSet]) {.inline.} =
+  ## **Internal API.** Fill in the [FollowSet]s ``annotateContinuations``
+  ## named.
+  r.followSets = sets
+
+proc followSetAt*(r: ptr Regex, follow: int16): ptr FollowSet {.inline.} =
+  ## **Internal API.** The [FollowSet] a ``Node.quantFollowByte`` of
+  ## ``FollowSetBase`` and up names, or nil where ``r`` holds no such entry,
+  ## which the caller reads as "every byte".
+  let i = int(follow) - FollowSetBase
+  if i >= 0 and i < r[].followSets.len:
+    result = addr r[].followSets[i]
 
 proc setLeafGates*(r: var Regex, gates: sink seq[LeafGate]) {.inline.} =
   ## **Internal API.** Fill in [LeafGate]s.  Not ``initRegex``'s business: it
