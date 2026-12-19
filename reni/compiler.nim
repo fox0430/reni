@@ -7296,6 +7296,26 @@ type CallAfters = object
   queued: seq[bool]
   bodies: seq[Node] ## for [callTarget]
   namedCaptures: seq[(string, int)]
+  followSets: seq[FollowSet]
+    ## The [FollowSet]s the writing walk named, for ``Regex.followSets``.
+    ## Here because every arm carries this object already.
+
+const MaxFollowSets = 256
+  ## How many [FollowSet]s one pattern may name.  [followSetIndex] finds a set
+  ## by comparing it with every set named so far, so the cap keeps a pattern
+  ## with thousands of repeats linear to compile.  The 5,981 grammar patterns
+  ## name at most 14.  A repeat past the cap keeps every give-back.
+
+proc followSetIndex(calls: var CallAfters, bytes: set[uint8]): int =
+  ## The index of ``bytes`` in ``calls.followSets``, added if new, or -1
+  ## where ``MaxFollowSets`` are named already.
+  for i in 0 ..< calls.followSets.len:
+    if calls.followSets[i].bytes == bytes:
+      return i
+  if calls.followSets.len >= MaxFollowSets:
+    return -1
+  calls.followSets.add FollowSet(bytes: bytes, scan: initByteSetScan(bytes))
+  calls.followSets.high
 
 proc widen(calls: var CallAfters, g: int, r: ContinuationReq) =
   ## Join ``r`` into group ``g``'s end, and queue its body for another walk
@@ -7407,6 +7427,14 @@ proc annotateContinuations(
           # requirement (C27).
           for b in after.accept.ascii:
             node.quantFollowByte = int16(b)
+        elif after.accept.ascii.card < 128:
+          # Several characters, yet some ASCII byte is none of their first:
+          # the same skip over a byte set.  Every byte past ASCII stays in it
+          # ([FollowSet]).
+          const PastAscii = {0x80'u8 .. 0xFF'u8}
+          let i = calls.followSetIndex(after.accept.ascii + PastAscii)
+          if i >= 0:
+            node.quantFollowByte = int16(FollowSetBase + i)
     of qkLazy:
       node.quantNextLeaf = after.leaf
     of qkPossessive:
@@ -7502,7 +7530,7 @@ proc annotateRepeats(
     bodies: seq[Node],
     namedCaptures: seq[(string, int)],
     called: seq[bool],
-) =
+): seq[FollowSet] =
   ## [annotateContinuations] over the whole pattern, after working out what
   ## follows each called group: from nothing, one collecting walk over the
   ## pattern, then one over each called body whose join widened after it was
@@ -7514,6 +7542,8 @@ proc annotateRepeats(
   ##
   ## ``called`` is by slot, slot 0 the whole pattern, whose end is unknown
   ## already: a pattern whose calls all run it has no join to work out.
+  ##
+  ## Returns the [FollowSet]s the repeats name, for ``Regex.followSets``.
   var calls: CallAfters
   if called.len > 1 and true in called.toOpenArray(1, called.high):
     calls = CallAfters(
@@ -7545,6 +7575,7 @@ proc annotateRepeats(
       )
     calls.collect = false
   discard annotateContinuations(ast, flags, UnknownReq, false, true, calls)
+  result = move calls.followSets
 
 const PositionAnchors = {
   akLineBegin, akLineEnd, akStringBegin, akStringEnd, akStringEndOrNewline,
@@ -8132,8 +8163,9 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # Folding off, because both tracks are written for it.  After
   # ``markCalledGroups``, which names the groups whose end is a join.
   let noFold = not foldsCase(finalFlags)
+  var followSets: seq[FollowSet]
   if noFold:
-    annotateRepeats(ast, finalFlags, bodies, namedCaptures, called)
+    followSets = annotateRepeats(ast, finalFlags, bodies, namedCaptures, called)
   annotateLookaroundBounds(ast, finalFlags)
   var firstCharCache: FirstCharCache = nil
   var levelBackrefs = false
@@ -8480,6 +8512,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # under ``result.flags`` rather than ``finalFlags`` because the runtime
   # validity check is against the flags the ``Regex`` carries.
   result.setLeafGates(buildLeafGates(result.nodes, result.flags))
+  result.setFollowSets(followSets)
   result.setSoleScan(soleScanOf(result))
   # Only a positive look-behind narrows the byte before, and only a candidate
   # scan that does not answer its start at once (``nextCandidateIntoCtx``) asks
