@@ -1227,6 +1227,33 @@ proc findNewlineOrHigh*(
 
 const MaxChainElems* = 8 ## Elements a [RegionChain] holds at most.
 
+const LeadChainCounted* = 512
+  ## Bytes a [LeadChain]'s ``minRun`` looks for, at most: they are read again
+  ## at every start, for no step, so this bounds what a start may cost unseen
+  ## by ``stepLimit``.  A longer minimum's other bytes are the chain's to read,
+  ## or the matcher's where it has no more elements.
+
+const LeadChainMost* = 1024
+  ## Bytes [leadChainAt] takes for the counted elements together, at most,
+  ## before it answers ``LeadChainLong``, and [leadChainLong] reads on, for
+  ## steps.  Not those one read answers for, run by run
+  ## (``LeadChainObj.wholeRuns``).
+
+const LeadChainLong* = low(int)
+  ## [leadChainAt]'s answer where the read stopped at ``LeadChainMost``.
+
+const LeadChainBytesPerStep* = 64
+  ## Counted bytes past ``LeadChainMost`` that cost one step.  A search earns
+  ## ``SearchStepsPerByte`` for each byte its start moves, so a start may read
+  ## 6,400 more without drawing on the limit.  At a step a byte, as the matcher
+  ## charges, ``[a-z]{1,2000}\d+`` ran out of them over 8,000 letters, before
+  ## one read answered for a run (``LeadChainObj.wholeRuns``).
+
+type ChainCount = enum ## What [chainRead] does with the counted bytes.
+  ccNone ## Nothing: they cannot go past ``LeadChainMost``.
+  ccStop ## Stops where they do.
+  ccTotal ## Reads them all, and adds them up.
+
 type
   ChainElem* = object
     ## One element of a [RegionChain]: ``min`` to ``max`` (-1 unbounded)
@@ -1346,6 +1373,22 @@ proc chainRegion*(
     q = cast[int](hit) -% cast[int](data)
 
 type
+  MinRun* = ref object ## A run every match begins with, for [minRunStart].
+    n*: int ## Characters in it at least, ``MinRunProbe`` or more.
+    accept*: set[uint8] ## The ASCII bytes it takes.
+    high*: set[uint8]
+      ## The bytes past ASCII that a character it takes may hold, all of
+      ## ``0x80 .. 0xBF`` if any: empty where it takes none past ASCII.
+    goOn*: bool
+      ## Go on past refused starts to the first that has such a run, where
+      ## the search has no faster way to the next start.
+    gapSet*: set[uint8]
+      ## The bytes a start may stand on: ``accept``, and unless ``high`` is
+      ## empty every byte past ASCII.
+    gap*: ByteSetScan
+      ## ``gapSet`` laid out for the block scan, or ``runs`` 0 where its
+      ## bytes are too common for one, or strides pass the text faster.
+
   LeadChain* = ref LeadChainObj ## A [LeadChainObj] a ``Regex`` holds.
 
   LeadChainObj* = object
@@ -1355,7 +1398,8 @@ type
     ## decide, a fixed one or a variable one whose set shares no byte with
     ## the next element's (nor, past next ones that may be empty, with the
     ## first beyond them that may not), so it takes the whole run of its
-    ## bytes.  The last may not be empty.  At least two elements.
+    ## bytes.  The last may not be empty.  At least two elements, or one that
+    ## takes ``MinRunProbe`` characters or more.
     len*: int
     elems*: array[MaxChainElems, ChainElem]
     wholeSteps*: int
@@ -1375,6 +1419,23 @@ type
       ## a required byte's nor a caseless string's (``regionFold``).  Off
       ## under a literal scan too, which steps one byte past every refusal
       ## whatever the read returns ([runsScan]).
+    minRun*: MinRun
+      ## The first element's minimum as a run to look for, where it is
+      ## ``MinRunProbe`` or more, or nil: [leadChainAt] then reads with
+      ## [minRunRead].  Nil under a literal scan, as ``scanRuns``.
+    leadHigh*: set[uint8] ## The first element's ``MinRun.high``.
+    mayPassCount*: bool
+      ## Whether the counted elements may take more than ``LeadChainMost``
+      ## bytes together, so that the read has to count them.
+    wholeRuns*: int
+      ## How many elements, from the first on, take the whole run of their
+      ## bytes in every match ([chainWholeRuns]), so that one read of those
+      ## runs answers for every start in them ([wholeRunRead]).  0 under a
+      ## literal scan, as ``scanRuns``.
+    detour*: bool
+      ## ``minRun != nil or mayPassCount or wholeRuns > 0``: one test for all in
+      ## [leadChainAt], where a second cost ``(?:[A-Z][a-z]+\s*){10,100}``
+      ## 2.7% of its time.
 
 func chainRunsOnly*(ch: LeadChainObj): bool =
   ## Whether every element takes one or more bytes, any number of them, so
@@ -1385,6 +1446,32 @@ func chainRunsOnly*(ch: LeadChainObj): bool =
     if ch.elems[j].max >= 0 and not (j == ch.len - 1 and ch.elems[j].max == 1):
       return false
   true
+
+func chainWholeRuns*(ch: LeadChainObj): int =
+  ## [LeadChainObj.wholeRuns].  An element can only stop where its run does
+  ## where its set shares no byte with the next element's, nor, past next ones
+  ## that may be empty, with the first's that may not.  [chainPush] holds a
+  ## variable element to that, but not a fixed one.
+  ##
+  ## Up to the first element that may not be empty, where that is a counted
+  ## one of such a run: the ones before it that may be empty all are
+  ## (``-?[a-z]{600}\d+``).  Else the first alone, if it is a counted one.
+  func stopsWithRun(ch: LeadChainObj, k: int): bool =
+    if ch.elems[k].max < 2:
+      return false
+    for j in k + 1 ..< ch.len:
+      if ch.elems[k].accept * ch.elems[j].accept != {}:
+        return false
+      if ch.elems[j].min > 0:
+        return true
+    false
+
+  var k = 0
+  while k < ch.len and ch.elems[k].min == 0:
+    inc k
+  if k < ch.len and ch.stopsWithRun(k):
+    return k + 1
+  ord(ch.stopsWithRun(0))
 
 func chainFarStops*(ch: LeadChainObj): uint16 =
   ## [LeadChainObj.farStops].  For a refusal at element ``k``, at ``q``,
@@ -1479,6 +1566,209 @@ proc runsRead(
     return -2 - q
   -1
 
+const MinRunProbe* = 4
+  ## The shortest run [minRunStart] looks for.  Over text full of shorter
+  ## runs it breaks even with a read from the start at about 3 to 4 bytes.
+
+const MinRunQuiet = 2
+  ## Strides of [minRunStart] in a row that met no byte of the run before it
+  ## looks for the next one in blocks.
+
+const MinRunBackOff = 32
+  ## Strides more before the next look in blocks, after one that passed less
+  ## than ``MinRunGain`` strides' bytes: a look costs several strides, which
+  ## hex digits in prose do not pay back.
+
+const MinRunGain = 2 ## See ``MinRunBackOff``.
+
+const MinRunLong = 16
+  ## The shortest run whose strides are long enough for ``MinRunBackOff``:
+  ## under it a look in blocks is the faster whatever it passes.
+
+const MinRunCount* = 6
+  ## The shortest run [minRunStart] counts the characters of where they take
+  ## more bytes than one.  ``\w{4,}\b`` over Russian and Japanese lost 6-8%
+  ## to the count, which refuses too few words there to pay for itself.
+
+proc shortRunEnd(
+    data: ptr UncheckedArray[char], s, size: int, run: MinRun
+): int {.inline, raises: [].} =
+  ## Past the character the run refuses before ``run.n`` characters from
+  ## ``s``, or ``size`` where the text ends first: no start before it has such
+  ## a run.  -1 where ``n`` characters come first, or one the bytes do not
+  ## tell the width of (malformed), which is left to the matcher.  A character
+  ## past ASCII is refused by its first byte alone.
+  result = s
+  for _ in 1 .. run.n:
+    if result >= size:
+      return size
+    let b = uint8(data[result])
+    if b < 0x80'u8:
+      if b notin run.accept:
+        return result + 1
+      inc result
+      continue
+    let width =
+      if b < 0xC2'u8 or b > 0xF4'u8:
+        return -1
+      elif b < 0xE0'u8:
+        2
+      elif b < 0xF0'u8:
+        3
+      else:
+        4
+    if result + width > size:
+      return -1
+    for i in result + 1 ..< result + width:
+      if (uint8(data[i]) and 0xC0'u8) != 0x80'u8:
+        return -1
+    result += width
+    if b notin run.high:
+      return
+  result = -1
+
+proc minRunStart*(
+    data: ptr UncheckedArray[char], p, size, bound: int, run: MinRun, wide: var bool
+): int {.noinline, raises: [].} =
+  ## The first start at or after ``p`` that ``run`` may stand at, ``size``
+  ## where none is left; every start before it is refused.  Unless
+  ## ``run.goOn``, only as far as the first refusal carries it.  ``p`` is a
+  ## character's first byte, or a position the matcher decodes from as such.
+  ##
+  ## No start at or past ``bound``, ``size`` or less, is asked for: an answer
+  ## there says only that none is left before it.
+  ##
+  ## The ``n`` bytes from a start are read from the last one back: ``n``
+  ## characters take that many bytes or more, so a byte among them that the
+  ## run refuses ends every run from the starts up to it, and the next start
+  ## is past it.  So a text of shorter runs is read in strides of up to ``n``
+  ## bytes, and the strides read no byte twice.
+  ##
+  ## Digits are rare in prose: there the block scan for the next one passes
+  ## the text several times faster than strides of a few bytes, so it takes
+  ## over once ``MinRunQuiet`` strides in a row met none, and later again
+  ## where it passed little (``MinRunBackOff``).
+  ##
+  ## ``n`` bytes past ASCII may be fewer characters: from ``MinRunCount`` on
+  ## those are counted too ([shortRunEnd]).
+  ##
+  ## ``wide``: the bytes read do not decide whether a run stands at the
+  ## answer.  A byte past ASCII among them may be a character of the run, or
+  ## a lead byte before the refused one takes that into its character (a
+  ## malformed one).
+  wide = false
+  let n = run.n
+  var s = p
+  var known = p ## No refused byte between ``s`` and it.
+  var high = -1 ## The last byte of ``run.high`` met.
+  var quiet = 0 ## Strides in a row refused by the first byte they read.
+  var blocks = run.gap.runs > 0
+  let goTo = if run.goOn: bound else: 0 ## Return from here on.
+
+  template leadReaches(last, head: int): bool =
+    ## Whether a character from before ``head`` (none from before ``s``) may
+    ## reach past ``last``, by the width its lead byte declares.
+    var reaches = false
+    for i in max(s, head - 3) ..< head:
+      let b = uint8(data[i])
+      let width =
+        if b >= 0xF0'u8:
+          4
+        elif b >= 0xE0'u8:
+          3
+        elif b >= 0xC0'u8:
+          2
+        else:
+          1
+      if i + width > last:
+        reaches = true
+    reaches
+
+  while true:
+    if n > size - s:
+      return size
+    let stop = s + n - 1
+    var q = stop
+    while q >= known:
+      let b = uint8(data[q])
+      if b notin run.accept:
+        if b notin run.high:
+          break
+        if q > high:
+          high = q
+      dec q
+    if q < known:
+      if high < s:
+        return s
+      let e =
+        if n >= MinRunCount:
+          shortRunEnd(data, s, size, run)
+        else:
+          -1
+      if e < 0:
+        wide = true
+        return s
+      if e >= size:
+        return size
+      s = e
+      known = s
+      if s >= goTo:
+        return s
+      quiet = min(quiet, 0)
+      continue
+    var next = q + 1
+    if uint8(data[q]) < 0x80'u8:
+      if leadReaches(q, q):
+        wide = true
+        return s
+    elif run.high != {}:
+      # A lead byte, of a character no run takes, if it is well formed and
+      # none before it takes the byte into its own.  A byte of the next
+      # character's may be a stray one that is a character by itself.
+      let b = uint8(data[q])
+      next =
+        if b < 0xE0'u8:
+          q + 2
+        else:
+          q + 3
+      var whole = next <= size and not leadReaches(q, q)
+      if whole:
+        for i in q + 1 ..< next:
+          if (uint8(data[i]) and 0xC0'u8) != 0x80'u8:
+            whole = false
+      if not whole:
+        wide = true
+        return s
+    else:
+      # Past the rest of the refused character, to the next one's first byte.
+      while next < size and (uint8(data[next]) and 0xC0'u8) == 0x80'u8:
+        inc next
+      if leadReaches(next, next):
+        wide = true
+        return s
+    s = next
+    known = max(next, stop + 1)
+    if s >= goTo:
+      return s
+    if q < stop:
+      quiet = min(quiet, 0)
+    elif blocks:
+      inc quiet
+      if quiet == MinRunQuiet:
+        quiet = 0
+        let hit = findAnyByte(data, s, bound, run.gapSet, run.gap)
+        if hit < 0:
+          return bound
+        if leadReaches(hit, hit):
+          # No start, or not one the bytes tell: strides from here on, so
+          # that this stretch is not looked through again.
+          blocks = false
+        else:
+          if n >= MinRunLong and hit - s < MinRunGain * n:
+            quiet = -MinRunBackOff
+          s = hit
+          known = max(known, hit)
+
 const ChainGapScan = 16
   ## Bytes [leadChainAt] looks through for the next start after a refusal
   ## before it hands the gap to the search's own scans, which read a rare
@@ -1525,45 +1815,50 @@ proc runsScan(
     s = t
     result = r
 
-proc leadChainAt*(
-    data: ptr UncheckedArray[char], p, size: int, ch: LeadChain
-): int {.noinline, raises: [].} =
-  ## -1 where the bytes from ``p`` may begin a match by ``ch``; else they
-  ## rule out a match at ``p``, and the result is the next start worth
-  ## trying, ``p`` or past it.  Past it where the first unbounded element
-  ## has only fixed-width ones before it, ``n`` bytes in all, or ones that
-  ## may be empty and took nothing right before it: a start ``s``
-  ## up to its run's end ``e`` less ``n`` reads those ``n`` bytes inside the
-  ## run (or is refused by them), then the same run to ``e``, shorter but
-  ## for the same refusal, and the same bytes past it.  A byte past ASCII
-  ## where an element reads is -1: it may begin a character of the
-  ## element's class.  Every byte read before it is a one-byte character,
-  ## ``p`` being a character's first byte or a position the matcher decodes
-  ## from as such.  Out of ``engine``'s translation unit and out of line, as
-  ## [chainRegion].
+proc chainRead(
+    data: ptr UncheckedArray[char],
+    p, size: int,
+    ch: LeadChain,
+    taken: int,
+    counts: static ChainCount,
+    total: ptr int = nil,
+    first: int = 0,
+): int {.inline, raises: [].} =
+  ## [leadChainAt]'s read of the elements in turn, from ``first`` on.  The
+  ## first ``taken`` bytes are known to be that element's, no more than its
+  ## minimum.
   ##
-  ## -2 less the end where ``ch.wholeSteps`` is set and every element
-  ## stopped on an ASCII byte, its count or the subject's end: the bytes
-  ## then decide the whole match, ``p`` to that end.
-  ##
-  ## Where ``ch.scanRuns``, [runsScan] answers, which may go on past ``p``.
-  if ch.scanRuns:
-    return runsScan(data, p, size, ch)
-  var q = p
+  ## Under ``ccStop``, ``LeadChainLong`` where the counted elements go on past
+  ## ``LeadChainMost`` bytes.  Under ``ccTotal`` the bytes they took are added
+  ## to ``total``.
+  var q = p + taken
+  when counts == ccStop:
+    var room = LeadChainMost
   var jump = p
   var fixed = 0 ## Bytes the elements before the first unbounded one take.
   var skipped = false ## Whether one that may be empty took nothing since.
-  for j in 0 ..< ch.len:
+  for j in first ..< ch.len:
     let e = addr ch.elems[j]
     let lim =
       if e.max < 0:
         high(int)
       else:
-        int(e.max)
-    var c = 0
+        when counts == ccStop:
+          min(int(e.max), room)
+        else:
+          int(e.max)
+    var c = if j == first: taken else: 0
     while c < lim and q < size and uint8(data[q]) in e.accept:
       inc q
       inc c
+    when counts == ccStop:
+      if e.max >= 0:
+        room -= c
+        if room == 0 and c < int(e.max):
+          return LeadChainLong
+    elif counts == ccTotal:
+      if e.max >= 0:
+        total[] += c
     if fixed >= 0:
       if e.min == 0 and c == 0 and j + 1 < ch.len:
         # Its set shares no byte with any element after it up to the first
@@ -1594,6 +1889,185 @@ proc leadChainAt*(
     if ch.elems[ch.len - 1].max >= 0 or q >= size or uint8(data[q]) < 0x80'u8:
       return -2 - q
   -1
+
+proc chainReadCounting(
+    data: ptr UncheckedArray[char], p, size: int, ch: LeadChain, taken: int
+): int {.noinline, raises: [].} =
+  ## [chainRead] under ``ch.mayPassCount``, out of line: few chains are.
+  chainRead(data, p, size, ch, taken, ccStop)
+
+proc wholeRunRead(
+    data: ptr UncheckedArray[char],
+    p, size: int,
+    ch: LeadChain,
+    taken, bound: int,
+    total: ptr int = nil,
+): int {.noinline, raises: [].} =
+  ## [leadChainAt] under ``ch.wholeRuns``.  Every match that starts in the run
+  ## takes it to its end, so from there on each of those starts reads the same
+  ## bytes: what refuses one there refuses all.  A start further from the end
+  ## than the maximum is refused too, whatever follows.  So the read goes past
+  ## every start it refuses, and takes no more than twice the run's bytes over
+  ## all of them, with no step to charge.  Stopping at the maximum instead,
+  ## ``[a-z]{1,5000}\d+`` read 5,000 bytes at each start of a longer run.
+  ##
+  ## Likewise for each further run of ``ch.wholeRuns``.  All but the last of
+  ## them may be empty, and no two sets up to it share a byte: a start inside
+  ## one run takes nothing by the elements before that run's, then its rest
+  ## and the same runs after it.  So a refusal at or past a run refuses every
+  ## start before that run too.
+  ##
+  ## No start at or past ``bound``, itself past ``p``, is asked for, as in
+  ## [minRunStart]: the read stops where the run is too long for any before
+  ## it.  With ``total``, the elements past the first are read whole, as by
+  ## [leadChainLong].
+  ##
+  ## Where the first element may be empty and takes nothing, ``p`` is in no
+  ## run of its own, and [chainRead] answers for the whole chain: it goes past
+  ## the next unbounded element's run, which ``[-+]{0,2}\d+[.]\d+`` read to
+  ## its end again at every digit.
+  var q = p + taken
+  for j in 0 ..< ch.wholeRuns:
+    let e = addr ch.elems[j]
+    let start = if j == 0: p else: q
+    var stop = size
+    if e.max >= 0:
+      # One byte more than fits from the last start before ``bound``, or from
+      # ``start`` where the runs before this one went past that.
+      let last = max(bound, start + 1)
+      if size - last > int(e.max):
+        stop = last + int(e.max)
+    while q < stop and uint8(data[q]) in e.accept:
+      inc q
+    if e.max >= 0 and q - start > int(e.max):
+      return q - int(e.max)
+    if q - start < int(e.min):
+      # A byte past ASCII may go on with the run, as in [chainRead].
+      if q < size and uint8(data[q]) >= 0x80'u8:
+        return -1
+      return q
+  if q == p:
+    return
+      if total != nil:
+        chainRead(data, p, size, ch, 0, ccTotal, total)
+      elif ch.mayPassCount:
+        chainReadCounting(data, p, size, ch, 0)
+      else:
+        chainRead(data, p, size, ch, 0, ccNone)
+  let rest =
+    if total != nil:
+      chainRead(data, q, size, ch, 0, ccTotal, total, first = ch.wholeRuns)
+    elif ch.mayPassCount:
+      chainRead(data, q, size, ch, 0, ccStop, first = ch.wholeRuns)
+    else:
+      chainRead(data, q, size, ch, 0, ccNone, first = ch.wholeRuns)
+  if rest < 0:
+    return rest
+  # Where the rest would go on from is a start of its own, not of these runs.
+  # But where it passed the run of an unbounded element right after the first,
+  # no start in that run can match: the two sets share no byte, so the first
+  # takes nothing there, and where it may, the same bytes refuse the rest.
+  # The search read ``\w{2}\s+\d``'s long gaps a second time, 1.9x slower.
+  if ch.wholeRuns == 1 and ch.elems[1].max < 0: rest else: q
+
+proc leadChainLong*(
+    data: ptr UncheckedArray[char], p, size: int, ch: LeadChain, total: var int
+): int {.noinline, raises: [].} =
+  ## [leadChainAt] where it answered ``LeadChainLong`` for ``p``: the elements
+  ## read whole, and the bytes the counted ones took added to ``total``, for
+  ## the caller to charge: not those of ``ch.wholeRuns``.
+  if ch.wholeRuns > 0:
+    return wholeRunRead(data, p, size, ch, 0, size, addr total)
+  chainRead(data, p, size, ch, 0, ccTotal, addr total)
+
+proc minRunRead(
+    data: ptr UncheckedArray[char], p, size: int, ch: LeadChain, bound: int
+): int {.noinline, raises: [].} =
+  ## [leadChainAt] under ``ch.minRun``: the next start that run may stand at,
+  ## or where that is ``p`` the rest of the chain read from the run's end.
+  ## ``bound``, as [minRunStart] reads it, comes last: ahead of ``ch`` it
+  ## cost [leadChainAt] three instructions a call, whatever it read.
+  var wide: bool
+  let s = minRunStart(data, p, size, bound, ch.minRun, wide)
+  if s != p:
+    return s
+  if wide or ch.len == 1:
+    return -1
+  if ch.wholeRuns > 0:
+    return wholeRunRead(data, p, size, ch, ch.minRun.n, bound)
+  if ch.mayPassCount:
+    return chainReadCounting(data, p, size, ch, ch.minRun.n)
+  chainRead(data, p, size, ch, ch.minRun.n, ccNone)
+
+proc leadChainAt*(
+    data: ptr UncheckedArray[char], p, size: int, ch: LeadChain
+): int {.noinline, raises: [].} =
+  ## -1 where the bytes from ``p`` may begin a match by ``ch``; else they
+  ## rule out a match at ``p``, and the result is the next start worth
+  ## trying, ``p`` or past it.  Past it where the first unbounded element
+  ## has only fixed-width ones before it, ``n`` bytes in all, or ones that
+  ## may be empty and took nothing right before it: a start ``s``
+  ## up to its run's end ``e`` less ``n`` reads those ``n`` bytes inside the
+  ## run (or is refused by them), then the same run to ``e``, shorter but
+  ## for the same refusal, and the same bytes past it.  A byte past ASCII
+  ## where an element reads is -1: it may begin a character of the
+  ## element's class.  Every byte read before it is a one-byte character,
+  ## ``p`` being a character's first byte or a position the matcher decodes
+  ## from as such.  Out of ``engine``'s translation unit and out of line, as
+  ## [chainRegion].
+  ##
+  ## -2 less the end where ``ch.wholeSteps`` is set and every element
+  ## stopped on an ASCII byte, its count or the subject's end: the bytes
+  ## then decide the whole match, ``p`` to that end.
+  ##
+  ## ``LeadChainLong`` where ``ch.mayPassCount`` and the counted elements go on
+  ## past ``LeadChainMost`` bytes: [leadChainLong] then answers.
+  ##
+  ## Where ``ch.scanRuns``, [runsScan] answers, which may go on past ``p``.
+  ##
+  ## Where ``ch.minRun``, [minRunRead] answers, which may go on past ``p``
+  ## too.
+  ##
+  ## Where ``ch.wholeRuns``, [wholeRunRead] answers: past every start of the
+  ## first run that it refuses.
+  if ch.scanRuns:
+    return runsScan(data, p, size, ch)
+  if ch.detour:
+    if ch.minRun != nil:
+      return minRunRead(data, p, size, ch, size)
+    if ch.wholeRuns > 0:
+      return wholeRunRead(data, p, size, ch, 0, size)
+    return chainReadCounting(data, p, size, ch, 0)
+  chainRead(data, p, size, ch, 0, ccNone)
+
+proc leadChainPlain*(
+    data: ptr UncheckedArray[char], p, size, bound: int, ch: LeadChain
+): int {.noinline, raises: [].} =
+  ## [leadChainBefore] without the look for ``ch.minRun``, for a search that
+  ## has turned it off: the elements still pass a long run of refused starts
+  ## in one read, where the matcher would run out of steps.  Two elements or
+  ## more: one alone has nothing past its run to refuse a start by.
+  if ch.wholeRuns > 0:
+    return wholeRunRead(data, p, size, ch, 0, bound)
+  if ch.mayPassCount:
+    return chainReadCounting(data, p, size, ch, 0)
+  chainRead(data, p, size, ch, 0, ccNone)
+
+proc leadChainBefore*(
+    data: ptr UncheckedArray[char], p, size, bound: int, ch: LeadChain
+): int {.noinline, raises: [].} =
+  ## [leadChainAt] for a scan that tries no start at or past ``bound``: the
+  ## walk to the next ``ch.minRun``, or through a run no start before it can
+  ## take (``ch.wholeRuns``), ends there.  ``dist_scan``'s hand-over
+  ## scans a stretch at a time, and each one read on to the next run, or to
+  ## the subject's end, for the next to read again: ``[A-Z]{8}[0-9]`` took
+  ## twice the time.  A proc of its own, so that the plain search passes no
+  ## bound.
+  if ch.minRun != nil and not ch.scanRuns:
+    return minRunRead(data, p, size, ch, bound)
+  if ch.wholeRuns > 0:
+    return wholeRunRead(data, p, size, ch, 0, bound)
+  leadChainAt(data, p, size, ch)
 
 {.pop.}
 

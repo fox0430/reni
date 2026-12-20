@@ -3464,11 +3464,39 @@ proc chainLeft(node: Node, flags: RegexFlags, ch: RegionChain): bool =
   else:
     false
 
-proc leadPush(ch: var LeadChain, accept: set[uint8], lo, hi: int): bool =
+const
+  SpaceHigh = {0x80'u8 .. 0xC2'u8, 0xE0'u8 .. 0xE3'u8, 0xF0'u8 .. 0xFF'u8}
+    ## The bytes past ASCII a character of ``naSpace`` may hold: every lead
+    ## byte of one, of an overlong form, which the matcher decodes all the
+    ## same, and what may follow a lead or stand alone.
+  DigitHigh = {
+    0x80'u8 .. 0xC1'u8,
+    0xD9'u8,
+    0xDB'u8,
+    0xDF'u8,
+    0xE0'u8,
+    0xE1'u8,
+    0xEA'u8,
+    0xEF'u8 .. 0xFF'u8,
+  } ## As ``SpaceHigh``, for ``naDigit``.
+
+proc highBytes(families: set[NonAsciiSet]): set[uint8] =
+  ## ``MinRun.high`` for a leaf of ``families``: over text of another script
+  ## ``\s`` and ``\d`` refuse nearly every character by its first byte.
+  if families * {naWord, naOther} != {}:
+    return {0x80'u8 .. 0xFF'u8}
+  if naSpace in families:
+    result = SpaceHigh
+  if naDigit in families:
+    result = result + DigitHigh
+
+proc leadPush(
+    ch: var LeadChain, accept: set[uint8], families: set[NonAsciiSet], lo, hi: int
+): bool =
   ## [chainPush] onto ``ch``, made on the first element: most patterns end
   ## the walk before one.
   if ch == nil:
-    ch = LeadChain()
+    ch = LeadChain(leadHigh: highBytes(families))
   chainPush(ch, accept, lo, hi)
 
 proc chainRight(node: Node, flags: RegexFlags, ch: var LeadChain): bool =
@@ -3482,7 +3510,7 @@ proc chainRight(node: Node, flags: RegexFlags, ch: var LeadChain): bool =
     var a: AcceptSet
     if not regionAccept(node, flags, a):
       return false
-    leadPush(ch, a.ascii, 1, 1)
+    leadPush(ch, a.ascii, a.nonAscii, 1, 1)
   of nkString:
     for r in node.runes:
       # [regionAccept]'s reading of a literal: a letter under folding stands
@@ -3490,7 +3518,12 @@ proc chainRight(node: Node, flags: RegexFlags, ch: var LeadChain): bool =
       var bs: set[uint8]
       if int32(r) >= 0x80 or not addRune(bs, int32(r), flags):
         return false
-      if not leadPush(ch, bs * AllAsciiBytes, 1, 1):
+      let families: set[NonAsciiSet] =
+        if bs <= AllAsciiBytes:
+          {}
+        else:
+          {naOther}
+      if not leadPush(ch, bs * AllAsciiBytes, families, 1, 1):
         return false
     true
   of nkConcat:
@@ -3521,7 +3554,7 @@ proc chainRight(node: Node, flags: RegexFlags, ch: var LeadChain): bool =
       var a: AcceptSet
       if not regionAccept(body, flags, a):
         return false
-      return leadPush(ch, a.ascii, node.quantMin, node.quantMax)
+      return leadPush(ch, a.ascii, a.nonAscii, node.quantMin, node.quantMax)
     if node.quantMin < 1:
       return false
     # The first ``quantMin`` iterations stand right after what precedes.
@@ -3535,30 +3568,120 @@ proc chainRight(node: Node, flags: RegexFlags, ch: var LeadChain): bool =
   else:
     false
 
-proc leadChainOf(ast: Node, flags: RegexFlags, region: RegionChain): LeadChain =
-  ## [LeadChain] of what every match consumes first, or nil where it holds
-  ## fewer than two elements (one is the first-byte scan's, or
-  ## ``leadLeaf``'s) or none of variable width: fixed bytes are what the
-  ## prefix scan and the lead string look for, ahead of any start.  Nil
-  ## too where it reads no further than the required byte ``region`` ends
-  ## at (``\w+\s*=``): the scan starts from that chain's start, which has
-  ## read the same bytes, and the check would refuse next to nothing.
+static:
+  # [leadChainAt] counts a ``MinRun``'s bytes as taken.
+  doAssert LeadChainCounted < LeadChainMost
+
+proc leadChainOf(
+    ast: Node, flags: RegexFlags, region: RegionChain, literalScan: bool
+): LeadChain =
+  ## [LeadChain] of what every match consumes first, or nil where reading it
+  ## would not pay.  It is made in two cases:
+  ##
+  ## - The first element takes ``MinRunProbe`` characters or more, and the
+  ##   scan is no literal one.  It gets a [MinRun] then, and may be the only
+  ##   element, or every element of fixed width.
+  ## - There are two elements or more, one of them of variable width.  A
+  ##   single one is the first-byte scan's, or ``leadLeaf``'s, and unbounded
+  ##   would be read to its run's end at every start; fixed bytes are what
+  ##   the prefix scan and the lead string look for, ahead of any start.
+  ##
+  ## Nil in either where it reads no further than the required byte
+  ## ``region`` ends at (``\w+\s*=``): the scan starts from that chain's
+  ## start, which has read the same bytes, and the check would refuse next to
+  ## nothing.
   var ch: LeadChain = nil
   discard chainRight(ast, flags, ch)
   if ch == nil:
     return nil
+  # Holds past the trimming below: it keeps the element that stops the run.
+  ch.wholeRuns =
+    if literalScan:
+      0
+    else:
+      chainWholeRuns(ch[])
   # A last element that may be empty decides nothing.
   while ch.len > 0 and ch.elems[ch.len - 1].min == 0:
     dec ch.len
-  if ch.len < 2:
+  if ch.len == 0:
+    return nil
+  var varies = false
+  for j in 0 ..< ch.len:
+    if ch.elems[j].min != ch.elems[j].max:
+      varies = true
+  # Only the minimum of a counted last element refuses a start: what it takes
+  # past that is the matcher's to read.
+  if ch.len > 1 and ch.elems[ch.len - 1].max > 0:
+    ch.elems[ch.len - 1].max = ch.elems[ch.len - 1].min
+  # Of the elements left only: one dropped above is not read.  A sum past 64
+  # bits takes more elements than a chain holds.
+  var most = 0'i64
+  for j in ch.wholeRuns ..< ch.len:
+    most += max(0'i64, int64(ch.elems[j].max))
+  ch.mayPassCount = most > LeadChainMost
+  ch.detour = ch.mayPassCount or ch.wholeRuns > 0
+  let minRun = ch.elems[0].min >= MinRunProbe and not literalScan
+  if ch.len == 1 and not minRun:
     return nil
   if region != nil and region.complete and ch.len <= region.len + 1:
     return nil
-  for j in 0 ..< ch.len:
-    if ch.elems[j].min != ch.elems[j].max:
-      ch.farStops = chainFarStops(ch[])
-      return ch
-  nil
+  if not (minRun or varies):
+    return nil
+  ch.farStops = chainFarStops(ch[])
+  ch
+
+const SoleRunProbe: array[bool, int] = [5, 8]
+  ## The shortest minimum ``api``'s scan of a [SoleScan] looks for at once,
+  ## where it reads the gaps a byte at a time and where in blocks.  It runs
+  ## no attempt, so a short run costs it less than it does the search, the
+  ## less in blocks, and the read pays off later.
+
+func leadsApart(bs: set[uint8]): bool
+
+proc minRunOf(r: Regex): MinRun =
+  ## [MinRun] for the first element of ``r.leadChain``.
+  let ch {.cursor.} = r.leadChain
+  let fc {.cursor.} = r.firstCharInfo
+  # Whether the search looks for its lead bytes by ``memchr``, or in blocks.
+  let leadMemchr = fc.kind == fcByte or fc.kind == fcByteSet and fc.pairOk
+  let leadFast = r.leadScan.runs > 0 or leadMemchr
+  # And whether a look-ahead leaves it few of the run's bytes to stop at.
+  let narrowed =
+    case fc.kind
+    of fcByte:
+      ch.elems[0].accept + ch.leadHigh != {fc.byte} and leadsApart({fc.byte})
+    of fcByteSet:
+      not (ch.elems[0].accept <= fc.bytes) and leadsApart(fc.bytes)
+    else:
+      false
+  result = MinRun(
+    # Read again at every start, for no step, so not all of a long one.
+    n: min(int(ch.elems[0].min), LeadChainCounted),
+    accept: ch.elems[0].accept,
+    high: ch.leadHigh,
+    # As ``scanRuns``, and not where a look-behind's literal or the prefix
+    # scan gives the next start, which the search finds faster: going on
+    # from a refused ``(?i)a{4,}b`` stopped at every ``a``, 2-7x slower.
+    # Nor where its lead bytes are fewer than the run's and it looks for them
+    # fast: ``(?=[A-Z])\w{8,}`` took strides through every word between two
+    # capitals, 15-45x slower.  ``(?=[a-m])\w{8,}`` goes on: it has one in
+    # most words, and strides pass those 2-3x faster.
+    # Nor, without the block scan, where it looks for them by ``memchr``: with
+    # no ``gap``, ``[QZ]{4,}\b`` took strides to the subject's end, 48x slower.
+    goOn:
+      not (r.requiredByte.valid and r.requiredByte.regionOk) and
+      r.regionFold.kind == rlNone and not r.leadBehind.valid and r.prefixScan == nil and
+      not (leadFast and narrowed) and (BlockScan or not leadMemchr),
+  )
+  # As [soleScanOf]: in blocks where the search reads its lead set so, or
+  # looks for its one or two bytes by ``memchr``.  Without the block scan
+  # that would be a byte at a time, slower than any stride.
+  when BlockScan:
+    if result.goOn and leadFast:
+      result.gapSet = result.accept
+      if result.high != {}:
+        result.gapSet = result.gapSet + {0x80'u8 .. 0xFF'u8}
+      result.gap = initByteSetScan(result.gapSet)
 
 proc chainWholeSteps(ast: Node, flags: RegexFlags, ch: LeadChain): int =
   ## [LeadChainObj.wholeSteps]: where ``ast`` is a sequence of one-byte
@@ -3880,6 +4003,12 @@ const TotalWeight = block:
   for w in ByteWeight:
     t += w
   t
+
+func leadsApart(bs: set[uint8]): bool =
+  ## Whether few words hold a byte of ``bs``: its lower-case letters are none,
+  ## or rare ones.  Not by the weight of all of ``bs``: ``[A-Z]`` weighs more
+  ## than ``[a-f]``, and capitals stand far apart in prose and in code.
+  setWeight(bs * {uint8('a') .. uint8('z')}) * 32 <= TotalWeight
 
 func weightShare(bs: set[uint8]): float =
   ## The share of bytes expected to be in ``bs``.
@@ -8505,7 +8634,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       if firstChar.kind == fcAnchorStart:
         nil
       else:
-        leadChainOf(ast, finalFlags, regionChain),
+        leadChainOf(ast, finalFlags, regionChain, literalScan),
     lineTailScan = lineTailScan,
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
@@ -8539,6 +8668,22 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       chainRunsOnly(result.leadChain[]) and
       not (result.requiredByte.valid and result.requiredByte.regionOk) and
       result.regionFold.kind == rlNone and not result.literalScan
+    if result.leadChain.elems[0].min >= MinRunProbe and not result.literalScan:
+      result.leadChain.minRun = minRunOf(result)
+      result.leadChain.detour = true
+      let sole = result.soleScan
+      # Where it takes characters past ASCII, only from a minimum that counts
+      # them: below it the read decides nothing at one, and is lost.
+      if sole != nil and sole.qmin >= SoleRunProbe[sole.gap.runs > 0] and
+          (result.leadChain.minRun.high == {} or sole.qmin >= MinRunCount) and
+          result.leadChain.minRun.goOn and result.leadChain.minRun.accept == sole.accept:
+        # It runs no attempt, and reads each byte a bounded number of times
+        # whatever the minimum (back in a stride, then forward to count
+        # characters or to find the run's end), so it looks for the whole
+        # minimum, past ``LeadChainCounted`` too.
+        new(sole.minRun)
+        sole.minRun[] = result.leadChain.minRun[]
+        sole.minRun.n = sole.qmin
   # Same numbering: a repeat's frame names its body by ``NodeId``.  Oniguruma
   # skips it too when nothing reads a group.
   if p.sawGroupRead and captureCount > 0:

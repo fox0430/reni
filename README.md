@@ -334,6 +334,13 @@ below a limit of 3,200. A search whose start stays in its first block may
 take `stepLimit` steps in all. Past that block an attempt can run a second
 time and be charged once, so a search can do up to about twice that work.
 
+A start position the search refuses without an attempt costs no steps, with
+one exception: where a match begins with bounded repeats, such as
+`[ab]{2}[a-c]{1,20000}\d+`, and the search has to read more than 1,024 bytes of
+them at one start, it charges one step per 64 bytes past that. Over a long run
+of such characters, a pattern that reads more than about 7,400 bytes at each
+start can so raise where no match begins: raise `stepLimit` to search on.
+
 The default, `DefaultStepLimit`, is 10,000,000, the number Oniguruma's retry
 limit defaults to. Oniguruma counts backtracks rather than steps, so the two
 limits are not the same amount of work; where they were measured to give up
