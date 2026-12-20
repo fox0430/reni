@@ -2126,6 +2126,839 @@ suite "a lead chain":
     check tested > 1000
     check deep > 300
 
+suite "a run every match begins with":
+  # Where the first thing a match consumes is a run of at least
+  # ``MinRunProbe`` characters ([MinRun]), the scan reads that many bytes
+  # from the last one back and passes over every start a refused one among
+  # them rules out.
+  const Pieces = [
+    "a", "bc", "abcd", "deadbeef", "Ab", "K", "s", "1", "234", "56789", " ", " ", "-",
+    "_", "\n", "é", "日本", "ж", "\xC5\xBF", "\xE2\x84\xAA", "\xC1\xB3", "\xC1",
+    "\xE0", "\xE3", "\xF0", "\x80", "\x80\x80", "\u3000", "\xC2\x85", "\x85", "\u0663",
+    "\xC0\xA0", "\xE3\xC0\x80",
+  ]
+
+  proc subject(r: var Rand, size: int): string =
+    while result.len < size:
+      let piece = r.sample(Pieces)
+      for _ in 0 .. (if r.rand(3) == 0: r.rand(5) else: 0):
+        result.add piece
+
+  test "minRunStart agrees with a walk over the starts":
+    var r = initRand(20261219)
+    const sets = [
+      {uint8('a') .. uint8('f'), uint8('0') .. uint8('9')},
+      {uint8('a') .. uint8('z'), uint8('A') .. uint8('Z')},
+      {uint8('0') .. uint8('9')},
+      {uint8(' ')},
+    ]
+    let highs = [
+      {},
+      {0x80'u8 .. 0xFF'u8},
+      re("\\s{4,}").leadChain.minRun.high,
+      re("\\d{4,}").leadChain.minRun.high,
+    ]
+    var full, wides, ends = 0
+    for round in 0 ..< 20000:
+      let s = r.subject(r.rand(60))
+      let run = MinRun(
+        n: 4 + r.rand(5), accept: r.sample(sets), high: r.sample(highs), goOn: true
+      )
+      run.gapSet = run.accept
+      if run.high != {}:
+        run.gapSet = run.gapSet + {0x80'u8 .. 0xFF'u8}
+      if r.rand(1) == 0:
+        run.gap = initByteSetScan(run.gapSet)
+      # Whether ``run.n`` characters from ``p`` are each one the run may take.
+      proc holds(p: int): bool =
+        var q = p
+        for _ in 1 .. run.n:
+          if q >= s.len:
+            return false
+          let b = s[q].uint8
+          if b < 0x80'u8:
+            if b notin run.accept:
+              return false
+          elif b notin run.high or q + encLen(b) > s.len:
+            return false
+          q += encLen(b)
+        true
+
+      var p = 0
+      for _ in 0 .. r.rand(3):
+        if p < s.len:
+          p += encLen(s[p].uint8)
+      if s.len == 0 or p > s.len:
+        continue
+      checkpoint s.escape & " " & $(run.n, run.accept, run.high, run.gap.runs) & " from " &
+        $p
+      run.goOn = r.rand(3) != 0
+      var wide: bool
+      let got = minRunStart(bytesOf(s), p, s.len, s.len, run, wide)
+      var q = p
+      while q < got:
+        check not holds(q)
+        q += encLen(s[q].uint8)
+      check got >= p
+      if got == s.len:
+        inc ends
+      else:
+        check q == got # a start of the walk's own
+        if wide:
+          inc wides
+        elif run.goOn:
+          inc full
+          check holds(got)
+          for i in got ..< got + run.n:
+            check s[i].uint8 in run.accept
+      # Bounded: no start before ``bound`` is lost, and the answer is the same
+      # unless the bytes leave one undecided.
+      let bound = p + r.rand(s.len - p)
+      var wideTo: bool
+      let to = minRunStart(bytesOf(s), p, s.len, bound, run, wideTo)
+      q = p
+      while q < min(to, bound):
+        check not holds(q)
+        q += encLen(s[q].uint8)
+      if to < bound and run.goOn:
+        check (to, wideTo) == (got, wide)
+      elif to >= bound and run.goOn and not wide:
+        check got >= bound
+    check full > 1000
+    check wides > 1000
+    check ends > 1000
+
+  test "counts characters past ASCII":
+    proc start(s: string, n: int, goOn = true): (int, bool) =
+      var run = MinRun(
+        n: n, accept: {uint8('a') .. uint8('z')}, high: {0x80'u8 .. 0xFF'u8}, goOn: goOn
+      )
+      var wide: bool
+      let p = minRunStart(bytesOf(s), 0, s.len, s.len, run, wide)
+      (p, wide)
+
+    check start("ééé abcdef", 6) == (7, false)
+    check start("ééé abcdef", 6, goOn = false) == (7, false)
+    check start("日本語 éééééé", 6) == (10, true)
+    check start("éééééa.", 6) == (0, true)
+    check start("ééééé", 6) == (10, false) # the subject's end
+    check start("😀😀 abcdef", 6) == (9, false)
+    check start("😀😀😀😀😀😀", 6) == (0, true)
+    # Not told by the bytes: malformed.
+    check start("é\xF0\x9F\x98 abcdef", 6) == (0, true)
+    check start("\xF5\xF5\xF5 abcdef", 6) == (0, true)
+    check start("ééé\xC3 abcdef", 6) == (0, true)
+    check start("éé abcdef", 4) == (0, true) # below ``MinRunCount``
+
+  test "which patterns look for a run":
+    proc shape(pattern: string, flags: RegexFlags = {}): string =
+      let x = re(pattern, flags)
+      if x.leadChain == nil or x.leadChain.minRun == nil:
+        return "nil"
+      let run = x.leadChain.minRun
+      result = $run.n
+      if run.high == {}:
+        result.add " ascii"
+      if run.goOn:
+        result.add " on"
+      if x.soleScan != nil and x.soleScan.minRun != nil:
+        result.add " sole"
+
+    check shape("[a-z]{4,}") == "4 ascii on"
+    check shape("[a-z]{5,}") == "5 ascii on sole"
+    check shape("[a-z]{8,13}") == "8 ascii on sole"
+    check shape("\\w{5,}") == "5 on" # no characters counted: not the sole scan's
+    check shape("\\S{8,}") == "8 on sole"
+    check shape("[0-9]{6,}") == "6 ascii on" # digits are looked for in blocks
+    check shape("[0-9]{8,}") == "8 ascii on sole"
+    check shape("\\b[0-9a-f]{40}\\b") == "40 ascii on"
+    check shape("(\\w{12,})") == "12 on" # past ASCII too
+    check shape("\\w{12,}", {rfAsciiWord}) == "12 on sole" # the family, flags unread
+    check shape("(?i)[a-z]{8,}\\b") == "8 on" # ſ and K
+    check shape("[a-z]{3,}") == "nil"
+    check shape("[a-z]+") == "nil"
+    check shape("a{8,}") == "nil" # a literal scan steps by bytes
+    # Nor a chain of that one element, which would be read to its run's end
+    # at every start: ``a{4,}?`` took quadratic time.
+    check re("a{4,}?").leadChain == nil
+    # Fixed elements after it do not matter.
+    check shape("[0-9a-f]{40}\\s") == "40 ascii on"
+    check shape("[a-z]{3}\\s") == "nil"
+    check shape("[a-z]?[0-9]{8}") == "nil" # not the first element
+    # The search has a faster way to the next start: one stride a call.
+    check shape("(?<=x)[a-z]{8,}") == "8 ascii"
+    # So has the prefix scan, which a build without the block or the bucket
+    # scan lays out for fewer patterns.
+    for pattern in ["(?i)a{4,}b", "(?i)x{4,}[a-z]"]:
+      checkpoint pattern
+      let x = re(pattern)
+      # Without the block scan ``memchr`` looks for the pair, as below.
+      check x.leadChain.minRun.goOn == (BlockScan and x.prefixScan == nil)
+    when BlockScan:
+      check re("(?i)a{4,}b").prefixScan != nil
+    # Bytes the search has ``memchr`` for are looked for in blocks here too,
+    # not in strides up to the subject's end.
+    for pattern in ["[=]{4,}\\b", "[<>]{4,}\\b", "[0-9]{4,}\\b"]:
+      checkpoint pattern
+      let run = re(pattern).leadChain.minRun
+      # Without the block scan the search's ``memchr`` goes on from a refused
+      # start, and strides where it has none: ``[QZ]{4,}\b`` took strides to
+      # the subject's end, 48x slower.
+      check run.goOn == (BlockScan or pattern[1] == '0')
+      check (run.gap.runs > 0) == BlockScan
+    check re("[a-z]{4,}\\b").leadChain.minRun.gap.runs == 0
+    when BlockScan:
+      # So where a look-ahead leaves it few bytes to stop at, and it looks
+      # for those fast.
+      for pattern in [
+        "(?=[A-Z])\\w{8,}\\b", "(?=[QZ])[A-Za-z]{6,}\\b", "(?=[0-9])\\h{8,}\\b",
+        "(?=[xyz])\\w{4,}\\b",
+      ]:
+        checkpoint pattern
+        check not re(pattern).leadChain.minRun.goOn
+    # Not where most words hold one of them.
+    for pattern in ["(?=[a-m])\\w{8,}\\b", "(?=[a-z])\\w{8,}\\b", "(?!_)\\w{8,}\\b"]:
+      checkpoint pattern
+      check re(pattern).leadChain.minRun.goOn
+
+  test "a family's bytes past ASCII hold every character of it":
+    for (pattern, one, narrow) in [
+      ("\\s{4,}", "\\s", true),
+      ("\\d{4,}", "\\d", true),
+      ("[\\s\\d]{4,}", "[\\s\\d]", true),
+      ("[[:space:]]{4,}", "[[:space:]]", true),
+      ("\\w{4,}", "\\w", false),
+      ("\\S{4,}", "\\S", false),
+      ("[\\sé]{4,}", "[\\sé]", false),
+    ]:
+      checkpoint pattern
+      let high = re(pattern).leadChain.minRun.high
+      check {0x80'u8 .. 0xBF'u8} <= high
+      check (high == {0x80'u8 .. 0xFF'u8}) != narrow
+      let x = re(one)
+      var missed = 0
+      for cp in 0x80 .. 0x10FFFF:
+        if cp in 0xD800 .. 0xDFFF:
+          continue
+        let c = $Rune(cp)
+        if c[0].uint8 notin high and search(c, x).found:
+          inc missed
+      check missed == 0
+    # Overlong forms are decoded as what they encode, stray bytes as
+    # themselves: the answers stay the matcher's.
+    for c in ["\xC0\xA0", "\xE0\x82\x85", "\xF0\x80\x80\xA0", "\x85", "\xE3\xC0\x80"]:
+      for lead in ["", "д", " д\x85", "\xD0", "\xE3"]:
+        let s = lead & c.repeat(6) & "д"
+        let fast = re("\\s{6}")
+        var slow = fast
+        slow.leadChain = nil
+        slow.setSoleScan(nil)
+        checkpoint s.escape
+        check search(s, fast).found == search(s, slow).found
+
+  test "passes another script by its first bytes":
+    proc start(s, pattern: string): (int, bool) =
+      var wide: bool
+      let run = re(pattern).leadChain.minRun
+      let p = minRunStart(bytesOf(s), 0, s.len, s.len, run, wide)
+      (p, wide)
+
+    let cyr = "слово ".repeat(50)
+    check start(cyr, "\\s{12}\\b") == (cyr.len, false)
+    check start(cyr, "\\d{12}\\b") == (cyr.len, false)
+    check start(cyr & " ".repeat(12), "\\s{12}\\b") == (cyr.len - 1, false)
+    # The character that ends a count is refused by its first byte too.
+    check start("\u3000\u3000字" & " ".repeat(6), "\\s{6}\\b") == (9, false)
+
+  test "a run the chain does not refuse turns it off, anchors or not":
+    # ``\\b`` refuses most starts: counted as the chain's, they kept it on.
+    let x = re("\\b[^\\n]{20}$")
+    var slow = x
+    slow.leadChain = nil
+    let ctx = newMatchContext()
+    let s = "abcdefg ".repeat(500) & "\n" & "ab\n".repeat(2000) & "x".repeat(30)
+    discard ctxFrom(ctx, "abcdefg ".repeat(100), x, 0)
+    check ctx.leadChainWaste < 0
+    check spansOf(ctx, s, x) == spansOf(ctx, s, slow)
+    # Refusals of its own keep it on.
+    let keep = newMatchContext()
+    discard ctxFrom(keep, "abcdefg\n".repeat(5000), x, 0)
+    check keep.leadChainWaste >= 0
+
+  test "starts past ASCII the bytes do not decide turn it off":
+    # Short words and spaces refuse enough to keep the chain on, if each
+    # undecided start counts for less than a refusal.
+    let s = "слово дело и ещё ".repeat(200)
+    for pattern in ["\\w{4}\\b", "\\w{5,}\\b", "\\S{4,}\\b"]:
+      checkpoint pattern
+      let x = re(pattern)
+      var slow = x
+      slow.leadChain = nil
+      let ctx = newMatchContext()
+      var m: Match
+      var sc = initMatchScanner(s)
+      var off = false
+      while scanNext(sc, ctx, s, x, m):
+        off = off or ctx.leadChainWaste < 0
+      check off
+      check spansOf(ctx, s, x) == spansOf(ctx, s, slow)
+    # Counted characters refuse nearly every word.
+    let ctx = newMatchContext()
+    check not ctxFrom(ctx, s, re("\\b\\w{12,}\\b"), 0)[0]
+    check ctx.leadChainWaste >= 0
+
+  test "undecided starts that alternate with refusals turn it off":
+    for (s, pattern) in [
+      ("a 日本語 b 日本 ", "\\S{5,}"),
+      ("я дело и ещё ", "\\w{5,}\\b"),
+      ("a 𝟘𝟙𝟚 b 𝟘𝟙 ", "\\S{5,}\\b"),
+    ]:
+      checkpoint pattern
+      let ctx = newMatchContext()
+      check not ctxFrom(ctx, s.repeat(100), re(pattern), 0)[0]
+      check ctx.leadChainWaste < 0
+    # Four-byte characters are counted as the others are.
+    let ctx = newMatchContext()
+    check not ctxFrom(ctx, "a 𝟘𝟙𝟚 b 𝟘𝟙 ".repeat(100), re("\\S{8,}"), 0)[
+      0
+    ]
+    check ctx.leadChainWaste >= 0
+
+  test "a read past many refused starts counts as many":
+    # As one refusal each they turned off the read, and then the prefilter,
+    # which passes most of the text.
+    const words =
+      ["слово", "дело", "и", "ещё", "а", "международный"]
+    var r = initRand(20261222)
+    var s = ""
+    for _ in 0 ..< 20_000:
+      s.add r.sample(words)
+      s.add ' '
+    for pattern in ["(?<![a-z])\\w{8,}", "(?!a)\\w{8,}"]:
+      checkpoint pattern
+      let x = re(pattern)
+      check x.leadChain.minRun.goOn
+      var slow = x
+      slow.leadChain = nil
+      let ctx = newMatchContext()
+      var m: Match
+      var sc = initMatchScanner(s)
+      var off = false
+      while scanNext(sc, ctx, s, x, m):
+        off = off or ctx.leadChainWaste < 0 or ctx.leadLeafOff
+      check not off
+      check spansOf(ctx, s, x) == spansOf(ctx, s, slow)
+
+  test "a bounded walk stops at its bound":
+    let s = "Ab1 " & "Cd2 ".repeat(1000) & "ABCDEFGH"
+    let ch = re("[A-Z]{8}[0-9]").leadChain
+    check leadChainAt(bytesOf(s), 0, s.len, ch) == s.len - 8
+    let to = leadChainBefore(bytesOf(s), 0, s.len, 100, ch)
+    check to in 100 .. 108
+
+  test "a minimum's read comes back on with the prefilter":
+    # Nothing else keeps the prefilter on here, so it goes off soon after the
+    # read does, and the starts it sits out count for both.
+    let x = re("[a-z]{12}\\b")
+    let ctx = newMatchContext()
+    check not ctxFrom(ctx, "a".repeat(6_000) & "1", x, 0)[0]
+    check ctx.leadChainWaste < 0 and ctx.leadLeafOff
+    check not ctxFrom(ctx, "ab cd 1 ".repeat(2_000), x, 0)[0]
+    check ctx.leadChainWaste >= 0 and not ctx.leadLeafOff
+
+  test "a long count leaves the step limit its say":
+    # The chain reads at most ``LeadChainMost`` counted bytes a start
+    # uncharged, and keeps every count whole: cut short, it lost what follows
+    # the count, and the matcher ran out of steps.
+    check re("[a-f]{1000}[a-z]").leadChain.len == 2
+    check re("[a-f]{1000}[a-z]").leadChain.minRun.n == LeadChainCounted
+    check re("(?!a)[a-f]{1000,}").leadChain.minRun.n == LeadChainCounted
+    check re("[a-f]{511}[e-z][0-9]").leadChain.len == 3
+    check re("[a-f]{256}[g-z]+").leadChain.len == 2
+    for (pattern, elems, passes) in [
+      ("[ab]{4}[a-c]{1000}[g-z]+", 3, false),
+      ("[ab]{4}[a-c]{1020}[g-z]+", 3, false),
+      ("[ab]{4}[a-c]{1021}[g-z]+", 3, true),
+      ("[a-f]{600}[a-c]{600}[g-z]+", 3, true),
+      ("[ab][a-f]{600}\\d+", 3, false),
+      ("-?[a-z]{5000}", 2, true),
+    ]:
+      checkpoint pattern
+      let ch = re(pattern).leadChain
+      check ch.len == elems and ch.mayPassCount == passes
+    check re("[a-z]{1,255}\\d+").leadChain.len == 2
+    check re("\\w{2,200}\\s\\d").leadChain.len == 3
+    check not re("[a-z]{1,255}\\d+").leadChain.mayPassCount
+    check not re("[ab][a-z]{1,1000}\\d{1,22}x").leadChain.mayPassCount
+    check re("[ab][a-z]{1,1000}\\d{1,23}x").leadChain.mayPassCount
+    # Of a last one only the minimum refuses a start, so no more is read.
+    block:
+      let ch = re("-?[a-z]{3,5000}\\b").leadChain
+      check ch.len == 2 and ch.elems[1].min == 3 and ch.elems[1].max == 3
+      check not ch.mayPassCount
+    # Only the elements the chain keeps count: one at its end that may be
+    # empty is dropped.
+    block:
+      let ch = re("[a-z]{2,}\\d[x]{0,2000}").leadChain
+      check ch.len == 2 and not ch.mayPassCount and not ch.detour
+    for pattern in [
+      "[ab][a-f]{1,5000}[g-z]+", "[ab]{2}[a-f]{0,5000}[g-z]+", "[ab][a-f]{1,5000}[g-z]"
+    ]:
+      checkpoint pattern
+      let ch = re(pattern).leadChain
+      for n in [1, 4, 100, 101, 1022, 1023, 1024, 1025, 1500]:
+        # A digit past the run refuses every start the read decides.
+        let t = "a".repeat(n) & "1"
+        let got = leadChainAt(bytesOf(t), 0, t.len, ch)
+        check (got == LeadChainLong) == (n >= LeadChainMost)
+        var total = 0
+        check leadChainLong(bytesOf(t), 0, t.len, ch, total) == 0
+        check total == n
+    for n in [98, 99, 100, 101, 254, 255, 256]:
+      let t = "-" & "a".repeat(n) & "7"
+      let m = search(t, re("[a-z]{1,255}\\d+"))
+      check m.found and m.boundaries[0].a == max(1, n - 254)
+    # The sole scan runs no attempt, and looks for the whole minimum.
+    check re("[a-z]{300,}").soleScan.minRun.n == 300
+    let s = "a".repeat(20_000) & ".g"
+    for pattern in [
+      "[a-f]{10000}[a-z]\\d", "[ab]{4}[a-c]{10000}[g-z]", "[ab][a-f]{10000}[g-z]+",
+      "[ab][a-f]{1,10000}[g-z]+",
+    ]:
+      checkpoint pattern
+      expect RegexLimitError:
+        discard search(s, re(pattern), stepLimit = 100_000)
+    # These raised at the default limit, the count cut to 512 bytes.
+    for (pattern, text) in [
+      ("[ab][a-z]{600}\\d+", "a".repeat(100_000) & ". 1 gz"),
+      ("[ab]{4}[a-c]{1000}[g-z]+", s),
+      ("-?[a-z]{5000}", ("a".repeat(4_999) & " ").repeat(20)),
+      # These at eight bytes a step.
+      ("[ab]{2}[a-c]{1,5000}\\d+", "a".repeat(100_000)),
+      ("[ab][a-z]{1,3000}\\d", "a".repeat(70_000)),
+    ]:
+      checkpoint pattern
+      check not search(text, re(pattern)).found
+    # One whose maximum alone is long answers at the default limit, where the
+    # matcher would run out of steps: it is read, not handed over.
+    for (pattern, tail) in [
+      ("[a-z]{1,255}\\d+", "abcd12"),
+      ("[a-z]{4,255}\\d", "abcd1"),
+      ("[a-z]{1,1000}\\d+", "abcd12"),
+      ("[A-Za-z]{2,200}\\s*\\d+", "abcd 12"),
+      ("\\w{1,255}\\s+\\d+", "abcd 12"),
+      ("[a-z]{1,1100}\\d+", "abcd12"),
+      ("[a-z]{1,2000}\\d+", "abcd12"),
+      ("[a-z]{4,2000}\\d+", "abcd12"),
+      ("[a-f]{128}\\s+", "a".repeat(128) & "  "),
+      ("[a-f]{256}\\s+", "a".repeat(256) & "  "),
+      ("[a-f]{511}\\s+", "a".repeat(511) & "  "),
+    ]:
+      checkpoint pattern
+      for run in ["a".repeat(100_000), ("a".repeat(1000) & ".").repeat(100)]:
+        let t = run & "; " & tail
+        let m = search(t, re(pattern))
+        check m.found and m.boundaries[0] == Span(a: run.len + 2, b: t.len)
+    # What the charged read takes counts, and draws on the limit in the end.
+    block:
+      let ctx = newMatchContext()
+      let t = "a".repeat(2_000) & ". 1"
+      check not ctxFrom(ctx, t, re("[ab][a-z]{1,2000}\\d+"), 0)[0]
+      var want = 0
+      for n in LeadChainMost .. 2_000:
+        want += (n - LeadChainMost) div LeadChainBytesPerStep
+      # The search may pass the first few starts by other means.
+      check ctx.stepsUsed <= want and ctx.stepsUsed > want - want div 20
+    # Where the start is let through, its attempt alone pays for them.
+    for (pattern, text, limit) in [
+      ("[ab][a-z]{1,3000}\\d", "a".repeat(3_000) & "1", 3_100),
+      ("[a-z]+\\d{1,5000}[xy]", "a" & "1".repeat(3_000) & "x", 3_100),
+    ]:
+      checkpoint pattern
+      let m = search(text, re(pattern), stepLimit = limit)
+      check m.found and m.boundaries[0] == Span(a: 0, b: text.len)
+    expect RegexLimitError:
+      discard search("a".repeat(300_000) & ".1", re("[ab][a-z]{1,30000}\\d+"))
+    # What the minimum's read leaves unread is still asked for.
+    for n in [511, 512, 513, 600, 601, 602]:
+      let t = "-" & "a".repeat(n) & "g "
+      check search(t, re("[a-f]{600}[g-z]")).found == (n >= 600)
+      check search(t, re("[a-f]{100}[g-z]")).found == (n >= 100)
+      check search(t, re("[a-f]{60}[a-c]{60}g")).found == (n >= 120)
+      check search(t, re("[a-g]{151,}")).found == (n >= 150)
+
+  test "a counted first element that takes its whole run is read once":
+    var literal = 0
+    proc whole(pattern: string): bool =
+      let ch = re(pattern).leadChain
+      ch != nil and ch.wholeRuns > 0
+
+    for pattern in [
+      "[a-z]{600}\\d+", "[a-z]{1,5000}\\d+", "[a-z]{0,9}\\d", "\\b([a-z]{4})\\d",
+      "[a-z]{2,9}-?\\d+",
+    ]:
+      checkpoint pattern
+      check whole(pattern)
+    for pattern in [
+      "[a-z]{600}[a-f]", "[a-z]{600}", "[a-z]{600}\\d*", "[a-z]+\\d+", "[a-z]\\d+",
+      "[a-z]{4}-?[a-f]", "-?[a-z]{600}[a-f]", "-?[a-z]+\\d+", "x[a-z]{600}\\d+",
+    ]:
+      checkpoint pattern
+      check not whole(pattern)
+    # A literal scan steps one byte past a refusal whatever the read returns.
+    for pattern in ["a{2,9}b", "a{4,}b{2,9}c", "a{2,5000}\\d"]:
+      let x = re(pattern)
+      if x.literalScan and x.leadChain != nil:
+        inc literal
+        check x.leadChain.wholeRuns == 0
+    check literal > 0
+    # Its counts are not among those the read has to count.
+    let long = re("[a-z]{600,9000}\\d{1000}x").leadChain
+    check long.len == 3 and long.elems[0].min == 600 and long.elems[0].max == 9000
+    check long.elems[1].min == 1000 and not long.mayPassCount
+    check re("[a-z]{1,9}\\d{1,5000}x").leadChain.mayPassCount
+    # A run too long, too short, refused past its end, and left open.
+    let ch = re("[a-z]{2,5}\\d").leadChain
+    proc at(ch: LeadChain, t: string, p: int, bound = -1): int =
+      if bound < 0:
+        leadChainAt(bytesOf(t), p, t.len, ch)
+      else:
+        leadChainBefore(bytesOf(t), p, t.len, bound, ch)
+
+    check ch.at("abcdefgh1", 0) == 3
+    check ch.at("abcdefgh1", 3) == -1
+    check ch.at("abcdefgh1", 7) == 8
+    check ch.at("abcde-", 0) == 5
+    check ch.at("abcde", 0) == 5
+    check ch.at("a\u00e91", 0) == -1
+    check ch.at("abc\u00e91", 0) == -1
+    check ch.at("abcdefgh\u00e91", 0) == 3
+    # No start at or past the bound is asked for, and none before it refused
+    # without its bytes.
+    check ch.at("a".repeat(50) & "1", 0, 10) == 10
+    check ch.at("a".repeat(13) & "1", 0, 10) == 8
+    check ch.at("a".repeat(15) & "1", 10, 11) == -1
+    # Both lengths of count answer over runs that are longer, with no step
+    # charged for the starts refused.
+    for (pattern, tail) in [
+      ("[a-z]{513}\\d+", "a".repeat(513) & "12"),
+      ("[a-z]{600}\\d+", "a".repeat(600) & "12"),
+      ("[a-f]{1000}[g-z]+", "a".repeat(1000) & "gz"),
+      ("[a-z]{1,3000}\\d+", "ab12"),
+      ("[a-z]{1,5000}\\d+", "ab12"),
+      ("[a-z]{1,9000}\\d+", "ab12"),
+    ]:
+      checkpoint pattern
+      let t = "a".repeat(300_000) & "; " & tail
+      let m = search(t, re(pattern))
+      check m.found and m.boundaries[0] == Span(a: 300_002, b: t.len)
+      let ctx = newMatchContext()
+      check not ctxFrom(ctx, "a".repeat(300_000) & "; ", re(pattern), 0)[0]
+      check ctx.stepsUsed == 0
+
+  test "a refusal past a whole run goes past the unbounded one after it":
+    proc at(pattern, t: string): int =
+      leadChainAt(bytesOf(t), 0, t.len, re(pattern).leadChain)
+
+    check at("[a-z]{2}\\s+\\d", "ab    x") == 6
+    check at("[a-z]{2}\\s*\\d", "ab    x") == 6
+    check at("[a-z]{2}\\s+\\d", "abx") == 1 # the first run is too long
+    check at("[a-z]{2}\\s+\\d", "ab-") == 2
+    # Not where a start inside the later run may match.
+    check at("[a-z]{2}:[a-z]+\\d", "ab:cdxy:z1") == 2
+    check at("\\s?[a-z]{2}\\s+\\d", "ab   cd 1") == 2
+    const
+      letters = "aab  :1-"
+      patterns = [
+        "[ab]{2}\\s+\\d", "[ab]{1,2}\\s*\\d", "[ab]{2}:[ab]+\\d", "\\s?[ab]{2}\\s+\\d",
+        "[ab]{0,2}\\s+\\d", "-{0,2}[ab]+\\d", "[ab]{2}\\s*:+\\d",
+        "[ab]{2,3}\\s+[ab]{2}\\d",
+      ]
+    var rng = initRand(20261220)
+    var met = 0
+    for pattern in patterns:
+      let x = re(pattern)
+      check x.leadChain.wholeRuns > 0
+      for _ in 1 .. 2_000:
+        var t = ""
+        for _ in 1 .. rng.rand(1 .. 14):
+          t.add letters[rng.rand(letters.high)]
+        let next = leadChainAt(bytesOf(t), 0, t.len, x.leadChain)
+        if next >= 0:
+          # No start it passed matches.
+          for p in 0 ..< max(1, next):
+            if matchAt(t, x, p).found:
+              checkpoint pattern & " on " & t.escape & " at " & $p
+              fail()
+        else:
+          inc met
+    check met > 0
+
+  test "starts a whole run's read passes keep the prefilter on":
+    # Counted as one refusal a run, they turned it off, and the matcher ran
+    # out of steps over the next runs.
+    for (pattern, text, found) in [
+      ("\\w{1,255}\\s\\p{Lu}", ("a".repeat(1000) & " ").repeat(300) & "Xyz", true),
+      ("\\w{1,200}\\s\\p{Lu}", ("a".repeat(3000) & "\n").repeat(200), false),
+    ]:
+      checkpoint pattern
+      let ctx = newMatchContext()
+      check ctxFrom(ctx, text, re(pattern), 0)[0] == found
+      check not ctx.leadLeafOff
+
+  test "elements that may be empty before a whole run are read with it":
+    for (pattern, runs) in [
+      ("-?[a-z]{600}\\d+", 2),
+      ("[A-Z]{0,3}[a-z]{600,700}\\d+", 2),
+      ("-?[+]?([a-z]{1,5000})\\d+", 3),
+      ("-*[a-z]{600}\\d+", 2),
+      ("-{0,9}[a-z]+\\d", 1), # not a counted one past it
+    ]:
+      checkpoint pattern
+      check re(pattern).leadChain.wholeRuns == runs
+    let long = re("-?[a-z]{600}\\d{1000}x").leadChain
+    check long.len == 4 and long.elems[1].min == 600
+    check long.elems[2].min == 1000
+    let ch = re("-{0,2}[a-z]{2,5}\\d").leadChain
+    proc at(t: string, p: int, bound = -1): int =
+      leadChainBefore(bytesOf(t), p, t.len, (if bound < 0: t.len else: bound), ch)
+
+    check at("--abc1", 0) == -1
+    check at("---abc1", 0) == 1 # one too many: the next start may do
+    check at("--abcdefg1", 0) == 4 # a run too long: past the dashes too
+    check at("--abc.", 0) == 5
+    check at("--a1", 0) == 3
+    check at("--.", 0) == 2
+    check at(".abc1", 0) == 0
+    check at("--abc\u00e9", 0) == -1
+    check at("--\u00e9", 0) == -1
+    check at("--" & "a".repeat(50) & "1", 0, 1) == 3 # past the bound already
+    check at("--" & "a".repeat(50) & "1", 0, 10) == 10
+    # These raised ``RegexLimitError``: the count was cut to 512, and what
+    # follows it dropped, or its bytes charged again at every start.
+    for (pattern, tail) in [
+      ("-?[a-z]{513}\\d+", "-" & "a".repeat(513) & "12"),
+      ("-?[a-z]{600}\\d+", "a".repeat(600) & "12"),
+      ("[A-Z]?[a-z]{600,700}\\d+", "Q" & "a".repeat(650) & "12"),
+      ("-*[a-z]{600}\\d+", "--" & "a".repeat(600) & "12"),
+      ("-?[a-z]{1,5000}\\d+", "-ab12"),
+      ("-?[a-z]{1,9000}\\d+", "ab12"),
+    ]:
+      checkpoint pattern
+      let t = "a".repeat(300_000) & "; " & tail
+      let m = search(t, re(pattern))
+      check m.found and m.boundaries[0] == Span(a: 300_002, b: t.len)
+      let ctx = newMatchContext()
+      check not ctxFrom(ctx, "a".repeat(300_000) & "; ", re(pattern), 0)[0]
+      check ctx.stepsUsed == 0
+
+  test "a whole-run read refuses only starts the chain refuses one by one":
+    proc holds(ch: LeadChain, t: string, p: int): bool =
+      ## Whether the elements read in turn from ``p`` all take enough.
+      var q = p
+      for j in 0 ..< ch.len:
+        var c = 0
+        while q < t.len and uint8(t[q]) in ch.elems[j].accept and
+            (ch.elems[j].max < 0 or c < int(ch.elems[j].max)):
+          inc q
+          inc c
+        if c < int(ch.elems[j].min):
+          return false
+      true
+
+    var r = initRand(20261222)
+    const
+      optional = ["", "-?", "-{0,2}", "-*", "-?[+]?", "[+]{0,3}-{0,2}", "[-+]?"]
+      counted = ["[ab]{2}", "[ab]{1,3}", "[ab]{2,5}", "[ab]{0,2}", "[ab]{1,20}"]
+      nexts = ["1", "1+", "-", "[-1]", "c?1", "1{2}", "[-+]+1"]
+    var refused, tested = 0
+    for o in optional:
+      for c in counted:
+        for n in nexts:
+          let ch = re(o & c & n).leadChain
+          if ch == nil or ch.wholeRuns == 0:
+            continue
+          inc tested
+          checkpoint o & c & n
+          for _ in 0 ..< 40:
+            var t = ""
+            for _ in 0 .. r.rand(20):
+              t.add r.sample(["a", "b", "a", "ab", "-", "--", "+", "1", "c"])
+            for p in 0 ..< t.len:
+              let bound = p + 1 + r.rand(t.len - p - 1)
+              let to = leadChainBefore(bytesOf(t), p, t.len, bound, ch)
+              if to >= 0:
+                inc refused
+                for s in p ..< min(bound, max(to, p + 1)):
+                  if holds(ch, t, s):
+                    checkpoint t.escape & " " & $(p, bound, to, s)
+                    fail()
+              else:
+                check holds(ch, t, p)
+    check tested > 100
+    check refused > 10_000
+
+  test "a first element that takes nothing leaves the read to the rest":
+    # The read went back to the next start, and over the rest of the run from
+    # there, quadratic and with no step charged.
+    for pattern in [
+      "[-+]{0,2}\\d+[.]\\d+", "\\s{0,3}\\w+\\s+\\d", "\\s{0,3}[0-9]+[A-Z]"
+    ]:
+      checkpoint pattern
+      let x = re(pattern)
+      check x.leadChain.wholeRuns == 1
+      let t = "1".repeat(500) & ". ;"
+      let to = leadChainAt(bytesOf(t), 0, t.len, x.leadChain)
+      check to == 500
+      check not search(t, x).found
+    let ch = re("-{0,2}\\d+[.]").leadChain
+    let t = "--123;"
+    check leadChainAt(bytesOf(t), 0, t.len, ch) == 5 # past the digits' run too
+    check leadChainAt(bytesOf(t), 2, t.len, ch) == 5
+
+  test "a far refusal counts for the region it leaves":
+    let code = "f(x) + foo(y); ".repeat(40)
+    for (pattern, lead) in [
+      ("[a-z]{5,9}\\S+\\(", code),
+      ("\\w{8,}\\S*\\(", code),
+      ("[a-z]{8,40}\\S*\\(", code),
+      ("[^ ]{6,}\\h*=", "a = b; ".repeat(80)),
+    ]:
+      checkpoint pattern
+      let ctx = newMatchContext()
+      let t = lead & "a".repeat(5_000) & "; go"
+      check not ctxFrom(ctx, t, re(pattern), 0)[0]
+      check ctx.stepsUsed < 1_000
+
+  test "an off minimum's read leaves the rest of the chain on":
+    for (pattern, word) in [
+      ("\\w{4,5000}\\s+\\d", "in дело at ещё "),
+      ("\\w{4,4000}\\s+\\d", "in дело at ещё "),
+      ("\\S{4,10000}\\s+\\d", "in дело at ещё "),
+    ]:
+      checkpoint pattern
+      let x = re(pattern)
+      let lead = word.repeat(5)
+      let ctx = newMatchContext()
+      check not ctxFrom(ctx, lead, x, 0)[0]
+      check ctx.leadChainWaste < 0
+      let run = lead & "a".repeat(20_000) & ". "
+      let m = search(run & "abcd 1", x)
+      check m.found and m.boundaries[0] == Span(a: run.len, b: run.len + 6)
+
+  test "a whole first run agrees with entering the matcher at every start":
+    var r = initRand(20261221)
+    const
+      firsts = ["[a-c]", "[a-cé]", "\\w", "[^1 ]", "\\S", "\\d", "[ab]", "\\s", "\\h"]
+      counts =
+        ["{2}", "{3}", "{0,2}", "{1,3}", "{2,4}", "{4}", "{4,6}", "{1,3}?", "{2,3}+"]
+      nexts =
+        ["1", "\\d+", " ", "-", "\\s{1,2}", "-?1", " ?-", "1{2}", "[^a-c]", "(1|-)"]
+      ends = ["", "", "\\b", "a", "$", "[a-c]{2}", "\\1", "(?=a)"]
+      before = [
+        "", "", "", "\\b", "(?<=a)", "(?<!a)", "\\G", "x?", "-?", "-{0,2}", "-*",
+        "-? ?", "[-é]?",
+      ]
+      atoms =
+        ["a", "b", "c", "a", "b", "1", "1", " ", "-", "é", "日", "\xC3", "\xE3", "\n"]
+    var tested, found = 0
+    for round in 0 ..< 3000:
+      let p =
+        r.sample(before) & "(" & r.sample(firsts) & r.sample(counts) & ")" &
+        r.sample(nexts) & r.sample(ends)
+      var flags: RegexFlags = {rfCaptureGroup}
+      for (f, odds) in {rfIgnoreCase: 3, rfLineMode: 3, rfFindLongest: 7, rfCrlf: 7}:
+        if r.rand(odds) == 0:
+          flags.incl f
+      if rfLineMode notin flags:
+        flags.excl rfCrlf
+      let fast = re(p, flags)
+      if fast.leadChain == nil or fast.leadChain.wholeRuns == 0:
+        continue
+      inc tested
+      var slow = fast
+      slow.leadChain = nil
+      let ctx = newMatchContext()
+      for _ in 0 ..< 8:
+        var s = ""
+        for _ in 0 .. r.rand(30):
+          s.add r.sample(atoms)
+        checkpoint p & " " & $flags & " " & s.escape
+        for start in 0 .. s.len:
+          let want = firstFrom(s, slow, start)
+          check firstFrom(s, fast, start) == want
+          if want[0]:
+            inc found
+            let cand = nextCandidateIntoCtx(ctx, s, fast, start)
+            check cand >= 0 and cand <= want[1].a
+        check spansOf(ctx, s, fast) == spansOf(ctx, s, slow)
+    check tested > 500
+    check found > 5000
+
+  test "agree with entering the matcher at every start":
+    var r = initRand(20261220)
+    const
+      sets = [
+        "[a-z]", "[0-9a-f]", "\\w", "\\d", "[A-Z]", "[a-zé]", "[^ ]", "\\S",
+        "[[:alpha:]]", "\\h", "\\s", "[\\s\\d]", "\\p{L}", ".", "[a-j]", "[ß-ü]", "k",
+        "[-]", "[-_]",
+      ]
+      counts = ["{4,}", "{4}", "{5,}", "{5,9}", "{6,6}", "{8,}", "{4,}?", "{12,}"]
+      before =
+        ["", "", "", "\\b", "(?<=a)", "^", "(?<!a)", "(?=\\w)", "\\K", "\\G", "x?"]
+      after = ["", "", "\\b", "\\d", "[0-9]+", " ", "-\\w+", "$", "(?!1)", "\\1", "|b1"]
+    var tested, soles, found = 0
+    for round in 0 ..< 3000:
+      let body = r.sample(sets) & r.sample(counts)
+      let p =
+        if r.rand(3) == 0:
+          body
+        else:
+          r.sample(before) & (if r.rand(1) == 0: "(" & body & ")"
+          else: body) & r.sample(after)
+      var flags: RegexFlags = {rfCaptureGroup}
+      for (f, odds) in {
+        rfIgnoreCase: 3, rfLineMode: 3, rfFindLongest: 7, rfAsciiPosix: 2, rfCrlf: 7
+      }:
+        if r.rand(odds) == 0:
+          flags.incl f
+      var fast: Regex
+      try:
+        fast = re(p, flags)
+      except RegexError:
+        continue
+      if fast.leadChain == nil or fast.leadChain.minRun == nil:
+        continue
+      inc tested
+      if fast.soleScan != nil and fast.soleScan.minRun != nil:
+        inc soles
+      var slow = fast
+      slow.leadChain = nil
+      slow.setSoleScan(nil)
+      let ctx = newMatchContext()
+      for _ in 0 ..< 8:
+        let s = r.subject(r.rand(70))
+        checkpoint p & " " & $flags & " " & s.escape
+        for start in 0 .. s.len:
+          let want = firstFrom(s, slow, start)
+          check firstFrom(s, fast, start) == want
+          if fast.leadChain.len > 1 and start < s.len and (
+            start == 0 or uint8(s[start]) < 0x80'u8 and uint8(s[start - 1]) < 0x80'u8
+          ):
+            # The read left where the minimum's is off refuses no match.
+            let to = leadChainPlain(bytesOf(s), start, s.len, s.len, fast.leadChain)
+            if to >= 0 and want[0] and rfFindLongest notin flags and "\\K" notin p:
+              check want[1].a >= to
+          if want[0]:
+            inc found
+            # A candidate scan may stop short of the match, not past it.
+            let cand = nextCandidateIntoCtx(ctx, s, fast, start)
+            check cand >= 0 and cand <= want[1].a
+        check spansOf(ctx, s, fast) == spansOf(ctx, s, slow)
+    check tested > 500
+    check soles > 50
+    check found > 5000
+
 suite "a lead chain that reads the whole match":
   # Where the chain is the whole pattern ([chainWholeSteps]), a read that
   # ends on an ASCII byte is the match, answered without the matcher.  The

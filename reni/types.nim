@@ -1709,6 +1709,11 @@ type
     gap*: ByteSetScan
       ## ``gapSet`` laid out for the block scan where the search reads its
       ## lead set in blocks (``leadScan``), else ``runs`` 0: a byte at a time.
+    minRun*: MinRun
+      ## Where the scan looks for ``qmin`` characters at once
+      ## ([minRunStart]), or nil.  A copy of the lead chain's whose ``n`` is
+      ## ``qmin``: the chain's own is capped, as a search reads it again at
+      ## every start.
 
   LineEndFloor* = object
     ## Line mode: where in a line's view a pattern that ends at ``$``, ``\Z``
@@ -1771,6 +1776,12 @@ const DefaultStepLimit* = 10_000_000
   ## exactly where Oniguruma does; anything from 6.4 to 22 million would, and
   ## 1,000,000 stopped on lines Oniguruma answers.  Other patterns can still
   ## differ.
+  ##
+  ## A start refused without an attempt costs no steps, except where the search
+  ## reads more than 1,024 bytes of leading bounded repeats to refuse it
+  ## (``[ab]{2}[a-c]{1,20000}\d+``): it charges one step per 64 bytes past those.
+  ## From about 7,400 bytes a start that is more than ``SearchStepsPerByte``
+  ## earns, so a long run of such starts can raise with no attempt made.
   ##
   ## A search that finds the subject lacks what every match holds -- the
   ## ``b`` of ``(a+)+b`` -- answers "no match" without trying a position, so

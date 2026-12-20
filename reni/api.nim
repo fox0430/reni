@@ -966,6 +966,63 @@ proc scanNextSoleWide(
   sc.scanPos = p
   saFound
 
+proc scanNextSoleRun(
+    sc: var MatchScanner,
+    subject: string,
+    regex: Regex,
+    m: var Match,
+    readEnd, pos0: int,
+): SoleAnswer {.noinline.} =
+  ## [scanNextSole] from ``pos0``, where a run short of ``qmin`` ended, under
+  ## ``SoleScan.minRun``: the next start is looked for by that many bytes at
+  ## once ([minRunStart]).  Out of line and returned from: as a call inside
+  ## that loop it cost ``\w+``, which never comes here, 4% more instructions.
+  let ss {.cursor.} = regex.soleScan
+  var wide: bool
+  let p = minRunStart(
+    cast[ptr UncheckedArray[char]](subject.cstring),
+    pos0,
+    readEnd,
+    readEnd,
+    ss.minRun,
+    wide,
+  )
+  if wide:
+    return scanNextSoleWide(sc, subject, regex, m, readEnd, -1, p)
+  if p >= readEnd:
+    if readEnd < subject.len:
+      return saHandOver
+    sc.finished = true
+    m.found = false
+    m.startChar = -1
+    if m.boundaries.len > 0:
+      m.boundaries.setLen(0)
+    return saNone
+  # ``qmin`` bytes from ``p`` are the run's.
+  let limit =
+    if ss.qmax < 0:
+      readEnd
+    else:
+      min(readEnd, p + ss.qmax)
+  var e = p + ss.qmin
+  while e < limit and subject[e].uint8 in ss.accept:
+    inc e
+  if e < limit:
+    if subject[e].uint8 >= 0x80'u8:
+      return scanNextSoleWide(sc, subject, regex, m, readEnd, p, e)
+  elif e < subject.len and e - p != ss.qmax:
+    # Cut by ``readEnd``, as in [scanNextSole].
+    return saHandOver
+  inc sc.soleHits
+  m.found = true
+  m.startChar = p
+  if m.boundaries.len != 1:
+    m.boundaries.setLen(1)
+  m.boundaries[0] = Span(a: p, b: e)
+  sc.prevReported = m.boundaries[0]
+  sc.scanPos = e
+  saFound
+
 proc scanNextSole(
     sc: var MatchScanner, subject: string, regex: Regex, m: var Match
 ): SoleAnswer {.noinline.} =
@@ -1059,6 +1116,11 @@ proc scanNextSole(
     if e - p >= ss.qmin:
       break
     p = e
+    # Not for a short run right at the scan's start: the next is as likely
+    # long enough, and reading it twice cost ``\w{5,}`` 20%.  Told by the
+    # distance: a local for it cost ``\w+`` up to 0.8% more instructions.
+    if ss.minRun != nil and e - sc.scanPos >= ss.qmin:
+      return scanNextSoleRun(sc, subject, regex, m, readEnd, p)
   inc sc.soleHits
   m.found = true
   m.startChar = p

@@ -5147,6 +5147,15 @@ suite "a scan of a sole run read without the search":
       (".+", {rfMultiLine}, true),
       ("[a-z]+", {rfIgnoreCaseAscii}, true),
       ("\\w+", {rfAsciiWord}, true),
+      # Long enough to look for at once (``SoleScan.minRun``).
+      ("[a-z]{5,}", {}, true),
+      ("[a-z]{6,7}", {}, true),
+      ("[^ ]{6,}", {}, true),
+      ("\\w{6,}", {}, true),
+      ("[0-9]{8,}", {}, true),
+      # Too short for that where characters past ASCII are taken.
+      ("[^ ]{5,}", {}, true),
+      ("\\w{5,}", {}, true),
       # Not taken: empty matches, literals, clusters, newline sequences,
       # folds, a flag group at the root, find-longest, line mode, lazy and
       # possessive repeats.
@@ -5162,11 +5171,15 @@ suite "a scan of a sole run read without the search":
       ("\\w+?", {}, false),
       ("\\w++", {}, false),
     ]
+    for p in ["[a-z]{5,}", "[a-z]{6,7}", "[^ ]{6,}", "\\w{6,}", "[0-9]{8,}"]:
+      check re(p).soleScan.minRun != nil
+    for p in ["[^ ]{5,}", "\\w{5,}"]:
+      check re(p).soleScan.minRun == nil
     var subjects = asciiSubjects()
     subjects.add [
       "", "abc def", "ab1 22 333 4444\n55555", "\xC3\xA9t\xC3\xA9 x",
       "\xE4\xB8\xADabc \xE4\xB8\xAD", "\xF0a\x80bc \xC3", "aaaaaaaaaa", "   \t x",
-      "a\r\nb\n\nc",
+      "a\r\nb\n\nc", "abc abcdefg-abcdefghijklmnop 123 123456789\xC3\xA9 abcde",
     ]
     var bad = 0
     for (p, flags, takes) in cases:

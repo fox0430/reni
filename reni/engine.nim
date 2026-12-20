@@ -302,6 +302,10 @@ type
       ## or ``Regex.leadRepeat``, its anchors and its chain, tested before each
       ## attempt unless these counters turn it off. Outlives one search since a
       ## ``findAll`` loop pays the cost a few positions at a time.
+      ##
+      ## Payoffs may outnumber the positions: a refusal under
+      ## ``LeadChainObj.wholeRuns``, or by a ``minRun`` that goes on, adds the
+      ## bytes it passed too, up to ``LeadLeafCapacity``.
     leadLeafSkips: int32
     leadLeafSpared: int32
       ## Starts the byte before them refused (``leadPrev``) ahead of the
@@ -312,6 +316,14 @@ type
       ## Whether the counters turned the prefilter off. Retried after
       ## ``leadLeafCool`` positions: a refusing-nothing prefix says nothing
       ## about what follows.
+    leadChainWaste: int16
+      ## Weighs the chain's ``minRun`` read apart from the rest of the
+      ## prefilter: one per start it left to the attempt, or
+      ## ``LeadChainWide`` on a byte past ASCII, less ``LeadLeafPayoff`` per
+      ## refusal, from 0; a refusal that goes on past more starts clears it
+      ## where the run's characters are counted.  Below 0 that read is off,
+      ## for that many starts, and so is a chain of no more than it.  In
+      ## ``leadLeafOff``'s padding.
     leadAnchorsLen: int32 ## Filled entries in ``leadAnchors``.
     leadAnchors: array[AnchorKind.high.ord + 1, AnchorKind]
       ## ``Regex.leadAnchors`` unpacked, derived once per pattern beside the
@@ -2580,6 +2592,25 @@ const RegionTrial = 32 ## Occurrences answered before a useless region stands do
 const RegionPayoff = 4 ## Average skipped bytes per occurrence for the region to pay off.
 
 const LeadLeafRetry = 4096'i32 ## Positions an off prefilter sits out before retry.
+
+const LeadChainTrial = 64'i16
+  ## ``leadChainWaste`` the chain's ``minRun`` read is turned off at.
+
+const LeadChainWide: array[bool, int16] = [16'i16, 8]
+  ## What a start on a byte past ASCII that the chain lets through adds to
+  ## ``leadChainWaste``, by whether the run is one whose characters are
+  ## counted (``MinRunCount``).  Where not, the bytes never decide it
+  ## (``minRunStart``'s ``wide``), and it adds twice what a refusal takes
+  ## off: with as much, the read stayed on where the two alternate, and
+  ## ``\S{5,}`` over ``a 日本 b 日本`` took 1.5x.  Where counted, a start let
+  ## through mostly has its run, and 16 lost ``\b\w{8,}\b`` over Japanese
+  ## the 0.6x it takes with 8.
+
+const LeadChainRetry = 1024'i16 ## Starts an off ``minRun`` read sits out before retry.
+
+static:
+  # ``leadLeafRest`` turns the chain back on with the prefilter.
+  doAssert LeadLeafRetry >= LeadChainRetry
 
 const LeadLeafCapacity = 256'i32
   ## Counter ceiling: the counters halve here, keeping the recent ratios
@@ -7081,6 +7112,7 @@ proc resetForRegex(
     ctx.leadLeafSkips = 0
     ctx.leadLeafSpared = 0
     ctx.leadLeafOff = false
+    ctx.leadChainWaste = 0
     ctx.leadLeafCool = 0
     ctx.trackCaptureStacks = regex[].levelBackrefs
     ctx.trackOpenOrder = regex[].openOrder
@@ -7120,8 +7152,9 @@ proc resetForRegex(
   when candidate:
     # A candidate scan runs no attempt: what follows is the attempt's, read
     # by the machine and by no skip or prefilter, and every bind that runs
-    # one writes it again.  Only the lead chain's answer reads the limit,
-    # for the off switch's count.
+    # one writes it again.  Only the lead chain reads the limit: its answer,
+    # for the off switch's count, and [chainLongRead], which charges steps and
+    # past the limit refuses no start, so that one is a candidate.
     ctx.stepLimit = if stepLimit > 0: stepLimit else: int.high
     noteCandidateScan(ctx)
   else:
@@ -7358,6 +7391,24 @@ proc chainAnswered(
   ctx.keepStart = startPos
   true
 
+proc chainLongRead(
+    ctx: MatchContext,
+    data: ptr UncheckedArray[char],
+    startPos, size: int,
+    ch: LeadChain,
+): int {.noinline.} =
+  ## [leadChainLong] for ``startPos``, the bytes past ``LeadChainMost`` charged
+  ## at ``LeadChainBytesPerStep`` where they refuse it.  A start let through
+  ## pays for them in its attempt: charged here too, a match that fits under
+  ## ``stepLimit`` raised.  -1 with the limit spent: only an attempt tells a
+  ## lagging ``stepLimit`` from one to raise on ([stepLimitLagged]).
+  if ctx.steps > ctx.stepLimit:
+    return -1
+  var total = 0
+  result = leadChainLong(data, startPos, size, ch, total)
+  if result >= 0:
+    ctx.steps += (total - LeadChainMost) div LeadChainBytesPerStep
+
 template runAttempt(ctx: MatchContext, startPos, searchStart: int, attempt: untyped) =
   ## Run ``attempt``, the match tried at ``startPos``, and once more from the
   ## start if [stepLimitLagged] says the limit it raised on lagged its budget.
@@ -7423,13 +7474,21 @@ proc leadPrevNext(
 
 template leadLeafRest(ctx: MatchContext, n: int) =
   ## ``n`` starts passed with the lead prefilter off; back on once it has
-  ## sat out ``LeadLeafRetry``.
+  ## sat out ``LeadLeafRetry``.  So is the lead chain, which sat them out too:
+  ## ``chainRuns`` counts only starts the prefilter is on for, and with no
+  ## other test to keep it on that is ``LeadLeafTrial`` in each such stretch.
   ctx.leadLeafCool = int32(max(0, int(ctx.leadLeafCool) - n))
   if ctx.leadLeafCool == 0:
     ctx.leadLeafOff = false
     ctx.leadLeafTried = 0
     ctx.leadLeafSkips = 0
     ctx.leadLeafSpared = 0
+    ctx.leadChainWaste = max(0'i16, ctx.leadChainWaste)
+
+template chainRuns(ctx: MatchContext): bool =
+  ## Whether the lead chain's ``minRun`` read is on (``leadChainWaste``);
+  ## counts a start it sits out.
+  ctx.leadChainWaste >= 0 or (inc ctx.leadChainWaste; false)
 
 template leadLeafHalve(ctx: MatchContext) =
   ## Halve (not reset) at capacity: keeps the recent ratios, bounds the
@@ -7890,18 +7949,75 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
           (hasLeadAnchors and not leadAnchorsHold(ctx)) or
           (leadLeafNode != nil and not leadLeafMatches(ctx, leadLeafNode)) or
           (leadRepeatNode != nil and not leadRepeatHolds(ctx, leadRepeatNode))
-        if not prefiltered and regex.leadChain != nil and startPos < subject.len:
+        if not prefiltered and regex.leadChain != nil and startPos < subject.len and
+            (chainRuns(ctx) or regex.leadChain.len > 1):
           # Refused by the bytes alone; past the first run's end where the
           # chain says no start inside it can match either, as a failed
-          # attempt's ``leadRunEnd``.  Under ``scanRuns`` that may be many
-          # runs or refused starts on ([chainFarStops], [runsScan]), up to
-          # the subject's end: per-start state here sees none of them, and
-          # the off switch below counts the whole jump as one refusal.
-          let next =
-            leadChainAt(scanData(subject), startPos, subject.len, regex.leadChain)
+          # attempt's ``leadRunEnd``.  Under ``scanRuns``, or a ``minRun``
+          # that goes on, that may be many runs or refused starts on
+          # ([chainFarStops], [runsScan], [minRunStart]), up to the subject's
+          # end, or for a ``minRun`` ``scanEnd``: per-start state here sees
+          # none of them, and the off switch below counts the whole jump as
+          # one refusal, but under ``wholeRuns`` or such a ``minRun``.
+          #
+          # With the ``minRun`` read off (``leadChainWaste``) the elements are
+          # still read, if there are more than that run.
+          let plain = ctx.leadChainWaste < 0
+          let chainEnd =
+            when foldRegion and subject is string: scanEnd else: subject.len
+          var next =
+            if plain:
+              leadChainPlain(
+                scanData(subject), startPos, subject.len, chainEnd, regex.leadChain
+              )
+            else:
+              when foldRegion and subject is string:
+                leadChainBefore(
+                  scanData(subject), startPos, subject.len, chainEnd, regex.leadChain
+                )
+              else:
+                leadChainAt(scanData(subject), startPos, subject.len, regex.leadChain)
+          if next == LeadChainLong:
+            next = chainLongRead(
+              ctx, scanData(subject), startPos, subject.len, regex.leadChain
+            )
           if next >= 0:
             prefiltered = true
             ctx.leadRunEnd = next
+            if regex.leadChain.detour:
+              if next > regionEnd:
+                # Bytes the region would have passed itself: left out of its
+                # count, they stood it down, and with it the one test that no
+                # required byte is left (``[a-z]{5,9}\S+\(`` over a long run).
+                regionSkipped += next - regionEnd - 1
+              if regex.leadChain.wholeRuns > 0:
+                # One read refuses every start too far from the run's end, and
+                # lets those near it through one by one.  As one refusal they
+                # turned the prefilter off, and the matcher, handed the next
+                # run's starts, ran ``\w{1,255}\s\p{Lu}`` out of steps.  No
+                # more than the halving leaves starts refused one by one.
+                ctx.leadLeafSkips = int32(
+                  min(int(ctx.leadLeafSkips) + next - startPos, int(LeadLeafCapacity))
+                )
+              elif not plain and regex.leadChain.minRun != nil and
+                  regex.leadChain.minRun.goOn:
+                # Likewise one call past many refused starts.  As one refusal
+                # each, ``(?<![a-z])\w{8,}`` over Russian words lost the
+                # prefilter, and took 3.6x the time.
+                ctx.leadLeafSkips = int32(
+                  min(int(ctx.leadLeafSkips) + next - startPos, int(LeadLeafCapacity))
+                )
+            # Above 0 only under a ``minRun``.
+            if ctx.leadChainWaste > 0:
+              ctx.leadChainWaste =
+                if regex.leadChain.minRun.goOn and next > startPos + 1 and
+                    regex.leadChain.minRun.n >= MinRunCount:
+                  # Enough starts passed to pay for those let through.  Not
+                  # below ``MinRunCount``: there the bytes leave every start
+                  # past ASCII undecided, and the read has to go off.
+                  0'i16
+                else:
+                  max(0'i16, ctx.leadChainWaste - int16(LeadLeafPayoff))
           elif next < -1 and chainAnswered(ctx, regex.leadChain, startPos, -2 - next):
             answered = true
             # Saves the attempt as a refusal does, so it pays off too:
@@ -7909,6 +8025,16 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
             # off.  Counted here, not with the refusals below, to keep a
             # test off the path every accepted position takes.
             inc ctx.leadLeafSkips
+          elif not plain and regex.leadChain.minRun != nil:
+            # Its ``n`` bytes are read again by the attempt.  What the anchors
+            # before it refuse is no payoff of its own: ``\b[^\n]{100}$``.
+            if scanData(subject)[startPos].uint8 >= 0x80'u8:
+              ctx.leadChainWaste +=
+                LeadChainWide[regex.leadChain.minRun.n >= MinRunCount]
+            else:
+              inc ctx.leadChainWaste
+            if ctx.leadChainWaste >= LeadChainTrial:
+              ctx.leadChainWaste = -LeadChainRetry
         # Adaptive off switch: an accepted position costs a second character
         # test the matcher repeats anyway, so stay on well past break-even.
         leadLeafHalve(ctx)
