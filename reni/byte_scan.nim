@@ -51,6 +51,14 @@ const PrefixProbe {.intdefine: "reniPrefixProbe".} = 2
   ## Starts [findPrefix] tests one at a time before the block loop: where
   ## matches sit close together, the next begins a byte or so on.
 
+const EitherWindow {.intdefine: "reniEitherWindow".} = 256
+  ## Bytes [findEither] looks for both of its bytes in before it reads as far
+  ## again.
+
+static:
+  # A window of 0 never grows, and the scan would not end.
+  doAssert EitherWindow > 0
+
 const LeadWindow {.intdefine: "reniLeadWindow".} = 4096
   ## Starts the bucket scan of a ``leadSkip`` [PrefixScan] reads from each
   ## ``lead`` byte ``memchr`` finds before it looks for the next by
@@ -970,6 +978,36 @@ proc findAnyByte*(
     if uint8(data[i]) in bs:
       return i
     inc i
+  -1
+
+proc findEither*(
+    data: ptr UncheckedArray[char], start, size: int, a, b: uint8
+): int {.noinline.} =
+  ## Index of the first ``a`` or ``b`` in ``data[start ..< size]``, or -1.
+  ## Each is looked for by ``memchr``, within windows that double: a search to
+  ## the end for the one the subject lacks would cost every match of a scan
+  ## the rest of the subject (``[>\n]`` over lines without a ``>`` was
+  ## quadratic).  This way a call reads within a few times the way to its
+  ## hit, plus [EitherWindow], and nothing is kept for the next.
+  var i = start
+  var window = EitherWindow
+  while i < size:
+    let stop = i + min(window, size - i)
+    var last = stop
+    let qa = cMemchr(addr data[i], cint(a), csize_t(last - i))
+    if qa != nil:
+      last = cast[int](qa) -% cast[int](data)
+    # Up to the first's hit only: past it the second changes nothing.
+    let qb = cMemchr(addr data[i], cint(b), csize_t(last - i))
+    if qb != nil:
+      return cast[int](qb) -% cast[int](data)
+    if qa != nil:
+      return last
+    i = stop
+    # Only while more is left than a window: doubling past that could overflow
+    # a 32-bit ``int``.
+    if window < size - i:
+      window *= 2
   -1
 
 proc findFirstSet*(

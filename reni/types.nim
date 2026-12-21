@@ -808,7 +808,8 @@ type
       bytes*: set[uint8]
       pair*: array[2, uint8]
         ## The two members when ``pairOk``: a set that small is scanned with
-        ## one memchr cursor per byte.
+        ## ``memchr`` ([findEither]).  The order matters to its cost: ``re``
+        ## puts the likelier byte first (``compiler.orderPair``).
       pairOk*: bool ## Whether ``bytes`` has exactly two members.
       classLeads*: bool
         ## Whether ``bytes`` holds a class's lead bytes past ASCII, which
@@ -1527,7 +1528,7 @@ type
       ## (``runs`` 0 otherwise, and the scan reads a byte at a time).  Under
       ## ``prefixScan`` its first set instead, which may lack bytes of
       ## ``firstCharInfo.bytes`` that begin no match; but ``runs`` 0 under a
-      ## rare pair, which keeps its ``memchr`` cursors (``leadSetScan``).
+      ## rare pair, which keeps its ``memchr`` scan (``leadSetScan``).
       ## Under a bucket scan (``prefixScan.shuffle``) it only sends the scan to
       ## the prefix: never ``runs`` 0, even under a rare pair, and where its
       ## first set has too many runs, one from its least byte to its greatest,
@@ -2535,8 +2536,9 @@ proc byteSetHint(bs: set[uint8]): FirstCharInfo =
   ## A multi-byte lead hint, with ``pair`` filled where ``bs`` holds two
   ## bytes, so the search reads ``pair`` rather than walking the set per call.
   ## Every ``fcByteSet`` is built through this but in [firstCharFromRune],
-  ## which fills a letter's case pair itself, in the same ascending order,
-  ## and keeps a fold class below U+0800, which leads with three bytes or
+  ## which fills a letter's case pair itself, in the same ascending order
+  ## (``re`` reorders the pair it searches by: ``compiler.orderPair``), and
+  ## keeps a fold class below U+0800, which leads with three bytes or
   ## more, in [extractFirstChar]'s string arm, whose sets hold three bytes or
   ## more, and in ``re``'s common lead byte, a set of one.  A set of one is
   ## also kept from a class's narrowed lead bytes (``[😀]`` leads with

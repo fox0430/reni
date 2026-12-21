@@ -37,6 +37,10 @@ proc foldData(s: Subject): ptr UncheckedArray[char] {.inline.} =
   ## [foldData] over a view.
   s.data
 
+proc indexOfEither(s: Subject, start: int, pair: array[2, uint8]): int {.inline.} =
+  ## [indexOfEither] over a view.
+  findEither(s.data, start, s.size, pair[0], pair[1])
+
 proc indexOfAnyByte(
     s: Subject, start: int, bs: set[uint8], sc: ByteSetScan
 ): int {.inline.} =
@@ -665,14 +669,7 @@ proc lineCandidate(s: string, regex: Regex, p: int): int =
     indexOfByte(s, p, fc.byte)
   of fcByteSet:
     if fc.pairOk:
-      let a = indexOfByte(s, p, fc.pair[0])
-      let b = indexOfByte(s, p, fc.pair[1])
-      if a < 0:
-        b
-      elif b < 0:
-        a
-      else:
-        min(a, b)
+      indexOfEither(s, p, fc.pair)
     else:
       # As in [stretchCandidate]: no prefix without a ``lineLit``.
       when not defined(release):
@@ -796,19 +793,15 @@ proc lastStretchOnly(regex: Regex): bool =
   regex.lineTail != {} or
     regex.leadAnchors * {akLineEnd, akStringEnd, akStringEndOrNewline} != {}
 
-const NoHit = high(int)
-
-proc stretchCandidate(s: string, regex: Regex, p, last: int, hitA, hitB: var int): int =
+proc stretchCandidate(s: string, regex: Regex, p, last: int): int =
   ## Line mode: [lineCandidate] inside one line, whose content ends at
   ## ``last``, for the walk over its stretches: no match lies in a stretch of
   ## ``[p, last)`` that ends before the result, nor in any when it is -1.
   ## Nothing past ``last`` is read, or a line would cost the way to the next
   ## occurrence again.  Of a string only its least likely byte is looked for.
-  ## ``hitA`` and ``hitB`` hold the next hit of each byte of a pair (-1 at
-  ## first, ``NoHit`` for none) and ``p`` never goes back, so a byte the line
-  ## lacks is looked for once.  Neither ``lineRun`` nor ``prefixLines`` is read
-  ## here: the run or the prefix may be rarer, but a line of stretches holds
-  ## malformed bytes and is seldom met.
+  ## Neither ``lineRun`` nor ``prefixLines`` is read here: the run or the
+  ## prefix may be rarer, but a line of stretches holds malformed bytes and is
+  ## seldom met.
   let view = Subject(data: cast[ptr UncheckedArray[char]](unsafeAddr s[0]), size: last)
   case regex.lineLit.kind
   of rlString:
@@ -830,14 +823,7 @@ proc stretchCandidate(s: string, regex: Regex, p, last: int, hitA, hitB: var int
     indexOfByte(view, p, fc.byte)
   of fcByteSet:
     if fc.pairOk:
-      if hitA < p:
-        let q = indexOfByte(view, p, fc.pair[0])
-        hitA = if q < 0: NoHit else: q
-      if hitB < p:
-        let q = indexOfByte(view, p, fc.pair[1])
-        hitB = if q < 0: NoHit else: q
-      let hit = min(hitA, hitB)
-      if hit == NoHit: -1 else: hit
+      indexOfEither(view, p, fc.pair)
     elif p >= last:
       -1
     else:
@@ -899,7 +885,6 @@ proc scanStretches(
       ce
     else:
       min(candidate, ce)
-  var hitA, hitB = -1
   # Inside the kept stretch there is nothing to look back for: a scan would
   # read back to its start once per match.
   if cand > a and (known < 0 or cand > known):
@@ -948,7 +933,7 @@ proc scanStretches(
     a = b + 1
     known = -1
     if cand < a:
-      cand = stretchCandidate(subject, regex, a, ce, hitA, hitB)
+      cand = stretchCandidate(subject, regex, a, ce)
       if cand < 0:
         break
     if cand > a:

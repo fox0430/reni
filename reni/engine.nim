@@ -661,6 +661,15 @@ proc indexOfAnyByte(
   else:
     findAnyByte(cast[ptr UncheckedArray[char]](unsafeAddr s[0]), start, s.len, bs, sc)
 
+proc indexOfEither(s: string, start: int, pair: array[2, uint8]): int {.inline.} =
+  ## Index of the first byte of ``pair`` at or after ``start``, or -1.
+  if start >= s.len:
+    -1
+  else:
+    findEither(
+      cast[ptr UncheckedArray[char]](unsafeAddr s[0]), start, s.len, pair[0], pair[1]
+    )
+
 proc indexOfPrefix(s: string, start: int, ps: PrefixScan): int {.inline.} =
   ## First index at or after ``start`` where ``ps`` holds, or -1.
   if start >= s.len:
@@ -7555,9 +7564,8 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
     # wins over ``\Z``: an anchored pattern is only ever tried at ``start``.
     startPos = semiEndScanStart(subject, regex, start)
   when subject isnot string:
-    # Line mode: no match starts left of the floor ([LineEndFloor]).  It only
-    # moves the start forward, so the pair cursors below hold.  Read here
-    # rather than passed in by ``line_mode``: a field or a store per line
+    # Line mode: no match starts left of the floor ([LineEndFloor]).  Read
+    # here rather than passed in by ``line_mode``: a field or a store per line
     # cost a pattern without a floor 12-16 instructions a call.
     if regex.lineEnd.valid:
       startPos = max(startPos, lineFloorOf(subject, regex.lineEnd))
@@ -7594,16 +7602,6 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
   var lbSkipped = 0
   ## Landing the scan may not jump onto; the skip resumes once the walk is past it.
   var lbHeld = -1
-  # One memchr cursor per byte of a two-member lead set, each holding its next
-  # hit.  ``NoLeadHit`` never compares below ``startPos``, so it is sticky; -1
-  # always does, so the first candidate refreshes the cursor.  Both are valid
-  # only because ``startPos`` never decreases below its value at the last
-  # refresh: a hit cached as "first at/after ``startPos``" answers any later
-  # ``startPos`` too, but a rewind would read it stale and ``NoLeadHit`` would
-  # wrongly call the subject exhausted.
-  const NoLeadHit = high(int)
-  var hitA = -1
-  var hitB = -1
   # ``exhausted`` means no candidate is left.  The lead nodes are read off
   # ``regex`` itself, one load each: an index into ``ctx.regex``'s nodes took
   # three, a cold chain on every call of a scan over many patterns.
@@ -7786,17 +7784,9 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
       of fcByteSet:
         var found = false
         if fc.pairOk and not leadBlocks:
-          let a = fc.pair[0]
-          let b = fc.pair[1]
           while scanOpen():
-            if hitA < startPos:
-              let q = indexOfByte(subject, startPos, a)
-              hitA = if q < 0: NoLeadHit else: q
-            if hitB < startPos:
-              let q = indexOfByte(subject, startPos, b)
-              hitB = if q < 0: NoLeadHit else: q
-            let hit = min(hitA, hitB)
-            if hit == NoLeadHit:
+            let hit = indexOfEither(subject, startPos, fc.pair)
+            if hit < 0:
               startPos = subject.len
               break
             # A byte inside a character is no start position. [charHeadAt]
