@@ -4106,7 +4106,7 @@ proc scanRate(p: PrefixScan): float {.gcsafe.}
 proc startRate(fc: FirstCharInfo, prefix: PrefixScan, lead: RequiredLiteral): float =
   ## The share of positions the search's scan for a start leaves: under a
   ## ``lead`` string ([leadLiteral]) its own, which the scan looks for whole.
-  ## Under ``prefix`` that scan may read a rare pair's ``memchr`` cursors
+  ## Under ``prefix`` that scan may read a rare pair by ``memchr``
   ## instead ([leadSetScan]); either rate is then under [FoldStartRate]
   ## (``RarePairWeight / TotalWeight`` is 6/518), which refuses the same.
   if lead.kind == rlString:
@@ -4142,6 +4142,26 @@ func foldRareBytes(str, mask: string): tuple[at, at2: int] =
     if i != result.at and (result.at2 < 0 or weight2(i) < weight2(result.at2)):
       result.at2 = i
 
+func orderPair(fc: var FirstCharInfo, flags: RegexFlags) =
+  ## Puts the likelier byte of a pair first: [findEither] reads a whole window
+  ## for the first, and for the other only up to its hit, so ``[eE]`` by its
+  ## ``E`` first would read a window at every ``e``.  ``\n`` counts as a middling
+  ## letter here: ``ByteWeight`` has it as rare as a control byte, but nearly
+  ## every text holds it, and may well lack the other.  Under ``rfLineMode`` it
+  ## goes last: the scan reads a line's view, which holds none.  A tie is left
+  ## as it is.
+  func weight(b: uint8): int =
+    if b == uint8('\n'):
+      if rfLineMode in flags:
+        -1
+      else:
+        ByteWeight[uint8('c')]
+    else:
+      ByteWeight[b]
+
+  if fc.kind == fcByteSet and fc.pairOk and weight(fc.pair[1]) > weight(fc.pair[0]):
+    swap(fc.pair[0], fc.pair[1])
+
 const LeadScanWeight = 120
   ## The heaviest lead set ([setWeight]) the scan looks for a block at a
   ## time.  A heavier one, such as ``[a-z]`` (192) or ``\w``'s, is met within
@@ -4151,15 +4171,15 @@ const LeadScanWeight = 120
   ## ``[A-Z]`` weighs 66 and ``{b, c, f, g, q, z}`` 30.
 
 const RarePairWeight = 6
-  ## A pair no heavier than this keeps its ``memchr`` cursors even where there
-  ## is a set prefix: they look for both bytes by ``memchr`` from the start,
+  ## A pair no heavier than this keeps its ``memchr`` scan ([findEither]) even where
+  ## there is a set prefix: it looks for both bytes by ``memchr`` from the start,
   ## where [findPrefix] does only after a stretch without either.  A bucket
-  ## prefix (``shuffle``) is read instead, cursors or not: ``TODO|FIXME``.
+  ## prefix (``shuffle``) is read instead either way: ``TODO|FIXME``.
 
 proc leadSetScan(fc: FirstCharInfo, prefix: PrefixScan): ByteSetScan =
   ## The scan's lead set laid out for the block scan, or ``runs`` 0 where it
   ## reads a byte at a time: a heavy set, and a pair, which the scan looks
-  ## for with a ``memchr`` cursor per byte.  Under ``prefix`` the first
+  ## for by ``memchr`` ([findEither]).  Under ``prefix`` the first
   ## position's, some or all of ``fc.bytes``, so that ``runs`` sends the scan
   ## to the block loop.  Under a bucket prefix, where that has too many runs,
   ## a range around it instead, which no one reads but for ``runs``: the
@@ -8367,6 +8387,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       firstChar = asSet
       prefix = s
       prefixBranched = branched
+  orderPair(firstChar, finalFlags)
   let lineLit =
     if rfLineMode in finalFlags:
       lineLiteral(ast, finalFlags)
@@ -8401,7 +8422,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     #
     # The scan reads the prefix: [searchScan] reads it only with
     # ``leadScan.runs``; without, as for ``[jq]ux(?i:[a-z])*=`` (a rare pair,
-    # no buckets), the pair cursors run and the region keeps its skip.
+    # no buckets), the pair scan runs and the region keeps its skip.
     #
     # The prefix is rarer than the byte: otherwise the region and its chain
     # stay, as for ``[ab](?i:\s+)x?=``.  Dropped by the first two alone,

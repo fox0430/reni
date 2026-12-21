@@ -99,17 +99,12 @@ type DistCand = object
   fc: FirstCharInfo
   blocks: bool ## Whether ``fc.bytes`` is looked for a block at a time.
   onlyAt: int ## Under a leading ``\G``, the search start; -1 otherwise.
-  hitA, hitB: int
-    ## Under ``fc.pairOk`` without ``blocks``: the next of each member at or
-    ## after where it was last looked for from, ``int.high`` for none.
   any: bool ## Whether anything above narrows the starts.
 
 proc initDistCand(regex: Regex, start: int): DistCand =
   result.fc = regex.firstCharInfo
   result.blocks = result.fc.kind == fcByteSet and regex.leadScan.runs > 0
   result.onlyAt = if akSearchBegin in regex.leadAnchors: start else: -1
-  result.hitA = -1
-  result.hitB = -1
   result.any = result.fc.kind in {fcByte, fcByteSet, fcLineStart} or result.onlyAt >= 0
 
 proc candAt(c: DistCand, s: string, p: int): bool {.inline.} =
@@ -128,7 +123,7 @@ proc candAt(c: DistCand, s: string, p: int): bool {.inline.} =
   else:
     true
 
-proc candFrom(c: var DistCand, s: string, regex: Regex, p: int): int =
+proc candFrom(c: DistCand, s: string, regex: Regex, p: int): int =
   ## The first position at or after ``p`` [candAt] allows, or -1.
   var q = p
   while q <= s.len:
@@ -144,17 +139,7 @@ proc candFrom(c: var DistCand, s: string, regex: Regex, p: int): int =
         if c.blocks:
           q = indexOfAnyByte(s, q, c.fc.bytes, regex.leadScan)
         elif c.fc.pairOk:
-          # One memchr cursor per member, as the engine's scan keeps them:
-          # ``q`` never moves back.
-          if c.hitA < q:
-            let h = indexOfByte(s, q, c.fc.pair[0])
-            c.hitA = if h < 0: int.high else: h
-          if c.hitB < q:
-            let h = indexOfByte(s, q, c.fc.pair[1])
-            c.hitB = if h < 0: int.high else: h
-          q = min(c.hitA, c.hitB)
-          if q == int.high:
-            q = -1
+          q = indexOfEither(s, q, c.fc.pair)
         else:
           while q < s.len and s[q].uint8 notin c.fc.bytes:
             inc q
@@ -377,7 +362,7 @@ proc searchDistInto*(
   ctx.budgetOrigin = start
   ctx.searchStart = start
   ctx.graphemeMode = gmNone
-  var cand = initDistCand(regex, start)
+  let cand = initDistCand(regex, start)
   # The next start [candAt] allows at or after ``s``, once looked for.
   var nextCand = -1
   # The first hit at or after ``hitFrom`` is ``hitAt`` (-1: none): a string

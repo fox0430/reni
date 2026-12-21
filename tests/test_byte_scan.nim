@@ -4,7 +4,7 @@
 ## against a loop, and a search against the same ``Regex`` with its layouts
 ## cleared, which the search then reads a byte at a time.
 
-import std/[bitops, importutils, random, strutils, unittest, unicode]
+import std/[bitops, importutils, random, strutils, times, unittest, unicode]
 
 import reni
 import reni/byte_scan {.all.}
@@ -192,6 +192,27 @@ suite "findAnyByte and rfindAnyByte":
             (if start <= at: at else: -1)
           check rfindAnyByte(bytesOf(s), start, n, bs, sc) ==
             (if start <= at: at else: -1)
+
+suite "findEither":
+  test "agrees with a byte at a time":
+    # Hits around where a window ends, and past several.
+    var r = initRand(20261221)
+    for _ in 0 ..< 3_000:
+      var s = repeat('.', r.rand(1 .. 3_000))
+      for _ in 0 ..< r.rand(3):
+        s[r.rand(s.high)] = sample(r, "ab")
+      let start = r.rand(s.len)
+      let size = r.rand(start .. s.len)
+      check findEither(bytesOf(s), start, size, uint8('a'), uint8('b')) ==
+        naiveFind(s, start, size, {uint8('a'), uint8('b')})
+
+  test "a hit at each place around the first windows":
+    for at in 0 ..< 4 * EitherWindow:
+      var s = repeat('.', 4 * EitherWindow)
+      s[at] = 'b'
+      check findEither(bytesOf(s), 0, s.len, uint8('a'), uint8('b')) == at
+      check findEither(bytesOf(s), 0, s.len, uint8('b'), uint8('a')) == at
+      check findEither(bytesOf(s), 0, at, uint8('a'), uint8('b')) == -1
 
 suite "findNewlineOrHigh":
   test "a newline or a byte past ASCII at each place in and around a block":
@@ -564,6 +585,147 @@ proc byteAtATime(r: Regex): Regex =
   result.lineRun = nil
   result.leadLit = RequiredLiteral()
 
+suite "a two-byte lead set":
+  proc quickest(r: Regex, s: string, matches: int): float =
+    ## The least CPU time of three scans of ``s``, which must find ``matches``.
+    result = Inf
+    let ctx = newMatchContext(r.captureCount)
+    for _ in 0 ..< 3:
+      var sc = initMatchScanner(s)
+      var m: Match
+      var n = 0
+      let t = cpuTime()
+      while scanNext(sc, ctx, s, r, m):
+        inc n
+      result = min(result, cpuTime() - t)
+      check n == matches
+
+  proc keepsUp(r, three: Regex, s: string, matches: int): bool =
+    ## Whether ``r`` takes less than three times what ``three`` does.  Both are
+    ## timed again on a miss, side by side: other load on the machine passes,
+    ## a quadratic scan does not.
+    for _ in 0 ..< 5:
+      if quickest(r, s, matches) < quickest(three, s, matches) * 3:
+        return true
+
+  # The tail holds none of the bytes looked for.  A lookup to the end reads it
+  # at every match, one in windows once, so few lines tell the two apart.
+  const lines = 10_000
+  let tail = repeat("fghjklmn", 500_000)
+  let s = repeat("abcdefghi\n", lines)
+
+  # Each match looked for the lacking byte to the end again.  The lacking
+  # byte is the second of the pair in most, and the first (``compiler.orderPair``)
+  # where it is a space: [findEither] bounds its two lookups apart, the second
+  # by the first's hit and the first by its window alone.
+  test "a byte the subject lacks costs a scan no more than a third one does":
+    let three = re(r"[>!\n]")
+    for p in [r"[>\n]", r"\n|>", r">[^\n]*\n|\n", r"[\n~]", r"[\t\n]", r"[ \n]"]:
+      checkpoint p
+      check keepsUp(re(p), three, s & tail, lines)
+
+  test "nor in line mode":
+    # ``lineLit`` holds the pair too and is looked for first; without it the
+    # lines, and the stretches between malformed bytes, are picked by the pair.
+    proc byLead(pattern: string): Regex =
+      result = re(pattern, {rfLineMode})
+      result.lineLit = RequiredLiteral()
+
+    for subject in [s & tail, s.replace('\n', '\xFF') & tail]:
+      let three = byLead(r"[!i~]")
+      for p in [r"[i~]", r"[!i]", r"[ i]"]:
+        checkpoint p
+        let r = byLead(p)
+        check r.firstCharInfo.pairOk and not r.requiredByte.valid
+        check r.lineRun == nil and not r.prefixLines
+        check keepsUp(r, three, subject, lines)
+
+  proc byStretch(pattern: string): Regex =
+    ## Nothing but the first-byte hint is left to pick a stretch by.
+    result = re(pattern, {rfLineMode})
+    result.lineLit = RequiredLiteral()
+    result.lineRun = nil
+    result.requiredByte = RequiredByteInfo(valid: false)
+    result.prefixLines = false
+    result.prefixScan = nil
+    let fc = result.firstCharInfo
+    result.leadScan =
+      if fc.pairOk:
+        ByteSetScan()
+      else:
+        initByteSetScan(fc.bytes)
+
+  test "nor where the first stretch it picks in a line fails":
+    # The tests above match in the first stretch [lineCandidate] names; here
+    # each fails, and [stretchCandidate] looks for the next in the line.
+    let subject = s.replace('\n', '\xFF') & "iz" & tail
+    let three = byStretch(r"[!i~]z")
+    for p in [r"[i~]z", r"[!i]z", r"[ i]z"]:
+      checkpoint p
+      let r = byStretch(p)
+      check r.firstCharInfo.pairOk
+      check keepsUp(r, three, subject, 1)
+
+  test "a line's later stretches lose no match":
+    var rnd = initRand(20261221)
+    let ctx = newMatchContext()
+    var later = 0
+    for p in [r"[i~]z", r"[!i]z", r"(?i)iz"]:
+      checkpoint p
+      let r = byStretch(p)
+      check r.firstCharInfo.pairOk
+      var plain = r
+      plain.firstCharInfo = FirstCharInfo(kind: fcNone)
+      for _ in 0 ..< 2000:
+        var subject = ""
+        for _ in 0 ..< rnd.rand(30):
+          subject.add [
+            "i", "~", "!", "I", "z", "iz", "~z", "!z", "abc", "\xFF", "\xFF", "\n"
+          ][rnd.rand(11)]
+        let want = spansOf(ctx, subject, plain)
+        check spansOf(ctx, subject, r) == want
+        for m in want:
+          # In a stretch that is not its line's first.
+          if '\xFF' in subject[subject.rfind('\n', last = m.a) + 1 ..< m.a]:
+            inc later
+    check later > 1000
+
+  test "the likelier byte is looked for first":
+    # [findEither] reads a whole window for the first of the pair.
+    for (p, first) in [
+      (r"[eE]\d", 'e'),
+      (r"(?i)e\d", 'e'),
+      (r"[\t ]x", ' '),
+      (r"[!e]\d", 'e'),
+      (r"[\nq]\d", '\n'),
+      (r"[\n ]\d", ' '),
+      (r"[>\n]", '\n'),
+      (r"E\d|e", 'e'),
+    ]:
+      checkpoint p
+      let fc = re(p).firstCharInfo
+      check fc.pairOk and fc.pair[0] == uint8(first)
+      check {fc.pair[0], fc.pair[1]} == fc.bytes
+
+  test "a line's view holds no newline to look for first":
+    for (p, first) in [
+      (r"[\n,]\d", ','), (r"[\n ]\d", ' '), (r"[\n\x01]\d", '\x01'), (r"[\t\n]\d", '\t')
+    ]:
+      checkpoint p
+      let fc = re(p, {rfLineMode}).firstCharInfo
+      check fc.pairOk and fc.pair[0] == uint8(first)
+      check {fc.pair[0], fc.pair[1]} == fc.bytes
+
+  test "nor under a string a bounded distance past the start":
+    let three = re(r"[!a~]b?cde")
+    check three.distExact.active
+    let subject = s.replace("ab", "a") & tail
+    for p in [r"[a~]b?cde", r"[!a]b?cde", r"[ a]b?cde"]:
+      checkpoint p
+      let r = re(p)
+      check r.distExact.active and r.firstCharInfo.pairOk and r.leadScan.runs == 0
+      check keepsUp(r, three, subject, lines)
+
 suite "searches over the block scan":
   const patterns = [
     "foo|bar|baz|qux|quux|corge|grault|garply", "(?i)picker", "[A-Z]{2,}_[A-Z]",
@@ -604,8 +766,8 @@ suite "searches over the block scan":
         r"\b(proc|func|method|iterator)\b", "fuzzyRank|newPicker",
       ]:
         check re(pat).prefixScan != nil and re(pat).prefixScan.shuffle > 0
-      # The pair's cursors give way to the bucket scan, which line mode
-      # picks its lines by.
+      # The pair's ``memchr`` scan gives way to the bucket scan, which line
+      # mode picks its lines by.
       let todo = re("TODO|FIXME", {rfLineMode})
       check todo.leadScan.runs > 0 and todo.prefixLines
       # A run is weighed against the buckets' rate, not the union of the
@@ -770,7 +932,8 @@ suite "searches over the block scan":
       if shuffleWidth() == 0:
         check re("foo|bar|baz|qux|quux|corge|grault|garply").prefixScan.len == 3
         check re("(?i)foo|bar").prefixScan.early
-        # A rare pair keeps its cursors, and a rare line set picks its lines.
+        # A rare pair keeps its ``memchr`` scan, and a rare line set picks its
+        # lines.
         let todo = re("TODO|FIXME", {rfLineMode})
         check todo.leadScan.runs == 0 and not todo.prefixLines
         check re("日本|中国").prefixScan == nil
@@ -3198,8 +3361,8 @@ suite "a required byte under (?i)":
         check common.leadScan.runs > 0
         check common.requiredByte.regionOk
         check common.regionChain != nil
-        # A prefix the scan does not read (a rare pair, no buckets: the pair
-        # cursors run) leaves the region on.
+        # A prefix the scan does not read (a rare pair, no buckets:
+        # [findEither] runs) leaves the region on.
         let unread = re("[jq]ux(?i:[a-z])*=")
         check unread.prefixScan != nil
         check unread.leadScan.runs == 0
