@@ -4336,10 +4336,10 @@ proc lengthBounds*(node: Node, flags: RegexFlags, behind = false): LenBounds =
 
 const
   OptExactMax = 24 ## Oniguruma's ``OPT_EXACT_MAXLEN``.
-  UnsureOptFlags = {
-    rfIgnoreCase, rfIgnoreCaseAscii, rfAsciiWord, rfAsciiDigit, rfAsciiSpace,
-    rfAsciiPosix,
-  } ## Options under which [OptInfo.unsure] is set.
+  AsciiTypeFlags = {rfAsciiWord, rfAsciiDigit, rfAsciiSpace, rfAsciiPosix}
+    ## Options that narrow a type, a POSIX bracket or a property to ASCII.
+    ## A plain string or a class of code points reads the same under them,
+    ## and so does ``rfIgnoreCaseAscii`` without ``rfIgnoreCase``.
   HexDigitBytes =
     {uint8('0') .. uint8('9'), uint8('A') .. uint8('F'), uint8('a') .. uint8('f')}
   OptInf = int.high div 4 ## Oniguruma's ``INFINITE_LEN``.
@@ -4812,6 +4812,122 @@ proc optimizeList(
   var nMax = envMax
   discard walkList(result, children, start, flags, nMin, nMax, lead, withMap = withMap)
 
+proc asciiOnlyType(ct: CharTypeKind, flags: RegexFlags): bool =
+  ## Whether Oniguruma parses the type ``ct`` as a class of ASCII members
+  ## under ``flags``: ``\d`` and ``\s`` under their ASCII option
+  ## (``add_ctype_to_cc`` with ``ASCII_LIMIT``, no ``mbuf``).  ``\w`` stays a
+  ## ctype node of one to four bytes, ``\D`` and ``\S`` a negated class.
+  case ct
+  of ctDigit:
+    flags * {rfAsciiDigit, rfAsciiPosix} != {}
+  of ctSpace:
+    flags * {rfAsciiSpace, rfAsciiPosix} != {}
+  else:
+    false
+
+proc atomsCodesOnly(atoms: openArray[CcAtom]): bool =
+  ## Whether ``atoms`` name code points and ranges alone, through nested
+  ## classes and intersections: no type, POSIX bracket or property, which an
+  ## ASCII option narrows.
+  for atom in atoms:
+    case atom.kind
+    of ccLiteral, ccRange:
+      discard
+    of ccNestedClass:
+      if not atomsCodesOnly(atom.nestedAtoms):
+        return false
+    of ccIntersection:
+      if not atomsCodesOnly(atom.interLeft) or not atomsCodesOnly(atom.interRight):
+        return false
+    else:
+      return false
+  true
+
+type AsciiOptClass = enum
+  aocUnknown ## not ported: the walk gives up
+  aocAscii ## a class of one-byte members: a map, one byte
+  aocWide ## an ``mbuf`` or ``NOT``: no map, one character
+
+proc asciiOptClass(
+    node: Node, flags: RegexFlags, bytes: var set[uint8]
+): AsciiOptClass =
+  ## What Oniguruma's optimizer makes of the class ``node`` under an option
+  ## of [AsciiTypeFlags], where a type or a POSIX bracket it reads loses its
+  ## members past ASCII, and with them its ``mbuf`` (``add_ctype_to_cc``
+  ## with ``ASCII_LIMIT``): ``[\d]`` under ``(?D)`` is a map of the ten
+  ## digits, one byte.  A negated class has ``NOT`` whatever it holds, and so
+  ## does a negated type or bracket inside it (``ADD_ALL_MULTI_BYTE_RANGE``).
+  ## ``bytes``: the ASCII members, for [aocAscii].  Ported for a flat class
+  ## only: a class that is not negated and holds a property, a nested class
+  ## or an intersection is [aocUnknown].  A negated class is [aocWide]
+  ## whatever it holds.  The narrowing copies the matcher's
+  ## (``unicode_utils.matchCcAtom``); a test holds the two to one answer.
+  if node.negated:
+    return aocWide
+  var wide = false
+  for atom in node.atoms:
+    case atom.kind
+    of ccLiteral:
+      let cp = int32(atom.rune)
+      if cp < 0x80:
+        bytes.incl uint8(cp)
+      else:
+        wide = true
+    of ccRange:
+      let lo = int32(atom.rangeFrom)
+      let hi = int32(atom.rangeTo)
+      if hi >= 0x80:
+        wide = true
+      if lo < 0x80:
+        bytes = bytes + {uint8(lo) .. uint8(min(hi, 0x7F))}
+    of ccCharType:
+      case atom.charType
+      of ctHexDigit:
+        bytes = bytes + XdigitAsciiBytes
+      of ctDigit, ctSpace:
+        if asciiOnlyType(atom.charType, flags):
+          bytes =
+            bytes + (if atom.charType == ctDigit: DigitAsciiBytes else: SpaceAsciiBytes)
+        else:
+          wide = true
+      of ctWord:
+        if flags * {rfAsciiWord, rfAsciiPosix} != {}:
+          bytes = bytes + WordAsciiBytes
+        else:
+          wide = true
+      of ctNotWord, ctNotDigit, ctNotSpace, ctNotHexDigit:
+        wide = true
+      else:
+        return aocUnknown
+    of ccPosix:
+      # ``unicode_utils.posixAsciiOnly`` under ``flags``, which imports us.
+      let narrowed =
+        rfAsciiPosix in flags or (
+          case atom.posixClass
+          of pcWord: rfAsciiWord in flags
+          of pcDigit: rfAsciiDigit in flags
+          of pcSpace: rfAsciiSpace in flags
+          else:
+            false
+        )
+      if posixAsciiOnly(atom.posixClass) or narrowed:
+        bytes = bytes + posixBytes(atom.posixClass)
+      else:
+        wide = true
+    of ccNegPosix:
+      wide = true
+    else:
+      return aocUnknown
+  if wide: aocWide else: aocAscii
+
+proc classAsciiOptUnsure(node: Node, flags: RegexFlags): bool =
+  ## Whether an option of [AsciiTypeFlags] may change what Oniguruma's
+  ## optimizer makes of the class ``node`` in a way [asciiOptClass] does not
+  ## port.  Not ported: the walk gives up on it.
+  var bytes: set[uint8]
+  flags * AsciiTypeFlags != {} and not atomsCodesOnly(node.atoms) and
+    asciiOptClass(node, flags, bytes) == aocUnknown
+
 proc leafLen(node: Node, flags: RegexFlags): tuple[lo, hi: int] =
   ## The bytes Oniguruma's optimizer gives a node that states no string:
   ## a class of one-byte members is one byte, any other class or type one
@@ -4821,6 +4937,16 @@ proc leafLen(node: Node, flags: RegexFlags): tuple[lo, hi: int] =
   of nkAnchor, nkCalloutMax, nkCalloutCount, nkCalloutCmp, nkLookaround:
     return (0, 0)
   of nkCharClass:
+    if rfIgnoreCase notin flags and flags * AsciiTypeFlags != {} and
+        not atomsCodesOnly(node.atoms):
+      var bytes: set[uint8]
+      case asciiOptClass(node, flags, bytes)
+      of aocAscii:
+        return (1, 1)
+      of aocWide:
+        return (1, MaxRuneBytes)
+      of aocUnknown:
+        discard
     if rfIgnoreCase notin flags:
       return (
         1,
@@ -4830,7 +4956,7 @@ proc leafLen(node: Node, flags: RegexFlags): tuple[lo, hi: int] =
           1,
       )
   of nkCharType:
-    if node.charType == ctHexDigit:
+    if node.charType == ctHexDigit or asciiOnlyType(node.charType, flags):
       # A class of ASCII members in Oniguruma.
       return (1, 1)
     if node.charType notin {ctGraphemeCluster, ctNewlineSeq}:
@@ -4944,12 +5070,14 @@ proc optUnsure(node: Node, flags: RegexFlags): bool =
   ## ``unsure``, which stands for strings and maps not ported under those
   ## options: [optLen]'s lengths of ``(?i:b)``, ``\R`` or a condition are
   ## Oniguruma's (a fuzz of such branches: 103 rows lost to dropping them,
-  ## 6 gained).  A class under any of [UnsureOptFlags], ``(?i)`` included
-  ## (``(?i:[b])`` drops the answer where ``(?i:b)`` keeps it: a caseless
-  ## class may hold a multi-character fold), a type under an ASCII option, a
-  ## call, an absent function and a backreference (unbounded in [optLen],
-  ## bounded by its group in Oniguruma) are unsure as in the walk.  Also
-  ## read for the body of a repeat that may be skipped.
+  ## 6 gained).  A class under ``(?i)`` (``(?i:[b])`` drops the answer
+  ## where ``(?i:b)`` keeps it: a caseless class may hold a multi-character
+  ## fold) or under one of [AsciiTypeFlags] where [asciiOptClass] does not
+  ## port it, a class holding a property, a nested class or an intersection
+  ## ([classAsciiOptUnsure]), a call, an absent
+  ## function and a backreference (unbounded in [optLen], bounded by its
+  ## group in Oniguruma) are unsure as in the walk.  Also read for the body
+  ## of a repeat that may be skipped.
   if node == nil:
     return false
   case node.kind
@@ -4959,10 +5087,10 @@ proc optUnsure(node: Node, flags: RegexFlags): bool =
   of nkString:
     rfIgnoreCase in flags and foldRunUnsure(node.bytes)
   of nkCharClass:
-    flags * UnsureOptFlags != {}
+    rfIgnoreCase in flags or classAsciiOptUnsure(node, flags)
   of nkCharType:
-    node.charType == ctGraphemeCluster or
-      node.charType != ctNewlineSeq and flags * (UnsureOptFlags - {rfIgnoreCase}) != {}
+    # Under an ASCII option [leafLen] gives Oniguruma's lengths.
+    node.charType == ctGraphemeCluster
   of nkSubexpCall, nkAbsent, nkBackreference, nkNamedBackref:
     true
   of nkConditional:
@@ -5100,8 +5228,9 @@ proc optimizeNode(
       return unravelledOpt([node.escapedRune], flags, envMin, envMax)
     else:
       return unravelledOpt(node.runes, flags, envMin, envMax)
-  if withMap and flags * UnsureOptFlags != {}:
-    # [onigDistExact] drops the walk's answer: nothing below matters.
+  if withMap and rfIgnoreCase in flags:
+    # [onigDistExact] drops the walk's answer: nothing below matters.  The
+    # ASCII options are read by node: [classAsciiOptUnsure], [leafLen].
     result.unsure = true
     return
   template bounds() =
@@ -5293,7 +5422,18 @@ proc optimizeNode(
       else:
         optMul(bodyMax, hi)
   of nkCharClass:
+    if withMap and classAsciiOptUnsure(node, flags):
+      result.unsure = true
+      return
     bounds()
+    if rfIgnoreCase notin flags and flags * AsciiTypeFlags != {} and
+        not atomsCodesOnly(node.atoms):
+      # [leafLen] read the class as [asciiOptClass] does.
+      var bytes: set[uint8]
+      if asciiOptClass(node, flags, bytes) == aocAscii and withMap:
+        for b in bytes:
+          addMapByte(result.map, b)
+      return
     # Only a class of ASCII members, not negated, has a map: any other has
     # Oniguruma's ``mbuf`` or ``NOT``.
     if withMap and not node.negated and not atomsReachNonAscii(node.atoms):
@@ -5306,6 +5446,12 @@ proc optimizeNode(
       # A class in Oniguruma, of ASCII members only.
       if withMap:
         for b in HexDigitBytes:
+          addMapByte(result.map, b)
+    of ctDigit, ctSpace:
+      # Under its ASCII option a class of ASCII members in Oniguruma too
+      # (``add_ctype_to_cc``); [leafLen] made it one byte.
+      if withMap and asciiOnlyType(node.charType, flags):
+        for b in (if node.charType == ctDigit: DigitAsciiBytes else: SpaceAsciiBytes):
           addMapByte(result.map, b)
     of ctNewlineSeq, ctGraphemeCluster:
       result.unsure = true
