@@ -5,7 +5,7 @@ import ../reni/engine {.all.}
 import ../reni/api {.all.}
 import ../reni/dist_scan {.all.}
 import ../reni/fold_scan
-import ../reni/types
+import ../reni/types {.all.}
 import ../reni/unicode_utils
 
 # How a match is reached, rather than what it answers.  Split from
@@ -1040,6 +1040,105 @@ suite "a case-sensitive literal is compared as bytes":
     check re("(?:.|\\R)fo").distExact.active
     check search("i\xF0ff\xC3\x9FBox\xE9", re("(?:|(?i:st))[fo]")).matchSpan == 7 .. 8
     check not search("\xF0ff\xE2\xF0\xC4\xB0x", re("(?:\u00E9?|(?i:st))x")).found
+
+  test "the ASCII options keep the distance search where they change nothing":
+    # They used to drop it for the whole pattern.  A string or a class of
+    # code points reads the same under them, and ``rfIgnoreCaseAscii``
+    # without ``rfIgnoreCase`` folds nothing.  Each answer below is libonig
+    # 6.9.10's, with the matching ``ONIG_OPTION_*_IS_ASCII`` options.
+    let ascii = {rfAsciiPosix, rfIgnoreCaseAscii}
+    for fl in [{rfAsciiPosix}, {rfIgnoreCaseAscii}, ascii, {rfAsciiWord}]:
+      check re("[a-z]shing", fl).distExact.active
+      check re(".{0,2}(Tom|Sawyer|Huckleberry|Finn)", fl).distExact.active
+    check search("\xC3abcab\xE4\xB8\xE4\xB8", re("[a-z]{1,3}ab", {rfIgnoreCaseAscii})).matchSpan ==
+      1 .. 6
+    check search("c9\xF0aq", re("[a-z]q\\b", {rfAsciiDigit})).matchSpan == 3 .. 5
+    # ``rfIgnoreCase`` still drops it.
+    check not re("[a-z]shing", {rfIgnoreCase, rfIgnoreCaseAscii}).distExact.active
+
+  test "under its ASCII option a type is a class of ASCII members":
+    # Oniguruma parses ``\d`` and ``\s`` under their option, and a class
+    # holding them or a POSIX bracket, as a class of one-byte members
+    # (``add_ctype_to_cc`` with ``ASCII_LIMIT``): a byte map, one byte wide.
+    # ``\w`` stays one to four bytes, and so does a type the options leave
+    # alone.  A property is not ported and drops the search.  libonig 6.9.10's
+    # answers.
+    check (
+      re("\\dxy", {rfAsciiDigit}).distExact.dmin,
+      re("\\dxy", {rfAsciiDigit}).distExact.dmax,
+    ) == (1, 1)
+    check re("\\dxy").distExact.dmax == 4
+    check re("\\dxy", {rfAsciiSpace}).distExact.dmax == 4
+    check re("\\wxy", {rfAsciiWord}).distExact.dmax == 4
+    check re("[\\d[:alpha:]]xy", {rfAsciiPosix}).distExact.dmax == 1
+    check re("[^\\d]xy", {rfAsciiPosix}).distExact.dmax == 4
+    check not re("\\p{L}xy", {rfAsciiPosix}).distExact.active
+    check re("\\s[a-zA-Z]{0,12}ing\\s", {rfAsciiPosix, rfIgnoreCaseAscii}).distExact.active
+    check search("\xE3\x80\x80\xF0aq\xE3\x80\x80\tn", re("\\d?q\\b", {rfAsciiPosix})).matchSpan ==
+      5 .. 6
+    check search("\xF0\xC3\ting\x80", re("[\\s]?ing.", {rfAsciiPosix})).matchSpan ==
+      2 .. 7
+    check search(
+      "x\xF0\xFFaqing9aqyg", re("[\\s]{0,2}[a-z]?ing\\d", {rfAsciiDigit, rfAsciiSpace})
+    ).matchSpan == 4 .. 9
+    check search("g\xF0x\xF0xyingingy", re("\\s?ing[a-z]", {rfAsciiWord})).matchSpan ==
+      9 .. 13
+
+  test "the optimizer narrows a class atom under the ASCII options as the matcher does":
+    # [asciiOptClass] copies the matcher's narrowing (it cannot import
+    # unicode_utils).  A map of ASCII members must hold the bytes
+    # [matchCcAtom] accepts and nothing past ASCII; a wide answer must have a
+    # member past ASCII.  Under every subset of the four options.
+    const opts = [rfAsciiPosix, rfAsciiWord, rfAsciiDigit, rfAsciiSpace]
+    var atoms: seq[CcAtom]
+    for ct in [
+      ctWord, ctNotWord, ctDigit, ctNotDigit, ctSpace, ctNotSpace, ctHexDigit,
+      ctNotHexDigit,
+    ]:
+      atoms.add CcAtom(kind: ccCharType, charType: ct)
+    for pc in PosixClassName:
+      atoms.add CcAtom(kind: ccPosix, posixClass: pc)
+      atoms.add CcAtom(kind: ccNegPosix, posixClass: pc)
+    var wideCps: seq[int32]
+    for cp in 0x80'i32 .. 0x3100'i32:
+      wideCps.add cp
+    for cp in [0xFF10'i32, 0xFF21, 0xFF41, 0x1D7CE, 0x10400, 0x20000]:
+      wideCps.add cp
+    for mask in 0 ..< 16:
+      var flags: RegexFlags
+      for i, o in opts:
+        if (mask shr i and 1) == 1:
+          flags.incl o
+      if flags == {}:
+        continue
+      for atom in atoms:
+        let node = Node(kind: nkCharClass, atoms: @[atom])
+        var bytes: set[uint8]
+        let got = asciiOptClass(node, flags, bytes)
+        check got != aocUnknown
+        case got
+        of aocAscii:
+          for b in 0'u8 .. 0x7F'u8:
+            if matchCcAtom(Rune(int32(b)), atom, flags) != (b in bytes):
+              checkpoint $atom.kind & " " & $flags & " byte " & $b
+              fail()
+              break
+          for cp in wideCps:
+            if matchCcAtom(Rune(cp), atom, flags):
+              checkpoint $atom.kind & " " & $flags & " cp " & $cp
+              fail()
+              break
+        of aocWide:
+          var any = false
+          for cp in wideCps:
+            if matchCcAtom(Rune(cp), atom, flags):
+              any = true
+              break
+          if not any:
+            checkpoint $atom.kind & " " & $flags & " has no wide member"
+            fail()
+        of aocUnknown:
+          discard
 
   test "a repeat that may be skipped is measured as an alternation branch":
     # The walk gives up on ``(?i:st)`` without measuring it; read as 0..0,
