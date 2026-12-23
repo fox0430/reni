@@ -7523,7 +7523,7 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
   ## ``runMachine``, +0.46% of the grammars' instructions.
   ##
   ## ``foldRegion``: the region starts from ``regex.regionFold`` rather than
-  ## the required byte, which is not ``valid`` then.  A form of its own, so
+  ## the required byte, whose own region it replaces.  A form of its own, so
   ## that the byte's is the code it was: tested in the loop, the string
   ## cost every bench item 0.55-1.1% more instructions, gcc's register use in
   ## ``searchImplInto`` moved (``useRegion`` alone, a branch to -1, a call
@@ -7570,7 +7570,7 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
     if regex.lineEnd.valid:
       startPos = max(startPos, lineFloorOf(subject, regex.lineEnd))
   # Bound the loop by the next required byte, or under ``foldRegion`` the
-  # next caseless string; off when anchors or literal scan bound it.
+  # next occurrence of its string; off when anchors or literal scan bound it.
   let useRegion =
     when foldRegion:
       regex.regionFold.kind != rlNone and fc.kind != fcAnchorStart and
@@ -8267,9 +8267,10 @@ proc searchImplInto*(
   ## would put a returning call at the top of this proc, which costs the
   ## benchmark +0.45% of its instructions.  So does a pattern with
   ## ``altScan`` go to ``fold_scan``'s ``searchFoldInto``: searched here, a
-  ## ``regionFold`` pattern has no region, and a lead string or a
-  ## ``distExact`` is taken where Oniguruma takes another start on malformed
-  ## input.
+  ## ``regionFold`` pattern has no region (or only its ``requiredByte``'s,
+  ## where that is ``valid``: ``\w+nn``, as [nextCandidateImplInto] and
+  ## ``rfCrlf`` search it), and a lead string or a ``distExact`` is taken
+  ## where Oniguruma takes another start on malformed input.
   searchImplBody(false)
 
 proc nextCandidateImplInto*(

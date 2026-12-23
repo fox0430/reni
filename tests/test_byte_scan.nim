@@ -1621,6 +1621,107 @@ suite "a region from a fold string":
             check ctxFrom(fastCtx, s, fast, start) == ctxFrom(slowCtx, s, slow, start)
           check spansOf(fastCtx, s, fast) == spansOf(slowCtx, s, slow)
 
+suite "a region from a string whose first byte may come before it":
+  # The region starts from the string rather than the byte where what comes
+  # before it may take that byte (``n`` of ``\\w+nn``).
+  proc needle(pattern: string, flags: RegexFlags = {}): string =
+    let r = re(pattern, flags)
+    if r.regionFold.kind == rlFoldString:
+      check r.requiredByte.valid and r.requiredByte.regionOk
+      check r.regionChain == nil
+      check r.regionFold.mask == ""
+      check uint8(r.regionFold.str[0]) == r.requiredByte.byte
+      r.regionFold.str
+    else:
+      "<none>"
+
+  test "the string is taken only where the byte may come before it":
+    check needle("\\b\\w+nn\\b") == "nn"
+    check needle("[a-zA-Z]+ing") == "ing"
+    check needle("(\\w+)_id\\b") == "_id"
+    check needle("\\w+ing\\s+\\w+ed") == "ing"
+    check needle("\\w+nn", {rfLineMode}) == "nn"
+    check needle("\\s+todo") == "<none>"
+    check needle("\\w+n") == "<none>"
+    check needle("(?<n>\\w)+\\g<n>nn") == "<none>"
+    # What comes before takes every byte: the walk back would skip nothing.
+    check needle("\\w+[\\s\\S]{0,9}nn") == "<none>"
+    # Another string than the byte's: it may stand where the byte is rare.
+    check needle("\\w+[eE][rR][\\w$]*\\$=") == "<none>"
+    check needle("\\w+[nN][tT][\\s\\S]*:=") == "<none>"
+
+  test "a candidate scan still skips by the byte":
+    let ctx = newMatchContext()
+    for pattern in ["\\w+nn", "[a-z]+ing", "(\\w+)_id\\b"]:
+      let r = re(pattern)
+      check r.regionFold.kind == rlFoldString
+      check nextCandidateIntoCtx(ctx, "zzz zzz", r) == -1
+      check nextCandidateIntoCtx(ctx, "zzz zzz", r, 4) == -1
+    check nextCandidateIntoCtx(ctx, "zzz ann", re("\\w+nn")) == 4
+    check re("(?<=a)\\w+nn").leadPrev != nil
+    # A caseless string has no byte to skip by.
+    check nextCandidateIntoCtx(ctx, "zzz zzz", re("(?i)\\s+error")) == 0
+
+  test "agrees with every start tried":
+    # ``rfCrlf`` searches by the byte's region even here: line mode picks its
+    # form before ``altScan``.
+    const patterns = [
+      "\\b\\w+nn\\b", "[a-n]+nan", "(\\w+)nn!", "\\w+\\s+nn\\w*", "(?:a|nn|-)+nna",
+      "\\w{2,3}nn", "[^x]+nna", "\\w++\\s*nn", "(?<=a)\\w+nn",
+    ]
+    const atoms = [
+      "n", "nn", "a", "nan", "nna", " ", "\n", "-", "!", "x", "né", "é", "ab", "日",
+      "\xC1\xAE", "\xE2", "\xC3", "\xF0", "\x80", "\xFF", "\r\n", "\r",
+    ]
+    var r = initRand(20261222)
+    for pattern in patterns:
+      for flags in [RegexFlags({}), {rfLineMode}, {rfLineMode, rfCrlf}]:
+        let fast = re(pattern, flags)
+        check fast.regionFold.kind == rlFoldString
+        let slow = withoutFoldRegion(fast)
+        let fastCtx = newMatchContext()
+        let slowCtx = newMatchContext()
+        for round in 0 ..< 200:
+          var s = ""
+          for _ in 0 ..< r.rand(30):
+            s.add atoms[r.rand(atoms.high)]
+          for start in 0 .. s.len:
+            check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+            check ctxFrom(fastCtx, s, fast, start) == ctxFrom(slowCtx, s, slow, start)
+            let want = firstFrom(s, slow, start)
+            if want[0]:
+              let cand = nextCandidateIntoCtx(fastCtx, s, fast, start)
+              check cand >= 0 and cand <= want[1].a
+          check spansOf(fastCtx, s, fast) == spansOf(slowCtx, s, slow)
+
+  test "agrees past the region's stand-down and the distance scan's hand-over":
+    # Hits close together: the region stands down after 32, and
+    # ``\\w{2,3}nn``'s distance scan then hands over after 16 rounds more.
+    const patterns = ["\\w+nn!", "\\w{2,3}nn!", "\\w{2,3}nn", "[^x]+nna"]
+    const dense = ["nn", "ann", "n", "nn ", "-nn", "énn", "nn-", "nn\r\n"]
+    const tails =
+      ["\xE2nn!", "\xC3ann!", "aa\xF0nn!nna", "日nn!", "ann!nna", "\x80abnn!"]
+    var r = initRand(20261223)
+    for pattern in patterns:
+      for flags in [RegexFlags({}), {rfLineMode}, {rfLineMode, rfCrlf}]:
+        let fast = re(pattern, flags)
+        check fast.regionFold.kind == rlFoldString
+        if pattern.startsWith("\\w{2,3}") and flags == {}:
+          check fast.distExact.active and fast.distExact.handoff
+        let slow = withoutFoldRegion(fast)
+        let fastCtx = newMatchContext()
+        let slowCtx = newMatchContext()
+        for round in 0 ..< 60:
+          var s = ""
+          for _ in 0 ..< 200 + r.rand(200):
+            s.add dense[r.rand(dense.high)]
+          for _ in 0 .. r.rand(3):
+            s.add tails[r.rand(tails.high)]
+          for start in [0, 1, 7, s.len div 2]:
+            check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+            check ctxFrom(fastCtx, s, fast, start) == ctxFrom(slowCtx, s, slow, start)
+          check spansOf(fastCtx, s, fast) == spansOf(slowCtx, s, slow)
+
 suite "a region past leading repeats":
   # Without a required byte or a fold string, the scan walks back from where
   # what the leading repeats are followed by may begin ([Regex.regionScan]),
