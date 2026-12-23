@@ -1,4 +1,4 @@
-## The search of a pattern whose region starts from a caseless string
+## The search of a pattern whose region starts from a string, mostly caseless
 ## (``Regex.regionFold``): ``engine``'s ``searchImplInto`` with the region's
 ## occurrences looked for by [findRegionFold] rather than ``memchr``.
 ##

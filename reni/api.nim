@@ -135,8 +135,11 @@ proc nextCandidateIntoCtx*(
   ## caseless or distance scans, and for one that every match begins with
   ## ``\G``, the answer is ``start`` itself: those skips are not read here,
   ## and ``\G`` holds only at the start a search is asked from, so no answer
-  ## for one start would hold for the next.  Under ``rfLineMode`` step past a
-  ## refused ``q`` one byte when no well-formed character begins there, not
+  ## for one start would hold for the next.  A pattern searched by a
+  ## case-sensitive string after an unbounded run (``\w+nn``) is not one of
+  ## those: it is skipped here by that string's first byte.  After a bounded
+  ## one (``\w{2,3}nn``) the distance scan has it.  Under
+  ## ``rfLineMode`` step past a refused ``q`` one byte when no well-formed character begins there, not
   ## with ``nextRunePos``, which steps the length a malformed lead byte
   ## declares and passes the starts inside, a line's end among them; or drive
   ## the walk with ``MatchScanner``.  ``sameSubject`` is the promise
@@ -145,7 +148,8 @@ proc nextCandidateIntoCtx*(
     forgetLine(ctx)
   if start < 0 or start > subject.len:
     raise newException(ValueError, "start index out of range: " & $start)
-  if rfLineMode in regex.flags or regex.altScan or akSearchBegin in regex.leadAnchors:
+  if rfLineMode in regex.flags or not regex.candidateScan or
+      akSearchBegin in regex.leadAnchors:
     # Answered without a search, so drop the region memo as one would
     # ([forgetRegion]), and count it as a candidate scan so the context
     # still hands back what an earlier search grew.

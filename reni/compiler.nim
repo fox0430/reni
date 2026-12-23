@@ -5015,17 +5015,52 @@ proc foldRegion(
   ## from and the search looks for a caseless string anyway (``lit``), and it
   ## is as rare against the scan's rate ([startRate] of ``fc``, ``scan`` and
   ## ``lead``) as [requiredLiteral] asks of that one.  ``rlNone`` otherwise.
-  if rb.valid or lit.kind != rlFoldString or hasSubexpCall(ast):
+  ##
+  ## Also the case-sensitive string (``nn`` of ``\w+nn\b``) where there is a
+  ## required byte but the match may consume it before (``rb.prefix`` holds
+  ## it): the region then stops at every ``n``, and no chain
+  ## ([regionChainOf]) rules any out, so every word with one was tried.
+  let exact = rb.valid and rb.regionOk and rb.byte in rb.prefix and lit.kind == rlString
+  if not exact and (rb.valid or lit.kind != rlFoldString) or hasSubexpCall(ast):
     return
   var f = FoldRegion(w: ReqWalk(set: ReqSet(weight: -1)))
-  if f.foldRegionWalk(ast, flags) != rsFound or f.needle.len < 2:
+  if f.foldRegionWalk(ast, flags) != rsFound:
+    return
+  if exact:
+    # Only a string that begins with the byte, so that it stands no more often
+    # than the byte does: ``er`` of ``\w+[eE][rR][\w$]*\$=`` would take the
+    # place of a rare ``$``.  Up to the first letter of either case, for a
+    # string compared byte for byte.
+    var n = 0
+    while n < f.needle.len and f.mask[n] == '\0':
+      inc n
+    if n == 0 or uint8(f.needle[0]) != rb.byte:
+      return
+    f.needle.setLen n
+    f.mask.setLen n
+  if f.needle.len < 2:
     return
   if foldRate(f.needle, f.mask) * FoldGain >= startRate(fc, scan, lead):
     return
   prefix = f.prefix
+  if exact:
+    # ``dist_scan`` still walks back from the byte over the same set.
+    prefix = prefix + rb.prefix
+    if AllAsciiBytes <= prefix:
+      # ``[\s\S]{0,100}Result``: the walk back stops nowhere and skips nothing.
+      # Not by [weightShare]: ``[\w\s]`` weighs more than ``[ -~]``, and
+      # ``\w+\s+the`` reads prose and code 1.8-7 times faster from the string.
+      # A text of little else than the prefix's bytes is about 2.5 times
+      # slower for it.  A set a few bytes short of all is kept for the same
+      # reason: ``[^,]+nn!`` pays that where no ``,`` stands, but reads a text
+      # with one on every line 200 times faster.
+      return
   result.kind = rlFoldString
   result.str = f.needle
-  result.mask = f.mask
+  if not exact:
+    # Without a mask it is looked for as any other string ([findRegionFold]),
+    # over wider blocks.
+    result.mask = f.mask
   (result.at, result.at2) = foldRareBytes(f.needle, f.mask)
 
 proc lineLiteral(ast: Node, flags: RegexFlags): RequiredLiteral =
@@ -8494,8 +8529,8 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     ast, finalFlags, requiredByte, requiredLit, firstChar, prefix, leadLit, foldPrefix
   )
   if regionFold.kind == rlFoldString:
-    # No byte to start from: the region starts from the string, and has no
-    # chain.
+    # No byte to start from, or one the match may consume before the string:
+    # the region starts from the string, and has no chain.
     requiredByte.regionOk = true
     requiredByte.prefix = foldPrefix
   var skipPrefix: set[uint8]
@@ -8669,7 +8704,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # for it.
   # With a ``leadBehind`` too, which compares a literal's first byte alone and
   # may stand down.  Under ``rfFindLongest`` too: every match needs it.
-  if p.sawPosBehind and rfLineMode notin result.flags and not result.altScan and
+  if p.sawPosBehind and rfLineMode notin result.flags and result.candidateScan and
       akSearchBegin notin result.leadAnchors:
     result.setLeadPrev(leadPrevOf(result.ast, result.flags, result.firstCharInfo))
   # Same numbering; from ``result.flags`` for the same reason, since the

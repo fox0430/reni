@@ -320,7 +320,8 @@ proc searchDistInto*(
   ## to the engine's scan ([takeOver]), which keeps the prefilters this
   ## loop lacks: ``[ab]xyz$`` over a common ``xyz`` took 1.4x the engine's
   ## time.  Not the required-byte region: that scan's form reads only
-  ## ``regionFold``, which ``(?i)`` leaves unset for most such patterns.  So
+  ## ``regionFold``, which most such patterns leave unset (``\w{2,3}nn`` has
+  ## one, beside the byte's region over the same bytes).  So
   ## the loop reads the region itself, as the engine's scan does, and hands
   ## over only once it stands down: ``\w+[.,]!xyz`` over hits that follow a
   ## ``-`` tried every start in their windows without it.  Where hits are
@@ -401,8 +402,8 @@ proc searchDistInto*(
   # The required-byte region ([RequiredByteInfo.regionOk]), as the engine's
   # scan bounds its starts by it: a start before the walk back from the next
   # occurrence of the byte holds no match.  The hand-over's scan form reads
-  # only ``regionFold``, so the loop keeps the search while the region is
-  # on, and hands it over only once it stands down.
+  # only ``regionFold``, mostly unset here, so the loop keeps the search while
+  # the region is on, and hands it over only once it stands down.
   var useRegion = rbValid and regex.requiredByte.regionOk
   let rbByte = regex.requiredByte.byte
   var regionEnd = -1

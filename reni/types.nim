@@ -1268,8 +1268,11 @@ type
       ## Off where the compiler cannot state ``prefix``, and where ``re``
       ## gates it: the walk read a leaf under a fold flag, the scan reads a
       ## prefix (``leadScan`` has runs), and that prefix is rarer than
-      ## ``byte``.  Without ``valid``, by an occurrence of
-      ## ``Regex.regionFold`` instead, or under its ``rlSet`` by a hit of
+      ## ``byte``.  Where ``Regex.regionFold`` is set, by an occurrence of
+      ## that instead (with ``valid`` too, where the match may consume
+      ## ``byte`` before it: ``prefix`` is then the bytes consumable before
+      ## either, since ``dist_scan`` and a candidate scan still start from
+      ## ``byte``), or under its ``rlSet`` by a hit of
       ## ``Regex.regionScan``, ``prefix`` then the bytes consumable before
       ## that hit: the leading repeats', or those before the required set's
       ## leaf.
@@ -1589,10 +1592,15 @@ type
       ## rather than a byte: ``requiredByte`` is not ``valid``, its
       ## ``regionOk`` holds and its ``prefix`` is what every match consumes
       ## before the string, which every match holds after its start ([re]).
-      ## The scan looks for it as for ``requiredLit``'s ([findFoldNeedle]) and
-      ## walks back from where it begins.  ``rlSet`` where it starts from
-      ## ``regionScan``: a marker, its ``set`` empty, so never read it as a
-      ## required set.  ``rlNone`` otherwise.
+      ## Or from a case-sensitive one (``mask`` empty) that begins with
+      ## ``requiredByte``, then ``valid``, where the match may consume that
+      ## byte before it (``\w+nn``).  ``requiredByte``'s own region then holds
+      ## too, over the same ``prefix``, for the searches that do not read this
+      ## field (a candidate scan, ``rfCrlf``, ``dist_scan``).
+      ## The scan looks for it as for ``requiredLit``'s ([findFoldNeedle], or
+      ## [findNeedle] without a ``mask``) and walks back from where it begins.
+      ## ``rlSet`` where it starts from ``regionScan``: a marker, its ``set``
+      ## empty, so never read it as a required set.  ``rlNone`` otherwise.
     regionScan: PrefixScan
       ## Under ``regionFold.kind == rlSet``: the prefix scan of what the
       ## pattern's leading repeats are followed by, or of the first leaf a
@@ -2143,11 +2151,22 @@ proc active*(d: DistExact): bool {.inline.} =
   ## Whether the search runs ``dist_scan``'s loop for ``d``.
   d.isMap or d.bytes.len > 0
 
+proc candidateScan*(r: Regex): bool {.inline.} =
+  ## **Internal API.** Whether the scan's first form, the one a candidate scan
+  ## has (``nextCandidateIntoCtx``), may skip for ``r``: not under
+  ## ``altScan``, but for a ``regionFold`` beside a valid ``requiredByte``,
+  ## which that form starts its region from.
+  not r.altScan or (
+    r.regionFold.kind == rlFoldString and r.requiredByte.valid and
+    r.leadLit.kind != rlString and not r.distExact.active
+  )
+
 proc findRegionFold*(
     data: ptr UncheckedArray[char], start, size: int, r: Regex
 ): int {.noinline, raises: [].} =
   ## Where ``r.regionFold`` first begins in ``data[start ..< size]``, or -1
-  ## ([findFoldNeedle]); under ``r.regionScan`` where it first holds
+  ## ([findFoldNeedle], or [findNeedle] where it has no ``mask``); under
+  ## ``r.regionScan`` where it first holds
   ## ([findPrefix], or [findFirstSet] for one position),
   ## ``r.regionFold`` then an empty ``rlSet`` marker.  Out of line, for the
   ## scan's region step: the call
@@ -2166,6 +2185,8 @@ proc findRegionFold*(
   let lit = r.regionFold.addr
   if start + lit.str.len > size:
     return -1
+  if lit.mask.len == 0:
+    return findNeedle(data, start, size, lit.str, lit.at, lit.at2)
   findFoldNeedle(data, start, size, lit.str, lit.mask, lit.at, lit.at2)
 
 proc literalScan*(r: Regex): bool {.inline.} =
