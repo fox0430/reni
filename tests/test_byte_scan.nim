@@ -2018,7 +2018,6 @@ suite "a leading string over the pair scan":
     check re("ab{2}c").leadLit.str == "abbc"
     check re("ab(?i:c)").leadLit.str == "ab"
     check re("日本").leadLit.str == "日本"
-    check re("(?<n>ab)c|abd").leadLit.kind == rlNone # an alternation
     check re("a").leadLit.kind == rlNone # one byte
     check re("ab?c").leadLit.kind == rlNone
     check re("(?i)ab").leadLit.kind == rlNone
@@ -2027,12 +2026,202 @@ suite "a leading string over the pair scan":
     check re("ab", {rfLineMode}).leadLit.str == "ab"
     check re("\\bnew[A-Z]\\w+\\(", {rfLineMode}).leadLit.str == "new"
 
+  test "what an alternation's branches share":
+    check re("(?<n>ab)c|abd").leadLit.str == "ab"
+    check re("fn is_(\\w+)|fn as_(\\w+)").leadLit.str == "fn "
+    check re("\\bab\\.c\\b|ab\\.d").leadLit.str == "ab."
+    check re("a(?:bc|bd)").leadLit.str == "ab"
+    check re("a(?:bc|bd)e").leadLit.str == "ab" # not past where they part
+    check re("ab(?:c|d)").leadLit.str == "ab"
+    check re("(?:abc|abd)+x").leadLit.str == "ab"
+    check re("(?:ab(?:cd|ce)|abc)").leadLit.str == "abc"
+    check re("ab|abc").leadLit.str == "ab" # a branch that ends first
+    check re("ab(?i:c)|abC").leadLit.str == "ab"
+    check re("日本|日曜").leadLit.str == "日\xE6" # cut inside a character
+    check re("abc|abd|xbc").leadLit.kind == rlNone
+    check re("abc|abd|").leadLit.kind == rlNone # an empty branch
+    check re("abc|(?i)abd").leadLit.kind == rlNone
+    check re("abc|a?bd").leadLit.kind == rlNone
+    check re("abc|(?:abd)?").leadLit.kind == rlNone
+    check re("abc|adc").leadLit.kind == rlNone # one byte
+    check re("(?i:abc|abd)").leadLit.kind == rlNone
+
+  test "line mode picks its lines by what the branches share":
+    # Longer than the byte [reqWalk] states for the alternation.
+    for flags in [{rfLineMode}, {rfLineMode, rfCrlf}]:
+      check re("self\\.\\w+\\(|self\\.\\w+ =", flags).lineLit.str == "self."
+      check re("th(?:en|ere|ese)", flags).lineLit.str == "the"
+      # A longer string further on stays.
+      check re("(?:abc|abd)\\w+longer", flags).lineLit.str == "longer"
+    check re("self\\.\\w+\\(|self\\.\\w+ =", {rfLineMode}).leadIsLine
+    # A byte likely rarer than the string stays, the string rarer replaces it.
+    check re("(?:int|inf)\\w*@", {rfLineMode}).lineLit.str == "@"
+    check re("(?:    if|    for).*@", {rfLineMode}).lineLit.str == "@"
+    check re("(?:gets|geta)\\w*=", {rfLineMode}).lineLit.str == "get"
+    # However long the word.
+    check re("(?:return|returned)\\w*@", {rfLineMode}).lineLit.str == "@"
+    # Nor over a string past ASCII, unless the shared one holds it.
+    check re("(?:return|returned)\\w*é", {rfLineMode}).lineLit.str == "é"
+    check re("(?:return|returned)\\w*→", {rfLineMode}).lineLit.str == "→"
+    check re("(?:日本|日曜)", {rfLineMode}).lineLit.str == "日\xE6"
+
+  test "line mode asks a line for the byte the shared string replaced":
+    let r = re("(?:the|thy).*\\)", {rfLineMode})
+    check r.lineLit.str == "th"
+    check r.lineByte == int16(')')
+    check re("(?:gets|geta)\\w*=", {rfLineMode}).lineByte == int16('=')
+    # In the string already, or nothing replaced.
+    check re("self\\.a|self\\.b", {rfLineMode}).lineByte < 0
+    check re("(?:int|inf)\\w*@", {rfLineMode}).lineByte < 0
+    check re("(?:the|thy).*\\)").lineByte < 0
+    for (s, a, b) in [
+      ("the\nx)\nthe )\n", 7, 12),
+      ("the\n) the\nthy)", 10, 14), # before the string is no help
+      (")\nthe\nthe )", 6, 11),
+      ("the )", 0, 5),
+      ("\x80the\n\xFFthe )", 6, 11),
+    ]:
+      let m = search(s, r)
+      check m.found
+      check m.boundaries[0] == Span(a: a, b: b)
+    for s in ["", "the", "the\n)", ")the\n)the", "the\n\n)"]:
+      check not search(s, r).found
+
+  test "a longer required string keeps its place over the shared one":
+    # Its rarest byte alone let through a line without it, whose attempts
+    # raised ``RegexLimitError``.
+    for (pattern, lit) in [
+      ("(?:gets|geta).*\\)\\)", "))"),
+      ("(?:self\\.a|self\\.b).*\\)\\)", "))"),
+      ("(?:gets|geta).*\\(\\)", "()"),
+    ]:
+      let r = re(pattern, {rfLineMode})
+      check r.lineLit.str == lit
+      check r.lineByte < 0
+    let head = repeat("gets ", 20_000) & ")\n"
+    let m = search(head & "gets))\n", re("(?:gets|geta).*\\)\\)", {rfLineMode}))
+    check m.found
+    check m.boundaries[0] == Span(a: head.len, b: head.len + 6)
+
+  test "a stretch between malformed bytes needs the replaced byte too":
+    let r = re("(?:the|thy).*\\)", {rfLineMode})
+    check r.lineByte == int16(')')
+    let the = repeat("the ", 20_000)
+    for head in ["\xFF" & the & "\xFF ", "\xFFthe)\xFF" & the & "\xFF"]:
+      # From ``start`` on, past the match the second head holds.
+      let start = if head[4] == ')': 6 else: 0
+      let m = search(head & "the)\n", r, start)
+      check m.found
+      check m.boundaries[0] == Span(a: head.len, b: head.len + 4)
+      check not search(head & ")\n", r, start).found
+      check not search(head & ")\xFFthe\n", r, start).found
+
+  test "the replaced byte's lines and stretches agree with it alone":
+    var r = initRand(20261223)
+    for flags in [{rfLineMode}, {rfLineMode, rfCrlf}, {rfLineMode, rfFindLongest}]:
+      for pattern in [
+        "(?:the|thy).*\\)", "(?:the|thy)[^)]*\\)", "(?:the|thy).*\\)$",
+        "^(?:the|thy).*\\)",
+      ]:
+        let fast = re(pattern, flags)
+        check fast.lineByte == int16(')')
+        var slow = fast
+        slow.lineLit = RequiredLiteral(kind: rlString, str: ")")
+        slow.lineByte = -1
+        slow.leadIsLine = false
+        for round in 0 ..< 400:
+          var s = ""
+          for _ in 0 ..< r.rand(14):
+            s.add sample(
+              r,
+              ["the", "thy", "th", ")", " ", "\n", "\r\n", "é", "\xFF", "\x80", "\xE3"],
+            )
+          for start in 0 .. s.len:
+            check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+
+  test "what the branches share keeps the required byte's region":
+    for (pattern, lead) in [
+      ("(?:\\bint|inf)\\w*\\$f", "in"),
+      ("(?:\\breturn|returned)\\w*\\$f", "return"),
+      ("(?:\\bset|sete)\\w*\\(", "set"),
+    ]:
+      let r = re(pattern)
+      check not r.literalScan
+      check r.altScan
+      check r.leadLit.str == lead
+      check r.requiredByte.regionOk
+    # Past the last required byte no start is tried: each of these ran an
+    # attempt to the end from every hit and raised ``RegexLimitError``.
+    check not search(";\n" & repeat("fn x\n", 3000), re("(?:\\bfn |fn mut )[^;]*;")).found
+    check not search("=" & repeat("let x ", 2000), re("(?:\\blet |let mut )[^=;]*=")).found
+    check not search(
+      "(" & repeat("set ", 20_000), re("(?:\\bset|sete)[\\w ]*\\(", {rfLineMode})
+    ).found
+    # ``\\Z`` turns the region off, which leaves the string.
+    let byEnd = re("(?:\\bint|inf)\\w*\\$\\Z")
+    check byEnd.semiEndAnchored
+    check byEnd.leadLit.str == "in"
+    check byEnd.altScan
+    # The hints weigh the first byte's rate, not the shared string's.
+    let byWord = re("(?:in|int)\\s+(?i:todo)")
+    check byWord.leadLit.str == "in"
+    check byWord.requiredLit.kind == rlFoldString
+    check byWord.requiredLit.str == "todo"
+
+  test "no region from a byte the shared string holds":
+    for pattern in ["(?:\\bint|inf)\\w*n", "(?:\\bset|sete)\\w*t", "(?:\\bab|abb)\\w*b"]:
+      let r = re(pattern)
+      check r.altScan and not r.literalScan
+      check r.leadLit.kind == rlString
+      check r.requiredByte.valid
+      check char(r.requiredByte.byte) in r.leadLit.str
+      check not r.requiredByte.regionOk
+      check r.regionChain == nil
+    check re("(?:\\bfn |fn mut )[^;]*;").requiredByte.regionOk
+    let m = search("xint in int inf in", re("(?:\\bint|inf)\\w*n"))
+    check not m.found
+    let n = search("xint int inf inten", re("(?:\\bint|inf)\\w*n"))
+    check n.found
+    check n.boundaries[0] == Span(a: 13, b: 18)
+
+  test "a string's rate counts characters, not bytes":
+    check pickRate("──") == pickRate("─")
+    check pickRate("日\xE6") == pickRate("日")
+    check pickRate("日本") == pickRate("日") / 4
+    check pickRate("日本日") == pickRate("日") / 16
+    check pickRate("  ") == pickRate(" ")
+    check pickRate("é\xC3") == pickRate("é")
+
+  test "a candidate scan looks for the string where it walks characters":
+    let ctx = newMatchContext()
+    let r = re("\\bfn is\\b|fn as")
+    check r.altScan
+    check not r.literalScan
+    check r.candidateScan
+    check nextCandidateIntoCtx(ctx, "zzf fn as", r) == 4
+    check nextCandidateIntoCtx(ctx, "zzf fn as", r, 5) == -1
+    check nextCandidateIntoCtx(ctx, "zzf zzz", r) == -1
+    # Beside a string further on too, the region then the required byte's.
+    for (pattern, lead, further) in [
+      ("(?:\\bin|int)\\w*nn", "in", "nn"), ("(?:\\bab|abb)\\w*xx", "ab", "xx")
+    ]:
+      let both = re(pattern)
+      check both.leadLit.str == lead
+      check both.regionFold.kind == rlFoldString
+      check both.regionFold.str == further
+      check both.requiredByte.valid
+      check both.candidateScan
+
   test "agree with the first-byte scan":
     var r = initRand(20261203)
     const patterns = [
       "ab", "aab", "ab\\b", "(ab)+x?", "a(?=b)bc", "ab{1,3}c", "\\bab", "ba\\w*", "éa",
-      "ab$", "ab\\K\\w",
+      "ab$", "ab\\K\\w", "abc|aba", "ab\\b|abb+", "a(?:b |bc)", "(ab)x|(ab)c",
+      "(?:abc|ab)+x", "ab(?=c)|ab\\b", "éa|éb", "(?<=c)ab|abx", "\\babc|abx",
+      "(?<=x)abc|ab\\b", "(?:\\bab|abb)\\w*x", "(?:\\bab|abb)[^x]*x",
+      "(?:\\bab|abb)[ab ]*x", "(?:\\bab|abb)\\w*xx", "(?:\\bab|abb)[^c]*xx",
     ]
+    let ctx = newMatchContext()
     for pattern in patterns:
       let fast = re(pattern)
       check fast.leadLit.kind == rlString
@@ -2043,7 +2232,11 @@ suite "a leading string over the pair scan":
         while s.len < size:
           s.add sample(r, ["a", "b", "c", "x", " ", "é", "\x80", "aab", "abbc"])
         for start in 0 .. s.len:
-          check firstFrom(s, fast, start) == firstFrom(s, slow, start)
+          let want = firstFrom(s, slow, start)
+          check firstFrom(s, fast, start) == want
+          if want[0]:
+            let cand = nextCandidateIntoCtx(ctx, s, fast, start)
+            check cand >= 0 and cand <= want[1].a
 
   test "agree with the first-byte scan in line mode":
     # Under ``leadIsLine`` the scan starts at the line's candidate without
@@ -2052,8 +2245,11 @@ suite "a leading string over the pair scan":
     # under the flags that cut the line's view (``rfCrlf``) or read around
     # it, and over lines long enough for [findPair]'s blocks.
     var r = initRand(20261204)
-    const patterns =
-      ["ab", "aab", "ab\\b", "(ab)+x?", "ab{1,3}c", "\\bab", "ab$", "ab\\K\\w", "éa"]
+    const patterns = [
+      "ab", "aab", "ab\\b", "(ab)+x?", "ab{1,3}c", "\\bab", "ab$", "ab\\K\\w", "éa",
+      "abc|aba", "ab$|abx", "(ab)x|(ab)c", "a(?:b |bc)", "(?:ab|abb).*x",
+      "(?:\\bab|abb)[^x]*x",
+    ]
     const flagSets = [
       {rfLineMode},
       {rfLineMode, rfCrlf},
@@ -2064,10 +2260,17 @@ suite "a leading string over the pair scan":
     for flags in flagSets:
       for pattern in patterns:
         let fast = re(pattern, flags)
-        check fast.leadLit.kind == rlString
+        # Under ``rfCrlf`` only where ``literalScan`` holds.
+        check fast.leadLit.kind == rlString or rfCrlf in flags and not fast.literalScan
         var unhinted = fast
         unhinted.leadIsLine = false
-        let slow = withoutLead(fast)
+        # Nor may the reference pick its lines by the string, or by a run,
+        # which counts on ``lineLit`` near the end.
+        var slow = withoutLead(fast)
+        slow.lineLit = RequiredLiteral()
+        slow.lineRun = nil
+        slow.prefixLines = false
+        slow.leadIsLine = false
         for round in 0 ..< 120:
           var s = ""
           # One round in four is a single line long enough for the block

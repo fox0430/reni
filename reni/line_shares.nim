@@ -113,6 +113,10 @@ func leadShare(
   ## two bytes or more other than a run of one blank (an indentation); a
   ## string's rate lies far below any of its bytes': ``end`` in 0.65% of
   ## lines, ``d`` in 12%.
+  ##
+  ## Where a string that alternatives share took the place of ``lineLit``,
+  ## that is the literal from before, and the share an upper bound:
+  ## ``lineCandidate`` finds only the lines that hold the string as well.
   if hasLineRun or prefixLines:
     return -1
   case lineLit.kind
@@ -141,6 +145,13 @@ func leadShare(
   of fcNone, fcAnchorStart, fcLineStart:
     1.0
 
+func lineShare*(b: uint8): float =
+  ## The share of lines that hold ``b``; a line's own end is in every one.
+  if b in {uint8('\n'), uint8('\r')}:
+    1.0
+  else:
+    shareOf({b}, LineHasShare)
+
 func lineTailLed*(
     lineTail: set[uint8],
     lineLit: RequiredLiteral,
@@ -159,6 +170,11 @@ func lineTailLed*(
   ## costs the lead's share × [LeadLineCost] and its scan; tail-led the tail
   ## scan and the share ending in ``lineTail`` × [TailLineCost].  A line
   ## that matches costs the same either way and is left out.
+  ##
+  ## A string that took the place of ``lineLit`` is not weighed.  Its rate is
+  ## a guess: led by ``self.``, ``(?:self\.a|self\.b).*\)$`` took 20 times as
+  ## long over lines that all hold it and do not end in ``)``.  Where the
+  ## string is rare the tail-led walk skips by it too.
   if lineTail == {} or width == 0:
     return false
   let lead = leadShare(lineLit, requiredByte, firstChar, prefixLines, hasLineRun)

@@ -646,11 +646,27 @@ proc runCandidate(s: string, regex: Regex, p: int): int =
       lit = findRequired(s, regex.lineLit, regex.lineScan, nl + 1)
   -1
 
+proc leadByteCandidate(s: string, regex: Regex, p: int): int =
+  ## [lineCandidate] under ``lineByte``: the first ``lineLit``, the string
+  ## every match begins with, at or after ``p`` that the byte follows in its
+  ## line.  Walked as [prefixCandidate]: ``(?:the|thy).*\)`` over prose tried
+  ## every line with a ``th`` up to the next ``)``.
+  result = findRequired(s, regex.lineLit, regex.lineScan, p)
+  while result >= 0:
+    let q = indexOfByte(s, result, uint8(regex.lineByte))
+    if q < 0:
+      return -1
+    let nl = lastNewlineIn(s, result, q)
+    if nl < 0:
+      return
+    result = findRequired(s, regex.lineLit, regex.lineScan, nl + 1)
+
 proc lineCandidate(s: string, regex: Regex, p: int): int =
   ## Line mode: the first offset at or after ``p`` where what every match
   ## holds occurs, or -1 when it does not: ``Regex.lineRun`` or
   ## ``Regex.prefixScan``, where the compiler set it or ``Regex.prefixLines``
-  ## ([lineRun], [prefixPicksLines]), and ``Regex.lineLit`` in one line;
+  ## ([lineRun], [prefixPicksLines]), and ``Regex.lineLit`` in one line, or
+  ## ``Regex.lineLit`` and ``Regex.lineByte``;
   ## without either ``Regex.lineLit``, else the required byte, else the first
   ## byte.  The line around it is the first that can match: everything the
   ## matcher reads lies in its line, so a line without it has no match.  ``p``
@@ -660,6 +676,8 @@ proc lineCandidate(s: string, regex: Regex, p: int): int =
   if regex.prefixLines:
     return prefixCandidate(s, regex, p)
   if regex.lineLit.kind != rlNone:
+    if regex.lineByte >= 0:
+      return leadByteCandidate(s, regex, p)
     return findRequired(s, regex.lineLit, regex.lineScan, p)
   if regex.requiredByte.valid:
     return indexOfByte(s, p, regex.requiredByte.byte)
@@ -715,8 +733,9 @@ proc scanLine(
     fold: static bool,
 ) =
   ## ``engine``'s scan over one line's view, from ``start``; under ``fold``
-  ## its region starts from ``regex.regionFold``.  A match comes back in the
-  ## view's offsets.  The caller sets ``ctx.leadAt``.
+  ## its region starts from ``regex.regionFold``, or with none from the required
+  ## byte, beside a string ``leadLit`` that does not hold it.  A match comes
+  ## back in the view's offsets.  The caller sets ``ctx.leadAt``.
   searchScan(fold)
 
 proc scanLineBackward(
@@ -801,11 +820,16 @@ proc stretchCandidate(s: string, regex: Regex, p, last: int): int =
   ## occurrence again.  Of a string only its least likely byte is looked for.
   ## Neither ``lineRun`` nor ``prefixLines`` is read here: the run or the
   ## prefix may be rarer, but a line of stretches holds malformed bytes and is
-  ## seldom met.
+  ## seldom met.  Under ``lineByte`` the result is that byte's place past the
+  ## first ``lineLit``: a stretch that ends before it lacks one of the two, in
+  ## that order.
   let view = Subject(data: cast[ptr UncheckedArray[char]](unsafeAddr s[0]), size: last)
   case regex.lineLit.kind
   of rlString:
-    return indexOfByte(view, p, uint8(regex.lineLit.str[regex.lineLit.at]))
+    let q = indexOfByte(view, p, uint8(regex.lineLit.str[regex.lineLit.at]))
+    if q >= 0 and regex.lineByte >= 0:
+      return indexOfByte(view, q, uint8(regex.lineByte))
+    return q
   of rlSet:
     return
       if p >= last:
@@ -869,8 +893,9 @@ proc scanStretches(
   ## Under [lineStartOnly] only the line's first stretch can match, under a
   ## leading ``\G`` only the one that holds ``fromPos``; the walk goes no
   ## further.  A stretch that ends before the next place of what every match
-  ## holds -- ``candidate`` at first, [lineCandidate] from ``fromPos``, then
-  ## [stretchCandidate] -- has no match, for the reason a line without it has
+  ## holds -- ``candidate`` at first, [lineCandidate] from ``fromPos``, or
+  ## under ``lineByte`` that byte past it, then [stretchCandidate] -- has no
+  ## match, for the reason a line without it has
   ## none: a stretch is all its matcher sees.  The walk goes straight to the
   ## stretch of that place, and under [lastStretchOnly] to the line's last.
   defer:
@@ -883,8 +908,13 @@ proc scanStretches(
   var cand =
     if lastStretchOnly(regex):
       ce
+    elif regex.lineByte >= 0:
+      # ``candidate`` is the string's place, and the byte may lie stretches on.
+      stretchCandidate(subject, regex, min(candidate, ce), ce)
     else:
       min(candidate, ce)
+  if cand < 0:
+    return false
   # Inside the kept stretch there is nothing to look back for: a scan would
   # read back to its start once per match.
   if cand > a and (known < 0 or cand > known):
@@ -1024,7 +1054,8 @@ proc searchLinesIn(
   ## each is tried only where [lineCandidate] lands in it, so the lines tried,
   ## and the steps spent on them, are the ones the lead-led walk tries.  The
   ## lead found past a line is kept: the lines before its own have none, so
-  ## they are passed over unread, and the pass for it runs once over them.
+  ## the scan for an end goes on from the lead, and either pass runs once
+  ## over the subject.
   defer:
     releaseBorrowed(ctx)
   let findLongest = rfFindLongest in regex.flags
@@ -1084,20 +1115,16 @@ proc searchLinesIn(
     var headHigh, tailHigh = false
     when tailLed:
       # The next line that ends in ``lineTail``, the last one without a
-      # ``\n`` after it included.
-      var q = findLineTail(data, fromPos, subject.len, tailSet, regex.lineTailScan[])
+      # ``\n`` after it included.  From the lead on, where one is kept: the
+      # lines before it lack it, and a rare lead (``(?:proc is|proc as).*=$``)
+      # leaves few ends to read.
+      var q = findLineTail(
+        data, max(fromPos, leadNext), subject.len, tailSet, regex.lineTailScan[]
+      )
       if q < 0:
         if subject[^1].uint8 notin tailSet:
           break
         q = subject.len
-      if leadNext > q:
-        # The line lacks the lead: so do those up to ``leadNext``'s.
-        if q >= subject.len:
-          break
-        ls = q + 1
-        fromPos = ls
-        first = false
-        continue
       # Read back to the line's start, which the high-byte test needs from
       # ``headFrom`` on: the scan back covers ``[headFrom, q)``.
       let nl = lastNewlineIn(subject, fromPos, q, headHigh)

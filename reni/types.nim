@@ -1268,7 +1268,8 @@ type
       ## Off where the compiler cannot state ``prefix``, and where ``re``
       ## gates it: the walk read a leaf under a fold flag, the scan reads a
       ## prefix (``leadScan`` has runs), and that prefix is rarer than
-      ## ``byte``.  Where ``Regex.regionFold`` is set, by an occurrence of
+      ## ``byte``; or the scan walks characters by a ``Regex.leadLit`` that
+      ## holds ``byte``.  Where ``Regex.regionFold`` is set, by an occurrence of
       ## that instead (with ``valid`` too, where the match may consume
       ## ``byte`` before it: ``prefix`` is then the bytes consumable before
       ## either, since ``dist_scan`` and a candidate scan still start from
@@ -1668,6 +1669,11 @@ type
       ## The [FollowSet]s a ``Node.quantFollowByte`` of ``FollowSetBase``
       ## and up names, by that value less ``FollowSetBase``.  Empty where no
       ## repeat names one.  Last, for the reason ``repeatCopies`` gives.
+    lineByte: int16
+      ## Under ``rfLineMode``, where not negative: ``lineLit`` is the string
+      ## an alternation's branches share, which every match begins with, and
+      ## every match holds this byte past it, so a line needs both.  Last,
+      ## for the reason ``repeatCopies`` gives.
 
   FollowSet* = object
     ## The bytes a greedy repeat's continuation can begin with, where that is
@@ -1944,6 +1950,13 @@ proc setSoleScan*(r: var Regex, s: SoleScan) {.inline.} =
   ## **Internal API.** Fill in ``Regex.soleScan``, after the gates.
   r.soleScan = s
 
+proc dropByteRegion*(r: var Regex) {.inline.} =
+  ## **Internal API.** Turn the required byte's region off
+  ## ([RequiredByteInfo.regionOk]); the byte still rules out a subject.
+  r.requiredByte.regionOk = false
+  r.requiredByte.prefix = {}
+  r.regionChain = nil
+
 proc leadPrev*(r: Regex): lent LeadPrev {.inline.} =
   ## **Internal API.** See ``Regex.leadPrev``.
   r.leadPrev
@@ -2119,6 +2132,9 @@ proc leadLit*(r: Regex): lent RequiredLiteral {.inline.} =
   ## Borrowed, like [requiredByte].
   r.leadLit
 
+proc lineByte*(r: Regex): int16 {.inline.} =
+  r.lineByte
+
 proc leadIsLine*(r: Regex): bool {.inline.} =
   r.leadIsLine
 
@@ -2155,11 +2171,14 @@ proc active*(d: DistExact): bool {.inline.} =
 proc candidateScan*(r: Regex): bool {.inline.} =
   ## **Internal API.** Whether the scan's first form, the one a candidate scan
   ## has (``nextCandidateIntoCtx``), may skip for ``r``: not under
-  ## ``altScan``, but for a ``regionFold`` beside a valid ``requiredByte``,
-  ## which that form starts its region from.
+  ## ``altScan``, but for a ``leadLit``, which a candidate scan steps
+  ## characters for as the second form does, and for a ``regionFold`` beside
+  ## a valid ``requiredByte``, which the first starts its region from.
   not r.altScan or (
-    r.regionFold.kind == rlFoldString and r.requiredByte.valid and
-    r.leadLit.kind != rlString and not r.distExact.active
+    not r.distExact.active and (
+      r.regionFold.kind == rlNone or
+      r.regionFold.kind == rlFoldString and r.requiredByte.valid
+    )
   )
 
 proc findRegionFold*(
@@ -2469,6 +2488,7 @@ proc initRegex*(
     leadChain: LeadChain = nil,
     lineTailScan: ref ByteSetScan = nil,
     requiredRun: PrefixScan = nil,
+    lineByte: int16 = -1,
 ): Regex =
   ## Assemble a compiled ``Regex``.  Numbering the tree and resolving its name
   ## references happen here rather than in the caller: the matcher reaches a
@@ -2536,6 +2556,7 @@ proc initRegex*(
     leadChain: leadChain,
     lineTailScan: lineTailScan,
     requiredRun: requiredRun,
+    lineByte: lineByte,
   )
 
 func asciiFoldByte*(b: uint8): uint8 {.inline.} =
