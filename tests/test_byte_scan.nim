@@ -1624,12 +1624,19 @@ suite "a region from a fold string":
 suite "a region from a string whose first byte may come before it":
   # The region starts from the string rather than the byte where what comes
   # before it may take that byte (``n`` of ``\\w+nn``).
-  proc needle(pattern: string, flags: RegexFlags = {}): string =
+  proc withoutStrings(r: Regex): Regex =
+    ## Without the required string either: it is mostly the region's own, and
+    ## would refuse what a wrong one refuses.
+    result = withoutFoldRegion(r)
+    result.requiredLit = RequiredLiteral()
+    result.lineLit = RequiredLiteral()
+
+  proc needle(pattern: string, flags: RegexFlags = {}, caseless = false): string =
     let r = re(pattern, flags)
     if r.regionFold.kind == rlFoldString:
       check r.requiredByte.valid and r.requiredByte.regionOk
       check r.regionChain == nil
-      check r.regionFold.mask == ""
+      check (r.regionFold.mask != "") == caseless
       check uint8(r.regionFold.str[0]) == r.requiredByte.byte
       r.regionFold.str
     else:
@@ -1650,6 +1657,23 @@ suite "a region from a string whose first byte may come before it":
     check needle("\\w+[eE][rR][\\w$]*\\$=") == "<none>"
     check needle("\\w+[nN][tT][\\s\\S]*:=") == "<none>"
 
+  test "a caseless string is looked for whole":
+    for pattern in ["\\w+nn[eE]rr", "\\w+nn(?i:err)", "\\w+n[nN]err"]:
+      check needle(pattern, caseless = true) == "nnerr"
+    check re("\\w+nn[eE]rr").regionFold.mask == "\0\0\x20\0\0"
+    check needle("\\w+_[iI]d\\b", caseless = true) == "_id"
+    check needle("\\w+nn[eE]rr", {rfLineMode}, caseless = true) == "nnerr"
+    # No letter of either case in it: byte for byte.
+    check needle("(?i)\\w+__\\d") == "__"
+    check needle("\\w+nn\\d+(?i:todo)") == "nn"
+    check re("\\w+nn\\d+(?i:todo)").requiredLit.kind == rlFoldString
+    # Whole too where the search looks for an exact string further on.
+    for pattern in ["\\w+nn[eE]rr\\d+identifier", "\\w+n[nN]err\\d+identifier"]:
+      check needle(pattern, caseless = true) == "nnerr"
+      check re(pattern).requiredLit.kind == rlString
+    # It must begin with the required byte, not with a letter of either case.
+    check needle("\\w+[eE]rr") == "<none>"
+
   test "a candidate scan still skips by the byte":
     let ctx = newMatchContext()
     for pattern in ["\\w+nn", "[a-z]+ing", "(\\w+)_id\\b"]:
@@ -1658,27 +1682,42 @@ suite "a region from a string whose first byte may come before it":
       check nextCandidateIntoCtx(ctx, "zzz zzz", r) == -1
       check nextCandidateIntoCtx(ctx, "zzz zzz", r, 4) == -1
     check nextCandidateIntoCtx(ctx, "zzz ann", re("\\w+nn")) == 4
+    check nextCandidateIntoCtx(ctx, "zzz zzz", re("\\w+nn[eE]rr")) == -1
+    check nextCandidateIntoCtx(ctx, "zzz annErr", re("\\w+nn[eE]rr")) == 4
+    check nextCandidateIntoCtx(ctx, "zzz zzz", re("\\w+[eE]rr")) == -1
     check re("(?<=a)\\w+nn").leadPrev != nil
-    # A caseless string has no byte to skip by.
+    # A string with no byte held in one case has none to skip by.
+    check nextCandidateIntoCtx(ctx, "zzz zzz", re("(?i)\\w+error")) == 0
     check nextCandidateIntoCtx(ctx, "zzz zzz", re("(?i)\\s+error")) == 0
+    # A literal every match starts with is skipped to, and gets no region: the
+    # run that may take its first byte is in a look-ahead.
+    for pattern in ["(?=\\w+n)nn[eE]r\\d+foo", "(?=\\w+n)\\bnn[eE]r\\d+foo"]:
+      let r = re(pattern)
+      check r.literalScan
+      check r.regionFold.kind == rlNone
+      check nextCandidateIntoCtx(ctx, "zn zn foo", r) == -1
+      check nextCandidateIntoCtx(ctx, "zn nnEr1foo", r) == 3
 
   test "agrees with every start tried":
     # ``rfCrlf`` searches by the byte's region even here: line mode picks its
     # form before ``altScan``.
     const patterns = [
       "\\b\\w+nn\\b", "[a-n]+nan", "(\\w+)nn!", "\\w+\\s+nn\\w*", "(?:a|nn|-)+nna",
-      "\\w{2,3}nn", "[^x]+nna", "\\w++\\s*nn", "(?<=a)\\w+nn",
+      "\\w{2,3}nn", "[^x]+nna", "\\w++\\s*nn", "(?<=a)\\w+nn", "\\w+nn[aA]",
+      "\\w+n(?i:an)", "\\w{2,3}n[nN]a", "(\\w+)\\s*n[aA][nN]\\b", "[^x]+nn(?i:s)a",
+      "\\w+nn\\s*(?i:nana)", "\\w+n[aA]\\s+nn-", "\\w+nn[aA]\\s*x!", "[^x]+nn[sSſ]a",
     ]
     const atoms = [
       "n", "nn", "a", "nan", "nna", " ", "\n", "-", "!", "x", "né", "é", "ab", "日",
-      "\xC1\xAE", "\xE2", "\xC3", "\xF0", "\x80", "\xFF", "\r\n", "\r",
+      "\xC1\xAE", "\xE2", "\xC3", "\xF0", "\x80", "\xFF", "\r\n", "\r", "A", "N", "nA",
+      "\xC1\xA1", "\xC1\x8E", "nnſa", "nnsa",
     ]
     var r = initRand(20261222)
     for pattern in patterns:
       for flags in [RegexFlags({}), {rfLineMode}, {rfLineMode, rfCrlf}]:
         let fast = re(pattern, flags)
         check fast.regionFold.kind == rlFoldString
-        let slow = withoutFoldRegion(fast)
+        let slow = withoutStrings(fast)
         let fastCtx = newMatchContext()
         let slowCtx = newMatchContext()
         for round in 0 ..< 200:
@@ -1697,8 +1736,10 @@ suite "a region from a string whose first byte may come before it":
   test "agrees past the region's stand-down and the distance scan's hand-over":
     # Hits close together: the region stands down after 32, and
     # ``\\w{2,3}nn``'s distance scan then hands over after 16 rounds more.
-    const patterns = ["\\w+nn!", "\\w{2,3}nn!", "\\w{2,3}nn", "[^x]+nna"]
-    const dense = ["nn", "ann", "n", "nn ", "-nn", "énn", "nn-", "nn\r\n"]
+    const patterns = [
+      "\\w+nn!", "\\w{2,3}nn!", "\\w{2,3}nn", "[^x]+nna", "\\w+n[nN]!", "\\w{2,3}n[nN]"
+    ]
+    const dense = ["nn", "nN", "ann", "n", "nn ", "-nn", "énn", "nn-", "nn\r\n"]
     const tails =
       ["\xE2nn!", "\xC3ann!", "aa\xF0nn!nna", "日nn!", "ann!nna", "\x80abnn!"]
     var r = initRand(20261223)
@@ -1708,7 +1749,7 @@ suite "a region from a string whose first byte may come before it":
         check fast.regionFold.kind == rlFoldString
         if pattern.startsWith("\\w{2,3}") and flags == {}:
           check fast.distExact.active and fast.distExact.handoff
-        let slow = withoutFoldRegion(fast)
+        let slow = withoutStrings(fast)
         let fastCtx = newMatchContext()
         let slowCtx = newMatchContext()
         for round in 0 ..< 60:

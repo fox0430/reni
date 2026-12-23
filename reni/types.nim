@@ -1592,11 +1592,12 @@ type
       ## rather than a byte: ``requiredByte`` is not ``valid``, its
       ## ``regionOk`` holds and its ``prefix`` is what every match consumes
       ## before the string, which every match holds after its start ([re]).
-      ## Or from a case-sensitive one (``mask`` empty) that begins with
+      ## Or from one, case-sensitive (``mask`` empty) or not, that begins with
       ## ``requiredByte``, then ``valid``, where the match may consume that
-      ## byte before it (``\w+nn``).  ``requiredByte``'s own region then holds
-      ## too, over the same ``prefix``, for the searches that do not read this
-      ## field (a candidate scan, ``rfCrlf``, ``dist_scan``).
+      ## byte before it (``\w+nn``, ``\w+nn[eE]rr``).  ``requiredByte``'s own
+      ## region then holds too, over the same ``prefix``, for the searches
+      ## that do not read this field (a candidate scan, ``rfCrlf``,
+      ## ``dist_scan``).
       ## The scan looks for it as for ``requiredLit``'s ([findFoldNeedle], or
       ## [findNeedle] without a ``mask``) and walks back from where it begins.
       ## ``rlSet`` where it starts from ``regionScan``: a marker, its ``set``

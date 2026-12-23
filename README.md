@@ -260,8 +260,9 @@ a TextMate tokenizer does, can keep each pattern's answer and call
 with `nextRunePos`. Under `rfLineMode`,
 for patterns searched by the caseless or distance scans, and for patterns
 whose every match begins with `\G`, the answer is `start`; with `\G` it holds
-for that start alone. A case-sensitive string after an unbounded run
-(`\w+nn`) still skips, by the string's first byte; after a bounded one
+for that start alone. A pattern searched by a string after an unbounded run
+(`\w+nn`, `\w+[eE]rr`) still skips, by a byte every match holds in one case,
+and answers `start` with no such byte (`(?i)\w+error`); after a bounded one
 (`\w{2,3}nn`) the distance scan has it. Under `rfLineMode`, step one byte
 where no well-formed character begins, since `nextRunePos` would skip the starts inside
 a malformed sequence, a line end among them; or walk the line with

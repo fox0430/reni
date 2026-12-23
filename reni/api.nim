@@ -136,8 +136,10 @@ proc nextCandidateIntoCtx*(
   ## ``\G``, the answer is ``start`` itself: those skips are not read here,
   ## and ``\G`` holds only at the start a search is asked from, so no answer
   ## for one start would hold for the next.  A pattern searched by a
-  ## case-sensitive string after an unbounded run (``\w+nn``) is not one of
-  ## those: it is skipped here by that string's first byte.  After a bounded
+  ## string after an unbounded run that may take the string's first byte
+  ## (``\w+nn``, ``\w+[eE]rr``) is not one of those: it is skipped here by
+  ## a byte every match holds in one case.  With no such byte
+  ## (``(?i)\w+error``) the answer is ``start``.  After a bounded
   ## one (``\w{2,3}nn``) the distance scan has it.  Under
   ## ``rfLineMode`` step past a refused ``q`` one byte when no well-formed character begins there, not
   ## with ``nextRunePos``, which steps the length a malformed lead byte
