@@ -5008,6 +5008,7 @@ proc foldRegion(
     fc: FirstCharInfo,
     scan: PrefixScan,
     lead: RequiredLiteral,
+    literalScan: bool,
     prefix: var set[uint8],
 ): RequiredLiteral =
   ## [Regex.regionFold]: the caseless string every match begins with past
@@ -5016,34 +5017,42 @@ proc foldRegion(
   ## is as rare against the scan's rate ([startRate] of ``fc``, ``scan`` and
   ## ``lead``) as [requiredLiteral] asks of that one.  ``rlNone`` otherwise.
   ##
-  ## Also the case-sensitive string (``nn`` of ``\w+nn\b``) where there is a
-  ## required byte but the match may consume it before (``rb.prefix`` holds
-  ## it): the region then stops at every ``n``, and no chain
-  ## ([regionChainOf]) rules any out, so every word with one was tried.
-  let exact = rb.valid and rb.regionOk and rb.byte in rb.prefix and lit.kind == rlString
-  if not exact and (rb.valid or lit.kind != rlFoldString) or hasSubexpCall(ast):
+  ## Also the string (``nn`` of ``\w+nn\b``, ``nnerr`` of ``\w+nn[eE]rr``)
+  ## where there is a required byte but the match may consume it before
+  ## (``rb.prefix`` holds it): the region then stops at every ``n``, and no
+  ## chain ([regionChainOf]) rules any out, so every word with one was tried.
+  ## Not under ``literalScan`` (``(?=\w+n)nn[eE]r\d+foo``, the run in a
+  ## look-ahead): the search has no region there, and the string would only
+  ## cost a candidate scan its skip ([candidateScan]).
+  let overlap =
+    rb.valid and rb.regionOk and rb.byte in rb.prefix and
+    lit.kind in {rlString, rlFoldString} and not literalScan
+  if not overlap and (rb.valid or lit.kind != rlFoldString) or hasSubexpCall(ast):
     return
   var f = FoldRegion(w: ReqWalk(set: ReqSet(weight: -1)))
   if f.foldRegionWalk(ast, flags) != rsFound:
     return
-  if exact:
+  var bare = false # compared byte for byte, without the mask
+  if overlap:
     # Only a string that begins with the byte, so that it stands no more often
     # than the byte does: ``er`` of ``\w+[eE][rR][\w$]*\$=`` would take the
-    # place of a rare ``$``.  Up to the first letter of either case, for a
-    # string compared byte for byte.
+    # place of a rare ``$``.
     var n = 0
     while n < f.needle.len and f.mask[n] == '\0':
       inc n
     if n == 0 or uint8(f.needle[0]) != rb.byte:
       return
-    f.needle.setLen n
-    f.mask.setLen n
+    # Not cut at the first letter of either case, even where ``lit`` is an
+    # exact string further on: ``stream`` of ``\w+st(?i:ream)\d+identifier``
+    # reads 4 MB of code 19 times faster than ``st``, and costs 30 us more
+    # where the exact start is rare itself (``__`` of ``\w+__[iI]nit``).
+    bare = n == f.needle.len
   if f.needle.len < 2:
     return
   if foldRate(f.needle, f.mask) * FoldGain >= startRate(fc, scan, lead):
     return
   prefix = f.prefix
-  if exact:
+  if overlap:
     # ``dist_scan`` still walks back from the byte over the same set.
     prefix = prefix + rb.prefix
     if AllAsciiBytes <= prefix:
@@ -5057,7 +5066,7 @@ proc foldRegion(
       return
   result.kind = rlFoldString
   result.str = f.needle
-  if not exact:
+  if not bare:
     # Without a mask it is looked for as any other string ([findRegionFold]),
     # over wider blocks.
     result.mask = f.mask
@@ -8526,7 +8535,8 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     requiredLit = RequiredLiteral(kind: rlRun)
   var foldPrefix: set[uint8]
   var regionFold = foldRegion(
-    ast, finalFlags, requiredByte, requiredLit, firstChar, prefix, leadLit, foldPrefix
+    ast, finalFlags, requiredByte, requiredLit, firstChar, prefix, leadLit, literalScan,
+    foldPrefix,
   )
   if regionFold.kind == rlFoldString:
     # No byte to start from, or one the match may consume before the string:
