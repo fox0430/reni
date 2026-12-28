@@ -1,6 +1,10 @@
 ## The search of a pattern whose region starts from a string, mostly caseless
 ## (``Regex.regionFold``): ``engine``'s ``searchImplInto`` with the region's
-## occurrences looked for by [findRegionFold] rather than ``memchr``.
+## occurrences looked for by [findRegionFold] rather than ``memchr``.  And of
+## one the scan walks characters for a lead string for (``Regex.leadLit``):
+## with no ``regionFold`` its region starts from the required byte, by
+## ``memchr``, where the string does not hold that byte.  Without it
+## ``(?:\bfn |fn mut )[^;]*;`` runs into the step limit past the last ``;``.
 ##
 ## Its own module, out of ``engine``'s translation unit, as ``word_edge``
 ## is: a second form of the scan in ``engine``, or a branch to it at the top
@@ -27,7 +31,8 @@ proc searchFoldInto*(
     lastStart: int = int.high,
 ) =
   ## ``searchImplInto`` for a pattern with ``altScan``: a ``regionFold``, or
-  ## a lead string the scan walks characters for.  A ``distExact`` goes to
+  ## a lead string the scan walks characters for, whose region is then the
+  ## required byte's.  A ``distExact`` goes to
   ## ``dist_scan``'s ``searchDistInto`` instead; the callers in ``api`` pick:
   ## tested here, the branch cost a ``regionFold`` item +0.98% instructions.
   ##

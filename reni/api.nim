@@ -140,9 +140,14 @@ proc nextCandidateIntoCtx*(
   ## (``\w+nn``, ``\w+[eE]rr``) is not one of those: it is skipped here by
   ## a byte every match holds in one case.  With no such byte
   ## (``(?i)\w+error``) the answer is ``start``.  After a bounded
-  ## one (``\w{2,3}nn``) the distance scan has it.  Under
-  ## ``rfLineMode`` step past a refused ``q`` one byte when no well-formed character begins there, not
-  ## with ``nextRunePos``, which steps the length a malformed lead byte
+  ## one (``\w{2,3}nn``) the distance scan has it.  A pattern that begins
+  ## with a fixed string, or whose alternatives share one
+  ## (``\bfn is\b|fn as``), is skipped here by that string, unless the
+  ## distance scan has it, a caseless string is searched for with no such
+  ## byte, or the search starts from a set of bytes every match holds
+  ## (``(?:\bin|int)[a-z ]*[~^]``): the answer is then ``start``.  Under ``rfLineMode`` step past a refused ``q``
+  ## one byte when no well-formed character begins there, not with
+  ## ``nextRunePos``, which steps the length a malformed lead byte
   ## declares and passes the starts inside, a line's end among them; or drive
   ## the walk with ``MatchScanner``.  ``sameSubject`` is the promise
   ## ``searchIntoCtx`` documents.

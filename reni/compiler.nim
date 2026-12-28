@@ -1,5 +1,6 @@
 import std/[algorithm, tables, sets, unicode]
 from std/bitops import countSetBits, countTrailingZeroBits
+from std/strutils import contains
 
 import
   types, unicode_utils, parser, leafgate, lookbehind_tune, repeat_copies, stackguard,
@@ -4648,12 +4649,13 @@ proc reqWalk(w: var ReqWalk, node: Node, flags: RegexFlags) =
     # References, calls, conditions and absent operators state no byte here.
     w.reqBreak()
 
-proc leadBytes(node: Node, flags: RegexFlags, str: var string): bool =
+proc leadBytes(node: Node, flags: RegexFlags, str: var string, alts: bool): bool =
   ## Adds to ``str`` the bytes every match consumes first from ``node`` on,
   ## compared byte for byte; true where ``node`` consumes nothing else, so
   ## what follows it goes on from them.  Walks concats and groups, passes
-  ## over what consumes nothing ([consumesNothing]) and stops at an
-  ## alternation; [leadLiteral] holds its string to the scan's first byte.
+  ## over what consumes nothing ([consumesNothing]) and stops inside an
+  ## alternation, after what its branches share, or before it without
+  ## ``alts``; [leadLiteral] holds its string to the scan's first byte.
   if node == nil:
     return true
   case node.kind
@@ -4677,20 +4679,20 @@ proc leadBytes(node: Node, flags: RegexFlags, str: var string): bool =
     str.add node.bytes
     true
   of nkCapture:
-    leadBytes(node.captureBody, flags, str)
+    leadBytes(node.captureBody, flags, str, alts)
   of nkNamedCapture:
-    leadBytes(node.namedCaptureBody, flags, str)
+    leadBytes(node.namedCaptureBody, flags, str, alts)
   of nkGroup:
-    leadBytes(node.groupBody, flags, str)
+    leadBytes(node.groupBody, flags, str, alts)
   of nkAtomicGroup:
-    leadBytes(node.atomicBody, flags, str)
+    leadBytes(node.atomicBody, flags, str, alts)
   of nkFlagGroup:
     node.flagBody == nil or
-      leadBytes(node.flagBody, flags + node.flagsOn - node.flagsOff, str)
+      leadBytes(node.flagBody, flags + node.flagsOn - node.flagsOff, str, alts)
   of nkQuantifier:
     # The first iteration is the match's; what follows it is not known.
     if node.quantMin >= 1:
-      discard leadBytes(node.quantBody, flags, str)
+      discard leadBytes(node.quantBody, flags, str, alts)
     false
   of nkConcat:
     var cur = flags
@@ -4701,21 +4703,35 @@ proc leadBytes(node: Node, flags: RegexFlags, str: var string): bool =
           {nkAnchor, nkLookaround, nkCalloutMax, nkCalloutCount, nkCalloutCmp} or
           consumesNothing(child):
         discard
-      elif not leadBytes(child, cur, str):
+      elif not leadBytes(child, cur, str, alts):
         return false
     true
+  of nkAlternation:
+    # What the branches' strings share: ``fn is_|fn as_`` begins with
+    # ``fn ``, as ``fn (?:is_|as_)`` does.  Where they part is not known.
+    if not alts:
+      return false
+    var shared = ""
+    for i, alt in node.alternatives.view:
+      var s = ""
+      discard leadBytes(alt, flags, s, alts)
+      if i == 0:
+        shared = s
+      else:
+        var n = 0
+        while n < min(s.len, shared.len) and s[n] == shared[n]:
+          inc n
+        shared.setLen(n)
+      if shared.len == 0:
+        break
+    str.add shared
+    false
   else:
     false
 
-proc leadStringShort(ast: Node, flags: RegexFlags): bool =
-  ## Whether every match begins with fewer than two bytes compared byte for
-  ## byte ([leadBytes]): a cheap test before [matchPrefix] is walked again
-  ## for a lead byte (most grammar patterns begin with a string).
-  var str = ""
-  discard leadBytes(ast, flags, str)
-  str.len < 2
-
-proc leadLiteral(ast: Node, flags: RegexFlags, fc: FirstCharInfo): RequiredLiteral =
+proc leadLiteral(
+    ast: Node, flags: RegexFlags, fc: FirstCharInfo, alts: bool
+): RequiredLiteral =
   ## The string every match begins with, for the scan to look for whole
   ## ([Regex.leadLit]): two bytes or more, where the scan would look for its
   ## first byte alone (``fcByte``).  Whatever ``literalScan`` says: where it
@@ -4723,16 +4739,71 @@ proc leadLiteral(ast: Node, flags: RegexFlags, fc: FirstCharInfo): RequiredLiter
   ## looks for this one, in its second form ([Regex.altScan]), and walks
   ## characters only past a hit inside one.
   ## Under ``rfLineMode`` too, where the scan inside a line looks for it
-  ## (notes/GREP_WORKLOAD.md §3.28).
+  ## (notes/GREP_WORKLOAD.md §3.28).  ``alts`` is [leadBytes]'s.
   if fc.kind != fcByte:
     return
   var str = ""
-  discard leadBytes(ast, flags, str)
+  discard leadBytes(ast, flags, str, alts)
   if str.len < 2 or uint8(str[0]) != fc.byte:
     return
   result.kind = rlString
   result.str = str
   (result.at, result.at2) = rareBytes(str)
+
+func pickRate(str: string): float =
+  ## The share of lines ``str`` is expected to stand in, for weighing it
+  ## against a byte that would be looked for instead: its least likely
+  ## byte's ([lineShare]), a quarter of that for each further character, two
+  ## at most.  A word is as common as its text makes it, however long:
+  ## ``return`` is not rarer than ``$``.  [exactRate] takes the bytes apart,
+  ## and has ``in`` rarer than ``@``; ``ByteWeight`` has ``=`` as rare as
+  ## ``@``.  A run of one character counts once: an indentation is as common
+  ## as a blank.  One the end of ``str`` cuts short, as where two branches part
+  ## inside it, does not count.
+  ##
+  ## A byte past ASCII counts as in every line, and a character's bytes as
+  ## one: a text in its script is full of it, which the shares, measured over
+  ## source code, do not show.
+  result = 1.0
+  for c in str:
+    if uint8(c) < 0x80:
+      result = min(result, lineShare(uint8(c)))
+  var further = 0
+  var prev = -1 # where the character before begins; its length is ``prevLen``
+  var prevLen = 0
+  var i = 0
+  while i < str.len:
+    let n =
+      case uint8(str[i])
+      of 0xC2'u8 .. 0xDF'u8: 2
+      of 0xE0'u8 .. 0xEF'u8: 3
+      of 0xF0'u8 .. 0xF4'u8: 4
+      else: 1
+    if i + n > str.len:
+      break
+    if prev >= 0 and
+        (n != prevLen or str.toOpenArray(i, i + n - 1) != str.toOpenArray(prev, i - 1)):
+      inc further
+    prev = i
+    prevLen = n
+    i += n
+  for _ in 0 ..< min(further, 2):
+    result /= 4
+
+func picksBetter(lead, other: string): bool =
+  ## Whether to look for ``lead``, what an alternation's branches share,
+  ## rather than for ``other``, which every match holds too: where it holds
+  ## ``other``, or is [FoldGain] times rarer ([pickRate]) than an ``other`` of
+  ## one byte.  Not over a longer one: a line is asked for one byte beside
+  ## ``lead`` (``Regex.lineByte``), and one with that byte but not the whole of
+  ## ``other`` would be searched (``(?:gets|geta).*\)\)``).  Nor over a byte
+  ## past ASCII, which source code hardly holds: [pickRate] calls it common
+  ## for want of knowing.
+  if other in lead:
+    return true
+  if other.len != 1 or uint8(other[0]) >= 0x80:
+    return false
+  pickRate(lead) * FoldGain < pickRate(other)
 
 proc requiredLiteral(
     ast: Node,
@@ -5022,8 +5093,7 @@ proc foldRegion(
   ## (``rb.prefix`` holds it): the region then stops at every ``n``, and no
   ## chain ([regionChainOf]) rules any out, so every word with one was tried.
   ## Not under ``literalScan`` (``(?=\w+n)nn[eE]r\d+foo``, the run in a
-  ## look-ahead): the search has no region there, and the string would only
-  ## cost a candidate scan its skip ([candidateScan]).
+  ## look-ahead): the search has no region there.
   let overlap =
     rb.valid and rb.regionOk and rb.byte in rb.prefix and
     lit.kind in {rlString, rlFoldString} and not literalScan
@@ -8402,16 +8472,39 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   var requiredByte = requiredByteRegion(
     ast, finalFlags, extractRequiredByte(ast, finalFlags), regionPath, regionFolded
   )
+  let literalScan = hasLiteralPrefix(ast, finalFlags, pattern)
+  let semiEnd = semiEndAnchored(ast)
+  # [anchorDMax] parts from [maxByteLen] only over an absent operator.
+  let semiEndDMax =
+    if p.sawAbsent:
+      anchorDMax(ast, finalFlags)
+    else:
+      maxByteLen(ast, finalFlags)
+  # ``\z`` counts as anchored only where the jump can land: unbounded, the
+  # scan would start where it does anyway, and ``semiEndAnchored`` turns off
+  # the region and the look-behind skip ([searchScan]).  ``\Z`` keeps main's
+  # rule; ``(?<=q)\w+\z`` searched without the skip took twice main's time.
+  let endBuf = not semiEnd and semiEndDMax >= 0 and endBufAnchored(ast)
+  let semiEndJump = semiEnd or endBuf
+  # The string every match begins with, and without what an alternation's
+  # branches share, which line mode does not read (``leadLit`` below).
+  let leadStr = leadLiteral(ast, finalFlags, firstChar, true)
+  let soloStr =
+    if p.sawAlt and leadStr.kind == rlString and rfLineMode notin finalFlags:
+      leadLiteral(ast, finalFlags, firstChar, false)
+    else:
+      leadStr
   var prefixBranched = false
   var prefix = matchPrefix(ast, finalFlags, firstChar, prefixBranched)
   # [matchPrefix] takes no ``fcByte`` hint, so ``prefix`` is nil here.
   if firstChar.kind == fcByte and
       (firstChar.byte in CommonLeads or firstChar.byte >= 0xC2'u8) and
-      leadStringShort(ast, finalFlags):
+      leadStr.kind != rlString:
     # One byte every match begins with, then a set: ``(?i):todo``.  Looked
     # for by ``memchr``, a common byte leaves an attempt at each, where the
     # buckets test the set after it too.  A string past the byte is left to
-    # ``memchr`` and the pair scan ([leadLiteral], [lineLiteral]).
+    # ``memchr`` and the pair scan ([leadLiteral], [lineLiteral]); most
+    # grammar patterns begin with one, and are not walked again here.
     #
     # A lead byte past ASCII too: ``ByteWeight`` reads every such byte as
     # rare, but a script's lead byte leads most characters of its text.
@@ -8432,7 +8525,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       prefix = s
       prefixBranched = branched
   orderPair(firstChar, finalFlags)
-  let lineLit =
+  var lineLit =
     if rfLineMode in finalFlags:
       lineLiteral(ast, finalFlags)
     else:
@@ -8476,20 +8569,25 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
     requiredByte.regionOk = false
     requiredByte.prefix = {}
   let leadAnchors = leadAnchorSet(ast, finalFlags)
-  let semiEnd = semiEndAnchored(ast)
-  # [anchorDMax] parts from [maxByteLen] only over an absent operator.
-  let semiEndDMax =
-    if p.sawAbsent:
-      anchorDMax(ast, finalFlags)
-    else:
-      maxByteLen(ast, finalFlags)
-  # ``\z`` counts as anchored only where the jump can land: unbounded, the
-  # scan would start where it does anyway, and ``semiEndAnchored`` turns off
-  # the region and the look-behind skip ([searchScan]).  ``\Z`` keeps main's
-  # rule; ``(?<=q)\w+\z`` searched without the skip took twice main's time.
-  let endBuf = not semiEnd and semiEndDMax >= 0 and endBufAnchored(ast)
-  let semiEndJump = semiEnd or endBuf
-  let literalScan = hasLiteralPrefix(ast, finalFlags, pattern)
+  # What [lineTailLed] weighs the lines' ends against, whatever string is
+  # taken below: by the string ``(?:the|thy).*\)$`` left the tail-led walk,
+  # 20x slower over lines that hold ``th`` and ``)`` but do not end in ``)``.
+  let tailRival = lineLit
+  var lineByte = -1'i16
+  if lineLit.kind == rlString and leadStr.str.len > lineLit.str.len and
+      picksBetter(leadStr.str, lineLit.str):
+    # [reqWalk] states one byte set for an alternation, not what its branches
+    # share: ``self\.a|self\.b`` picks its lines by ``self.``, not by ``.``.
+    # Not over a set, which [lineRun] has weighed its run against, nor over a
+    # rare byte: ``(?:int|inf)\w*@`` keeps ``@``.
+    #
+    # A line still needs what the string takes the place of: a text may be
+    # full of the string and lack the byte (``(?:the|thy).*\)`` over prose).
+    # It lies past the string, which the match begins with.
+    # One byte, unless the string holds it ([picksBetter]).
+    if lineLit.str notin leadStr.str:
+      lineByte = int16(uint8(lineLit.str[0]))
+    lineLit = leadStr
   # The scan's, under ``rfLineMode`` too, where the scan inside each line
   # looks for it.  The hints below still get none in line mode, so their gates
   # weigh a whole-subject prefilter against the first byte's rate there, as
@@ -8497,18 +8595,22 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
   # ones measured.  Given it, ``ab\s+(?i:todo)`` would weigh its fold string
   # against ``ab``'s rate and might refuse it; untried.
   # Where ``literalScan`` is false only the scan's second form
-  # ([Regex.altScan]) steps past a hit inside a character, and ``rfCrlf``
-  # line mode has none: it walks characters by the first byte instead.
+  # ([Regex.altScan]) and a candidate scan step past a hit inside a
+  # character, and ``rfCrlf`` line mode has neither: it walks characters by
+  # the first byte instead.
   let scanLead =
     if literalScan or rfCrlf notin finalFlags:
-      leadLiteral(ast, finalFlags, firstChar)
+      leadStr
     else:
       RequiredLiteral()
+  # Nor do they see what an alternation's branches share: ``in`` of
+  # ``(?:in|int)\s+(?i:todo)`` weighs as rare by its bytes and stands in every
+  # line, and would refuse the ``todo`` that rules the subject out.
   let leadLit =
-    if rfLineMode in finalFlags:
+    if rfLineMode in finalFlags or scanLead.kind != rlString:
       RequiredLiteral()
     else:
-      scanLead
+      soloStr
   var setRefused = false
   var requiredLit = requiredLiteral(
     ast, finalFlags, firstChar, firstConsumed, requiredByte, leadAnchors, semiEndJump,
@@ -8630,7 +8732,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       if tailBytes != {} and
           lineTailLed(
             tailBytes,
-            lineLit,
+            tailRival,
             requiredByte,
             firstChar,
             prefixLines,
@@ -8702,6 +8804,7 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
       else:
         leadChainOf(ast, finalFlags, regionChain, literalScan),
     lineTailScan = lineTailScan,
+    lineByte = lineByte,
   )
   # After the constructor, which numbers the tree the table indexes.  Derived
   # under ``result.flags`` rather than ``finalFlags`` because the runtime
@@ -8750,6 +8853,14 @@ proc re*(pattern: string, flags: RegexFlags = {}): Regex =
         new(sole.minRun)
         sole.minRun[] = result.leadChain.minRun[]
         sole.minRun.n = sole.qmin
+  if scanLead.kind == rlString and not literalScan and requiredByte.valid and
+      requiredByte.regionOk and regionFold.kind == rlNone and not distExact.active and
+      char(requiredByte.byte) in scanLead.str:
+    # Every hit of the lead string holds the byte, so its region rules out no
+    # start the string does not, and cost each hit of ``(?:\bint|inf)\w*n``
+    # two more ``memchr`` calls.  After the lead chain, whose choices were measured
+    # with the region on.  ``dist_scan`` looks for another string and keeps it.
+    result.dropByteRegion()
   # Same numbering: a repeat's frame names its body by ``NodeId``.  Oniguruma
   # skips it too when nothing reads a group.
   if p.sawGroupRead and captureCount > 0:

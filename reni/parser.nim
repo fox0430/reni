@@ -98,8 +98,10 @@ type Parser* = object
     ## condition's ``(?(?=...)...)`` does not set it: that walk gives a
     ## conditional no hint, so it reads no look-ahead inside one.
   sawAlt*: bool
-    ## True once an alternation has been parsed, so the compiler can skip
-    ## the walk for a required run ([requiredRun]) without one.
+    ## True once an alternation has been parsed, so the compiler can skip,
+    ## without one, the walk for a required run ([requiredRun]) and the second
+    ## walk for the leading string, without what the branches share, that the
+    ## prefilters are weighed against (``leadLit``).
   sawBehind*: bool
     ## True once a ``(?<=...)`` or ``(?<!...)`` has been parsed, a
     ## condition's included, so the compiler can keep the search off the

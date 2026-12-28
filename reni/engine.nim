@@ -7523,8 +7523,9 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
   ## ``runMachine``, +0.46% of the grammars' instructions.
   ##
   ## ``foldRegion``: the region starts from ``regex.regionFold`` rather than
-  ## the required byte, whose own region it replaces.  A form of its own, so
-  ## that the byte's is the code it was: tested in the loop, the string
+  ## the required byte, whose own region it replaces; with no ``regionFold``,
+  ## from the byte still, beside a string ``leadLit`` that does not hold it.
+  ## A form of its own, so that the byte's is the code it was: tested in the loop, the string
   ## cost every bench item 0.55-1.1% more instructions, gcc's register use in
   ## ``searchImplInto`` moved (``useRegion`` alone, a branch to -1, a call
   ## for both, each tried).
@@ -7571,10 +7572,20 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
       startPos = max(startPos, lineFloorOf(subject, regex.lineEnd))
   # Bound the loop by the next required byte, or under ``foldRegion`` the
   # next occurrence of its string; off when anchors or literal scan bound it.
+  # Beside a lead string the second form has the byte's region too: without
+  # it ``(?:\bfn |fn mut )[^;]*;`` tried every ``fn `` past the last ``;``.
+  # Not under a ``distExact``, which comes here by ``dist_scan``'s hand-over
+  # only, once that loop's own region has stood down: tried again in each
+  # stretch, it cost ``(?:\bint|inf)[a-z ];`` 4% over 1,600 bytes.
+  when foldRegion:
+    let foldStart = regex.regionFold.kind != rlNone
   let useRegion =
     when foldRegion:
-      regex.regionFold.kind != rlNone and fc.kind != fcAnchorStart and
-        not regex.semiEndAnchored and not byteScan
+      (
+        foldStart or
+        rbValid and regex.requiredByte.regionOk and regex.leadLit.kind == rlString and
+        not regex.distExact.active
+      ) and fc.kind != fcAnchorStart and not regex.semiEndAnchored and not byteScan
     else:
       rbValid and regex.requiredByte.regionOk and fc.kind != fcAnchorStart and
         not regex.semiEndAnchored and not byteScan
@@ -7642,7 +7653,10 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
       # Walk back over the union, floored at the scan position.
       var q =
         when foldRegion:
-          findRegionFold(foldData(subject), startPos, subject.len, regex)
+          if foldStart:
+            findRegionFold(foldData(subject), startPos, subject.len, regex)
+          else:
+            indexOfByte(subject, startPos, rbByte)
         else:
           indexOfByte(subject, startPos, rbByte)
       var l = q
@@ -7728,14 +7742,15 @@ template searchScan(foldRegion: static bool, candidate: static bool = false) {.d
               found = true
               break
 
-        when foldRegion:
-          # The second form ([Regex.altScan]) also takes a lead string the
-          # scan walks characters for (``literalScan`` false): a hit inside
-          # a character is no start there, which only malformed input
-          # reaches.  Every match still begins with the whole string, so no
-          # candidate before the hit can match: the walk resumes at the
-          # first scan position at or past it and looks for the string again
-          # from there, rather than trying each lead byte up to the hit.
+        when foldRegion or candidate:
+          # The second form ([Regex.altScan]), and a candidate scan, which
+          # has only the first, also take a lead string the scan walks
+          # characters for (``literalScan`` false): a hit inside a character
+          # is no start there, which only malformed input reaches.  Every
+          # match still begins with the whole string, so no candidate before
+          # the hit can match: the walk resumes at the first scan position at
+          # or past it and looks for the string again from there, rather than
+          # trying each lead byte up to the hit.
           if regex.leadLit.kind != rlString:
             firstByteScan()
           else:
@@ -8180,9 +8195,10 @@ template searchImplBody(
 ) {.dirty.} =
   ## The body of [searchImplInto], and under ``foldRegion`` of
   ## ``fold_scan``'s ``searchFoldInto``, whose region starts from
-  ## ``regex.regionFold`` ([searchScan]).  The callers pick: tested here, a
-  ## branch to a call out of line cost every bench item 0.6% more
-  ## instructions.
+  ## ``regex.regionFold``, or with none from the required byte, beside a string
+  ## ``leadLit`` that does not hold it ([searchScan]).  The callers pick:
+  ## tested here, a branch to a call out of line cost every bench item 0.6%
+  ## more instructions.
   when not defined(release):
     assert rfLineMode notin regex.flags, "searchLinesInto takes a line-mode pattern"
   defer:

@@ -263,10 +263,14 @@ whose every match begins with `\G`, the answer is `start`; with `\G` it holds
 for that start alone. A pattern searched by a string after an unbounded run
 (`\w+nn`, `\w+[eE]rr`) still skips, by a byte every match holds in one case,
 and answers `start` with no such byte (`(?i)\w+error`); after a bounded one
-(`\w{2,3}nn`) the distance scan has it. Under `rfLineMode`, step one byte
-where no well-formed character begins, since `nextRunePos` would skip the starts inside
-a malformed sequence, a line end among them; or walk the line with
-`MatchScanner`.
+(`\w{2,3}nn`) the distance scan has it. A pattern that begins with a fixed
+string, or whose alternatives share one (`\bfn is\b|fn as`), skips by that
+string, unless the distance scan has it, a caseless string is searched for
+with no such byte, or the search starts from a set of bytes every match holds
+(`(?:\bin|int)[a-z ]*[~^]`): the answer is then `start`. Under
+`rfLineMode`, step one byte where no well-formed character begins, since
+`nextRunePos` would skip the starts inside a malformed sequence, a line end
+among them; or walk the line with `MatchScanner`.
 
 ```nim
 let ctx = newMatchContext()

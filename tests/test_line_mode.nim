@@ -986,6 +986,48 @@ suite "rfLineMode: the lines found by how they end":
       checkpoint p
       check lm(p).lineTailScan == nil
 
+  test "a string the branches share leaves the walk the byte's rate picks":
+    # Weighed by ``th``, whose rate is not known, the ends were not read:
+    # 20x slower over lines that hold ``th`` and ``)`` but do not end in ``)``.
+    let r = lm("(?:the|thy).*\\)$")
+    check r.lineLit.str == "th"
+    check r.lineByte == int16(')')
+    # As for ``\)\s*\{$`` above, the margin needs AVX2.
+    check (r.lineTailScan != nil) == (BlockScan and shuffleWidth() == 32)
+    check spanOf(search("the ) x\n) the\nthe\n)\nthy a)\n", r)) == 20 .. 26
+    check not search("the ) x\n) the\nthe\n)", r).found
+
+  test "a string that looks rare leaves the walk too":
+    # Its rate is a guess: led by ``self.``, 20x slower over lines that all
+    # hold it and do not end in ``)``.
+    for p in [
+      "(?:proc is|proc as).*=$", "(?:self\\.a|self\\.b).*\\)$",
+      "(?:return a|return b).*\\)$",
+    ]:
+      checkpoint p
+      # ``)`` ends too many lines for the margin without AVX2, ``=`` does not.
+      let picked = BlockScan and (shuffleWidth() == 32 or p.endsWith("=$"))
+      check (lm(p).lineTailScan != nil) == picked
+    let r = withTailScan(lm("(?:proc is|proc as).*=$"), true)
+    check r.lineLit.str == "proc "
+    check spanOf(search("proc is = x\n= proc as\nproc\n=\nx proc as =\n", r)) == 31 .. 40
+    check not search("proc is = x\n= proc as\nproc is\n=", r).found
+
+  test "the scan for an end goes on from the lead found past a line":
+    let r = withTailScan(lm("(?:proc is|proc as).*=$"), true)
+    # The lead in the next line, many lines on, in the last one, in none.
+    for (gap, ending) in [(0, "\n"), (40, "\n"), (40, ""), (0, "")]:
+      let s = "x =\n" & repeat("a =\n", gap) & "proc is =" & ending
+      let at = 4 + 4 * gap
+      check spanOf(search(s, r)) == at .. at + 9
+      check spanOf(search("é =\n" & s, r)) == at + 5 .. at + 14
+    # The lead's own line does not end in the set, or is the last and does not.
+    check spanOf(search("x =\nproc is\ny =\nproc as=\n", r)) == 16 .. 24
+    check not search("x =\nb =\nproc is", r).found
+    # A lead that is itself the byte the line ends in.
+    let t = lm("\\s+$")
+    check spanOf(search("a\nb\nc \n", t)) == 5 .. 6
+
   test "a last line without a newline, empty lines, a start inside a line":
     let r = lm("\\s+$")
     check r.lineTailScan != nil or not BlockScan
@@ -1009,7 +1051,7 @@ suite "rfLineMode: the lines found by how they end":
       heads = [
         "", "a", "x", "\\b", "\\w", "[ab]", "é", "日", "(a)", "(?<=a)", "\\K", "^",
         "\\G", "(?i)k", "(?i:s)", "ab", "\\d{2}", "(?:a|bc)", ".", "\\S", "foo|bar",
-        "(?:the|and) ", "a\\w*b", "  ", "\\)", "=", "(a+)+",
+        "(?:the|and) ", "a\\w*b", "  ", "\\)", "=", "(a+)+", "(?:foo|fob).*",
       ]
       tails = [
         "\\s", "[ \\t]", "\\w", "[a-z]", "\\S", "[^a]", "a", "\\d", "\\h", "(?i)[k]",
